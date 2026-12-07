@@ -9,7 +9,7 @@ use crate::app::services::notification_service::NotificationService;
 use crate::app::{
     http::middleware::rate_limiter::RateLimiter,
     jobs::{
-        agent_heartbeat_job, metrics_partition_job::MetricsPartitionJob,
+        agent_heartbeat_job, cve_sync_job, metrics_partition_job::MetricsPartitionJob,
         notification_worker::NotificationWorker, worker::JobQueueWorker,
     },
     services::{
@@ -75,6 +75,12 @@ impl AppState {
             let mut job_ticker = tokio::time::interval(poll_interval);
             let mut partition_ticker = tokio::time::interval(Duration::from_secs(3600));
             let mut heartbeat_ticker = tokio::time::interval(Duration::from_secs(15));
+            let cve_sync_interval = std::env::var("CVE_SYNC_INTERVAL_SECONDS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(21_600)
+                .max(60);
+            let mut cve_sync_ticker = tokio::time::interval(Duration::from_secs(cve_sync_interval));
 
             loop {
                 tokio::select! {
@@ -85,10 +91,18 @@ impl AppState {
                     }
                     _ = job_ticker.tick() => {
                         worker.tick_once().await;
+                        if let Err(err) = cve_sync_job::tick_tenant_cve_jobs(&pool).await {
+                            warn!(error = %err, "Tenant CVE matching queue failed");
+                        }
                         if let Some(worker) = notification_worker.as_mut() {
                             if let Err(err) = worker.tick().await {
                                 warn!(error = %err, "Control-plane notification processing failed");
                             }
+                        }
+                    }
+                    _ = cve_sync_ticker.tick() => {
+                        if let Err(err) = cve_sync_job::sync_configured_feeds(&pool).await {
+                            warn!(error = %err, "Streaming CVE advisory sync failed");
                         }
                     }
                     _ = partition_ticker.tick() => {

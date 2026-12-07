@@ -22,7 +22,11 @@ use crate::{
     bootstrap::app_state::AppState,
 };
 
-pub async fn issue_token(mut session: AuthJwt, Path(asset): Path<Uuid>) -> ApiResult<Value> {
+pub async fn issue_token(
+    State(state): State<AppState>,
+    mut session: AuthJwt,
+    Path(asset): Path<Uuid>,
+) -> ApiResult<Value> {
     session.require("agent.enroll")?;
     ensure_writable(&mut session).await?;
     let token = mtls::issue_enrollment_token(&mut session.tx, asset)
@@ -30,7 +34,92 @@ pub async fn issue_token(mut session: AuthJwt, Path(asset): Path<Uuid>) -> ApiRe
         .ok_or(ApiError::NOT_FOUND)?;
     let tenant = session.claims.active_tenant_id;
     session.tx.commit().await?;
-    success(json!({"tenant_id": tenant, "token": token}))
+
+    let release_version = std::env::var("AGENT_RELEASE_VERSION")
+        .ok()
+        .filter(|s| !s.trim().is_empty() && !s.contains("..") && !s.contains('/'))
+        .unwrap_or_else(|| "0.1.0".to_string());
+    let ttl_900 = Some(900_u64);
+
+    let installer_url = state
+        .r2_presign
+        .presign_agent_release_download(
+            &format!("agent-releases/{release_version}/install-kawalops-agent.sh"),
+            ttl_900,
+        )
+        .map(|o| o.url)
+        .map_err(|_| ApiError::UNAVAILABLE)?;
+
+    let presign_arch = |target: &str| -> Result<Value, ApiError> {
+        let bin = state
+            .r2_presign
+            .presign_agent_release_download(
+                &format!("agent-releases/{release_version}/{target}/kawalops-agent"),
+                ttl_900,
+            )
+            .map_err(|_| ApiError::UNAVAILABLE)?;
+        let sha = state
+            .r2_presign
+            .presign_agent_release_download(
+                &format!("agent-releases/{release_version}/{target}/kawalops-agent.sha256"),
+                ttl_900,
+            )
+            .map_err(|_| ApiError::UNAVAILABLE)?;
+        let sig = state
+            .r2_presign
+            .presign_agent_release_download(
+                &format!("agent-releases/{release_version}/{target}/kawalops-agent.sig"),
+                ttl_900,
+            )
+            .map_err(|_| ApiError::UNAVAILABLE)?;
+        Ok(json!({
+            "binary_url": bin.url,
+            "sha256_url": sha.url,
+            "sig_url": sig.url,
+        }))
+    };
+
+    let x86_64_urls = presign_arch("x86_64-unknown-linux-musl")?;
+    let aarch64_urls = presign_arch("aarch64-unknown-linux-musl")?;
+    let origin = std::env::var("APP_PUBLIC_ORIGIN")
+        .ok()
+        .filter(|s| s.starts_with("https://"))
+        .unwrap_or_else(|| {
+            let domain =
+                std::env::var("APP_DOMAIN").unwrap_or_else(|_| "kawalops.example.com".to_string());
+            format!("https://{domain}")
+        });
+    let ed25519_pubkey_pem = std::env::var("AGENT_RELEASE_ED25519_PUBKEY_PEM")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+
+    let one_line_command = format!(
+        "curl -fsSL '{installer_url}' | sudo KAWALOPS_ORIGIN='{origin}' KAWALOPS_TENANT_ID='{tenant}' KAWALOPS_ENROLLMENT_TOKEN='{token}' KAWALOPS_X86_64_BINARY_URL='{}' KAWALOPS_X86_64_SHA256_URL='{}' KAWALOPS_X86_64_SIG_URL='{}' KAWALOPS_AARCH64_BINARY_URL='{}' KAWALOPS_AARCH64_SHA256_URL='{}' KAWALOPS_AARCH64_SIG_URL='{}' bash -s -- --mode=readonly",
+        x86_64_urls["binary_url"].as_str().unwrap_or(""),
+        x86_64_urls["sha256_url"].as_str().unwrap_or(""),
+        x86_64_urls["sig_url"].as_str().unwrap_or(""),
+        aarch64_urls["binary_url"].as_str().unwrap_or(""),
+        aarch64_urls["sha256_url"].as_str().unwrap_or(""),
+        aarch64_urls["sig_url"].as_str().unwrap_or(""),
+    );
+
+    success(json!({
+        "tenant_id": tenant,
+        "token": token,
+        "expires_in_seconds": 900,
+        "install": {
+            "mode": "readonly",
+            "version": release_version,
+            "origin": origin,
+            "installer_url": installer_url,
+            "ed25519_pubkey_pem": ed25519_pubkey_pem,
+            "arch_urls": {
+                "x86_64": x86_64_urls,
+                "aarch64": aarch64_urls,
+            },
+            "one_line_command": one_line_command,
+        }
+    }))
 }
 
 pub async fn revoke(mut session: AuthJwt, Path(asset): Path<Uuid>) -> ApiResult<Value> {
@@ -408,8 +497,12 @@ pub async fn sbom(
     if json.len() > 2 * 1024 * 1024 {
         return Err(ApiError::invalid("Package inventory is too large"));
     }
+    let asset_id: Uuid = sqlx::query_scalar("SELECT asset_id FROM server_agents WHERE id = $1")
+        .bind(agent)
+        .fetch_one(&mut *tx)
+        .await?;
     let hash = Sha256::digest(&json);
-    sqlx::query(
+    let upsert_res = sqlx::query(
         "INSERT INTO sbom_snapshots (tenant_id, agent_id, inventory_hash, packages)
          VALUES ($1, $2, $3, $4)
          ON CONFLICT (tenant_id, agent_id) DO UPDATE SET inventory_hash = excluded.inventory_hash,
@@ -422,6 +515,19 @@ pub async fn sbom(
     .bind(sqlx::types::Json(packages))
     .execute(&mut *tx)
     .await?;
+    if upsert_res.rows_affected() == 1 {
+        sqlx::query(
+            "INSERT INTO jobs (queue_name, job_type, tenant_id, payload, status)
+             VALUES ('default', 'cve.match_agent', $1, $2, 'pending')
+             ON CONFLICT (tenant_id, (payload->>'agent_id'))
+             WHERE queue_name = 'default' AND job_type = 'cve.match_agent' AND status = 'pending'
+             DO NOTHING",
+        )
+        .bind(tenant)
+        .bind(json!({"agent_id": agent, "asset_id": asset_id}))
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
     success(json!({"inventory_hash": HEXLOWER.encode(&hash)}))
 }
@@ -459,6 +565,7 @@ pub async fn cis(
         .bind(agent)
         .fetch_one(&mut *tx)
         .await?;
+    let mut failed_fingerprints = Vec::with_capacity(input.failed.len());
     for rule in input.failed {
         let (fingerprint, title) = match rule {
             CisRule::SshPermitRootLogin => (
@@ -478,7 +585,8 @@ pub async fn cis(
                 "CIS firewall: enable and configure the local firewall",
             ),
         };
-        record(
+        failed_fingerprints.push(fingerprint);
+        let inserted = record(
             &mut tx,
             asset,
             NewFinding {
@@ -489,6 +597,43 @@ pub async fn cis(
                 exposure: Exposure::InternalOnly,
             },
         )
+        .await?;
+        if inserted.is_none() {
+            sqlx::query(
+                "UPDATE findings SET last_seen_at = now()
+                 WHERE asset_id = $1 AND fingerprint = $2",
+            )
+            .bind(asset)
+            .bind(fingerprint)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    let resolved: Vec<(Uuid, String)> = sqlx::query_as(
+        "UPDATE findings
+         SET status = 'resolved', updated_at = now()
+         WHERE asset_id = $1
+           AND fingerprint LIKE 'cis:%'
+           AND status IN ('open', 'in_progress')
+           AND NOT (fingerprint = ANY($2::text[]))
+         RETURNING id, status",
+    )
+    .bind(asset)
+    .bind(&failed_fingerprints)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (finding_id, _status) in resolved {
+        sqlx::query(
+            "INSERT INTO audit_logs (tenant_id, action, target_id, details)
+             VALUES (app_current_tenant_id(), 'finding.status_changed', $1, $2)",
+        )
+        .bind(finding_id)
+        .bind(json!({
+            "actor_id": Value::Null,
+            "new_status": "resolved",
+            "reason": "cis_rule_passed",
+        }))
+        .execute(&mut *tx)
         .await?;
     }
     tx.commit().await?;

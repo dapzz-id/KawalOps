@@ -413,3 +413,236 @@ async fn critical_production_finding_queues_email_and_slack_with_retry() {
     assert_eq!(calls.iter().filter(|call| *call == "email").count(), 2);
     assert_eq!(calls.iter().filter(|call| *call == "slack").count(), 1);
 }
+
+#[tokio::test]
+#[ignore = "requires migrated PostgreSQL and KAWALOPS_TEST_DATABASE_URL"]
+async fn streaming_cve_sync_and_matcher_deduplicate_adjust_context_and_autoresolve() {
+    use kawalops_backend::app::{
+        jobs::cve_sync_job,
+        services::cve_matcher_service::CveMatcherService,
+    };
+    use serde_json::json;
+
+    let pool = app_pool().await;
+    let tenant_a = Uuid::new_v4();
+    let tenant_b = Uuid::new_v4();
+
+    let mut tx_a = begin_tenant_rls_transaction(&pool, tenant_a).await.unwrap();
+    insert_tenant(&mut tx_a, tenant_a).await;
+    let user_a = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO users (id, email, password_hash, tenant_locators) VALUES ($1, $2, 'fixture', ARRAY[$3])",
+    )
+    .bind(user_a)
+    .bind(format!("cve-{tenant_a}@example.test"))
+    .bind(tenant_a)
+    .execute(&mut *tx_a)
+    .await
+    .unwrap();
+    let asset_a: Uuid = sqlx::query_scalar(
+        "INSERT INTO assets (tenant_id, name, identifier, asset_type, environment, status)
+         VALUES ($1, 'Prod Web 01', 'prod-web-01', 'server', 'Production', 'active') RETURNING id",
+    )
+    .bind(tenant_a)
+    .fetch_one(&mut *tx_a)
+    .await
+    .unwrap();
+    let agent_a: Uuid = sqlx::query_scalar(
+        "INSERT INTO server_agents (tenant_id, asset_id) VALUES ($1, $2) RETURNING id",
+    )
+    .bind(tenant_a)
+    .bind(asset_a)
+    .fetch_one(&mut *tx_a)
+    .await
+    .unwrap();
+
+    let initial_packages = json!([
+        {
+            "key": {"ecosystem": "deb", "name": "openssh-server", "architecture": "amd64"},
+            "version": "1:9.6p1-3ubuntu13.3",
+            "active": true
+        },
+        {
+            "key": {"ecosystem": "runtime", "name": "openssl", "architecture": "x86_64"},
+            "version": "3.0.13",
+            "active": false
+        }
+    ]);
+    sqlx::query(
+        "INSERT INTO sbom_snapshots (tenant_id, agent_id, inventory_hash, packages)
+         VALUES ($1, $2, decode(repeat('11', 32), 'hex'), $3)",
+    )
+    .bind(tenant_a)
+    .bind(agent_a)
+    .bind(&initial_packages)
+    .execute(&mut *tx_a)
+    .await
+    .unwrap();
+    tx_a.commit().await.unwrap();
+
+    // Separate tenant B to confirm RLS isolation of SBOM & findings
+    let mut tx_b = begin_tenant_rls_transaction(&pool, tenant_b).await.unwrap();
+    insert_tenant(&mut tx_b, tenant_b).await;
+    tx_b.commit().await.unwrap();
+
+    // 1. Stream OSV JSON array feed (USN-6859-1 aliased to CVE-2024-6387)
+    let osv_feed = br#"[
+        {
+            "id": "USN-6859-1",
+            "aliases": ["CVE-2024-6387"],
+            "summary": "OpenSSH regreSSHion RCE",
+            "database_specific": {"cvss_score": 8.1, "severity": "HIGH"},
+            "affected": [{
+                "package": {"ecosystem": "Ubuntu:24.04", "name": "openssh-server"},
+                "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1:9.6p1-3ubuntu13.4"}]}]
+            }]
+        }
+    ]"#;
+    let osv_summary = cve_sync_job::sync_advisory_stream(
+        &pool,
+        "osv",
+        tokio::io::BufReader::new(&osv_feed[..]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(osv_summary.rows_upserted, 1);
+    assert!(osv_summary.queued_agents >= 1);
+
+    // 2. Stream NVD 2.0 feed containing duplicate CVE-2024-6387 + CVE-2024-5535 on openssl
+    let nvd_feed = br#"{"format":"NVD_CVE","vulnerabilities":[
+        {"cve":{
+            "id":"CVE-2024-6387",
+            "descriptions":[{"lang":"en","value":"OpenSSH unauthenticated RCE"}],
+            "metrics":{"cvssMetricV31":[{"cvssData":{"baseScore":8.1,"baseSeverity":"HIGH"}}]},
+            "configurations":[{"nodes":[{"cpeMatch":[{"vulnerable":true,"criteria":"cpe:2.3:a:openbsd:openssh-server:*:*:*:*:*:*:*:*","versionStartIncluding":"1:8.5p1","versionEndExcluding":"1:9.6p1-3ubuntu13.4"}]}]}]
+        }},
+        {"cve":{
+            "id":"CVE-2024-5535",
+            "descriptions":[{"lang":"en","value":"OpenSSL SSL_select_next_proto overread"}],
+            "metrics":{"cvssMetricV31":[{"cvssData":{"baseScore":7.5,"baseSeverity":"HIGH"}}]},
+            "configurations":[{"nodes":[{"cpeMatch":[{"vulnerable":true,"criteria":"cpe:2.3:a:openssl:openssl:*:*:*:*:*:*:*:*","versionStartIncluding":"3.0.0","versionEndExcluding":"3.0.15"}]}]}]
+        }}
+    ]}"#;
+    let nvd_summary = cve_sync_job::sync_advisory_stream(
+        &pool,
+        "nvd",
+        tokio::io::BufReader::new(&nvd_feed[..]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(nvd_summary.rows_upserted, 2);
+
+    // 3. Process queued `cve.match_agent` job for tenant A via RLS worker
+    let processed = cve_sync_job::tick_one_tenant_cve_jobs(&pool, tenant_a)
+        .await
+        .unwrap();
+    assert_eq!(processed, 1);
+
+    let mut tx_a = begin_tenant_rls_transaction(&pool, tenant_a).await.unwrap();
+    let rows: Vec<(String, String, String, f64, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+        "SELECT fingerprint, status, exposure, contextual_risk_score::float8, last_seen_at
+         FROM findings WHERE asset_id = $1 ORDER BY fingerprint",
+    )
+    .bind(asset_a)
+    .fetch_all(&mut *tx_a)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2, "CVE-2024-6387 must be deduplicated across OSV/NVD");
+    assert_eq!(rows[0].0, "cve:CVE-2024-5535:runtime:openssl");
+    assert_eq!(rows[0].2, "inactive_package_confirmed");
+    assert!((rows[0].3 - 7.0).abs() < 1e-6); // 7.5 + 1.0 (Production) - 1.5 (Inactive) = 7.0
+    assert_eq!(rows[1].0, "cve:CVE-2024-6387:deb:openssh-server");
+    assert_eq!(rows[1].2, "internal_only");
+    assert!((rows[1].3 - 9.1).abs() < 1e-6); // 8.1 + 1.0 (Production) = 9.1 (Critical)
+    let first_seen = rows[1].4;
+
+    // 4. Re-running matcher updates `last_seen_at` without creating duplicates
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    let rerun = CveMatcherService::match_agent(&mut tx_a, agent_a)
+        .await
+        .unwrap();
+    assert_eq!(rerun.created_count, 0);
+    assert_eq!(rerun.updated_count, 2);
+    let (total_findings, seen_after): (i64, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
+        "SELECT count(*), max(last_seen_at) FROM findings WHERE asset_id = $1 AND fingerprint = 'cve:CVE-2024-6387:deb:openssh-server'",
+    )
+    .bind(asset_a)
+    .fetch_one(&mut *tx_a)
+    .await
+    .unwrap();
+    assert_eq!(total_findings, 1);
+    assert!(seen_after > first_seen);
+
+    // 5. Flip openssl active=true & patch openssh-server -> score raises for openssl & openssh auto-resolves
+    let updated_packages = json!([
+        {
+            "key": {"ecosystem": "deb", "name": "openssh-server", "architecture": "amd64"},
+            "version": "1:9.6p1-3ubuntu13.4",
+            "active": true
+        },
+        {
+            "key": {"ecosystem": "runtime", "name": "openssl", "architecture": "x86_64"},
+            "version": "3.0.13",
+            "active": true
+        }
+    ]);
+    sqlx::query(
+        "UPDATE sbom_snapshots SET inventory_hash = decode(repeat('22', 32), 'hex'), packages = $2, updated_at = now()
+         WHERE agent_id = $1",
+    )
+    .bind(agent_a)
+    .bind(&updated_packages)
+    .execute(&mut *tx_a)
+    .await
+    .unwrap();
+
+    let patched_summary = CveMatcherService::match_agent(&mut tx_a, agent_a)
+        .await
+        .unwrap();
+    assert_eq!(patched_summary.auto_resolved_count, 1);
+    assert_eq!(patched_summary.asset_posture_score, 92); // 100 - 8 (1 High) = 92
+
+    let openssh_status: String = sqlx::query_scalar(
+        "SELECT status FROM findings WHERE asset_id = $1 AND fingerprint = 'cve:CVE-2024-6387:deb:openssh-server'",
+    )
+    .bind(asset_a)
+    .fetch_one(&mut *tx_a)
+    .await
+    .unwrap();
+    assert_eq!(openssh_status, "resolved");
+
+    let (openssl_exposure, openssl_score): (String, f64) = sqlx::query_as(
+        "SELECT exposure, contextual_risk_score::float8 FROM findings WHERE asset_id = $1 AND fingerprint = 'cve:CVE-2024-5535:runtime:openssl'",
+    )
+    .bind(asset_a)
+    .fetch_one(&mut *tx_a)
+    .await
+    .unwrap();
+    assert_eq!(openssl_exposure, "internal_only");
+    assert!((openssl_score - 8.5).abs() < 1e-6); // 7.5 + 1.0 (Production) + 0.0 (InternalOnly) = 8.5
+
+    let auto_resolve_audit: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_logs WHERE action = 'finding.status_changed' AND details->>'reason' = 'package_patched_or_removed'",
+    )
+    .fetch_one(&mut *tx_a)
+    .await
+    .unwrap();
+    assert_eq!(auto_resolve_audit, 1);
+    tx_a.commit().await.unwrap();
+
+    // 6. Confirm Tenant B sees 0 rows from Tenant A under RLS
+    let mut tx_b = begin_tenant_rls_transaction(&pool, tenant_b).await.unwrap();
+    let leaked_findings: i64 = sqlx::query_scalar("SELECT count(*) FROM findings WHERE asset_id = $1")
+        .bind(asset_a)
+        .fetch_one(&mut *tx_b)
+        .await
+        .unwrap();
+    assert_eq!(leaked_findings, 0);
+    let leaked_sbom: i64 = sqlx::query_scalar("SELECT count(*) FROM sbom_snapshots WHERE agent_id = $1")
+        .bind(agent_a)
+        .fetch_one(&mut *tx_b)
+        .await
+        .unwrap();
+    assert_eq!(leaked_sbom, 0);
+    tx_b.rollback().await.unwrap();
+}

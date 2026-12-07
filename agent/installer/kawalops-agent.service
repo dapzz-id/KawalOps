@@ -1,0 +1,45 @@
+# KawalOps Server Security Agent — Read-Only systemd Unit
+# Dipasang ke /etc/systemd/system/kawalops-agent.service oleh install-kawalops-agent.sh
+
+[Unit]
+Description=KawalOps Server Security Agent (Read-Only Telemetry & Auditing)
+Documentation=https://kawalops.example.com
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kawalops-agent
+Group=kawalops-agent
+EnvironmentFile=/etc/kawalops-agent/agent.env
+ExecStart=/usr/local/bin/kawalops-agent --mode=readonly
+
+Restart=always
+RestartSec=10
+
+# Batas keras resource host klien (< 30 MB RAM & < 2% CPU rata-rata)
+MemoryAccounting=true
+MemoryHigh=24M
+MemoryMax=30M
+CPUAccounting=true
+CPUQuota=15%
+
+# Minimal privilege: izinkan baca file config root-only (seperti /etc/ssh/sshd_config)
+# tanpa menjalankan proses sebagai UID 0 dan tanpa akses tulis di luar /var/lib/kawalops-agent.
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+AmbientCapabilities=CAP_DAC_READ_SEARCH
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/kawalops-agent
+RestrictSUIDSGID=true
+LockPersonality=true
+UMask=0077
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=kawalops-agent
+
+[Install]
+WantedBy=multi-user.target

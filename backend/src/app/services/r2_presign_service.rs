@@ -156,6 +156,28 @@ impl R2PresignService {
         })
     }
 
+    /// Generates a `GET` Direct Presigned URL (5-15 minutes) for signed `kawalops-agent`
+    /// release artifacts under `agent-releases/<version>/...` in the private R2 bucket.
+    pub fn presign_agent_release_download(
+        &self,
+        release_key: &str,
+        ttl_seconds: Option<u64>,
+    ) -> Result<PresignedUrlOutput, R2PresignError> {
+        let ttl = self.resolve_and_validate_ttl(ttl_seconds)?;
+        Self::verify_agent_release_key(release_key)?;
+
+        let action = self.bucket.get_object(Some(&self.credentials), release_key);
+        let signed_url = action.sign(Duration::from_secs(ttl));
+
+        Ok(PresignedUrlOutput {
+            url: signed_url.into(),
+            method: "GET",
+            object_key: release_key.to_string(),
+            expires_in_seconds: ttl,
+            required_headers: Vec::new(),
+        })
+    }
+
     fn resolve_and_validate_ttl(&self, override_ttl: Option<u64>) -> Result<u64, R2PresignError> {
         let ttl = override_ttl.unwrap_or(self.config.presign_ttl_seconds);
         if !(StorageR2Config::MIN_PRESIGN_TTL_SECONDS..=StorageR2Config::MAX_PRESIGN_TTL_SECONDS)
@@ -205,6 +227,34 @@ impl R2PresignService {
                 "object key must reside strictly under `<tenant_id>/` without traversal".to_string(),
             ));
         }
+        Ok(())
+    }
+
+    fn verify_agent_release_key(key: &str) -> Result<(), R2PresignError> {
+        if !key.starts_with("agent-releases/")
+            || key.contains("..")
+            || key.contains('\\')
+            || key.contains("//")
+            || key.contains('\0')
+        {
+            return Err(R2PresignError::UnsafeObjectKey(
+                "agent release key must reside strictly under `agent-releases/`".to_string(),
+            ));
+        }
+
+        let file_name = key.rsplit('/').next().unwrap_or("");
+        if !matches!(
+            file_name,
+            "kawalops-agent"
+                | "kawalops-agent.sha256"
+                | "kawalops-agent.sig"
+                | "install-kawalops-agent.sh"
+        ) {
+            return Err(R2PresignError::UnsafeObjectKey(
+                "disallowed agent release artifact filename".to_string(),
+            ));
+        }
+
         Ok(())
     }
 }

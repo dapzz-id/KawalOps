@@ -288,6 +288,16 @@ async fn agent_mtls_enrollment_rotation_and_revocation() {
             .status(),
         StatusCode::CONFLICT
     );
+    let mut sbom_tx = begin_tenant_rls_transaction(&pool, tenant).await.unwrap();
+    let queued_cve_jobs: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM jobs WHERE job_type = 'cve.match_agent' AND payload->>'agent_id' = $1",
+    )
+    .bind(agent)
+    .fetch_one(&mut *sbom_tx)
+    .await
+    .unwrap();
+    assert_eq!(queued_cve_jobs, 1);
+    sbom_tx.rollback().await.unwrap();
     assert_eq!(
         first
             .post(format!("{endpoint}/cis"))
@@ -298,7 +308,25 @@ async fn agent_mtls_enrollment_rotation_and_revocation() {
             .status(),
         StatusCode::OK
     );
+    assert_eq!(
+        first
+            .post(format!("{endpoint}/cis"))
+            .json(&json!({"failed":[]}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
     let mut tx = begin_tenant_rls_transaction(&pool, tenant).await.unwrap();
+    let cis_status: String = sqlx::query_scalar(
+        "SELECT status FROM findings WHERE asset_id = $1 AND fingerprint = 'cis:ssh-permit-root-login'",
+    )
+    .bind(asset)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(cis_status, "resolved");
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM server_metrics WHERE server_id = $1")
             .bind(asset)
@@ -596,6 +624,30 @@ async fn control_plane_http_enforces_mfa_roles_and_tenant_rls() {
     assert_eq!(status, StatusCode::OK, "{asset}");
     assert_eq!(asset["data"]["asset_score"], 100);
     let asset_a: Uuid = asset["data"]["id"].as_str().unwrap().parse().unwrap();
+    let (enroll_status, enroll_resp) = request(
+        &app,
+        "POST",
+        &format!("/api/v1/assets/{asset_a}/agent/enrollment-token"),
+        Some(token),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(enroll_status, StatusCode::OK, "{enroll_resp}");
+    assert!(!enroll_resp["data"]["token"].as_str().unwrap().is_empty());
+    assert_eq!(enroll_resp["data"]["expires_in_seconds"], 900);
+    assert_eq!(enroll_resp["data"]["install"]["mode"], "readonly");
+    assert!(enroll_resp["data"]["install"]["installer_url"]
+        .as_str()
+        .unwrap()
+        .contains("X-Amz-Signature="));
+    assert!(enroll_resp["data"]["install"]["arch_urls"]["x86_64"]["sig_url"]
+        .as_str()
+        .unwrap()
+        .contains("kawalops-agent.sig"));
+    assert!(enroll_resp["data"]["install"]["one_line_command"]
+        .as_str()
+        .unwrap()
+        .contains("--mode=readonly"));
     let finding_a = Uuid::new_v4();
     let mut tx = begin_tenant_rls_transaction(&pool, owner.active_tenant_id)
         .await
@@ -1021,4 +1073,57 @@ fn native_bare_metal_infra_configs_exist_and_enforce_guardrails() {
     let env_example =
         std::fs::read_to_string(repo_root.join(".env.example")).expect(".env.example");
     assert!(env_example.contains("127.0.0.1:5432/kawalops"));
+}
+
+#[test]
+fn r2_presign_and_agent_installer_enforce_ed25519_and_readonly_guardrails() {
+    let r2_cfg = sample_test_config().storage_r2;
+    let service = R2PresignService::new(r2_cfg).expect("init R2PresignService");
+
+    for key in [
+        "agent-releases/0.1.0/x86_64-unknown-linux-musl/kawalops-agent",
+        "agent-releases/0.1.0/x86_64-unknown-linux-musl/kawalops-agent.sha256",
+        "agent-releases/0.1.0/x86_64-unknown-linux-musl/kawalops-agent.sig",
+        "agent-releases/0.1.0/aarch64-unknown-linux-musl/kawalops-agent",
+        "agent-releases/0.1.0/install-kawalops-agent.sh",
+    ] {
+        let out = service
+            .presign_agent_release_download(key, Some(900))
+            .expect("valid agent release presign");
+        assert_eq!(out.method, "GET");
+        assert_eq!(out.expires_in_seconds, 900);
+        assert!(out.url.contains("X-Amz-Expires=900"));
+    }
+
+    assert!(matches!(
+        service
+            .presign_agent_release_download("agent-releases/../etc/shadow", Some(600))
+            .unwrap_err(),
+        R2PresignError::UnsafeObjectKey(_)
+    ));
+    assert!(matches!(
+        service
+            .presign_agent_release_download("other-prefix/kawalops-agent", Some(600))
+            .unwrap_err(),
+        R2PresignError::UnsafeObjectKey(_)
+    ));
+
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap();
+    let installer =
+        std::fs::read_to_string(repo_root.join("agent/installer/install-kawalops-agent.sh"))
+            .expect("agent installer script");
+    assert!(installer.contains("--mode=readonly"));
+    assert!(installer.contains("sha256sum"));
+    assert!(installer.contains("openssl pkeyutl -verify"));
+    assert!(installer.contains("MemoryMax=30M"));
+    assert!(installer.contains("CAP_DAC_READ_SEARCH"));
+    assert!(installer.contains("KAWALOPS_AGENT_ENROLLMENT_TOKEN"));
+
+    let service_unit =
+        std::fs::read_to_string(repo_root.join("agent/installer/kawalops-agent.service"))
+            .expect("agent systemd unit");
+    assert!(service_unit.contains("ExecStart=/usr/local/bin/kawalops-agent --mode=readonly"));
+    assert!(service_unit.contains("MemoryMax=30M"));
 }
