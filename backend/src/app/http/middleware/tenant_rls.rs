@@ -14,7 +14,7 @@ pub const RLS_TENANT_SETTING_KEY: &str = "app.current_tenant_id";
 pub async fn begin_tenant_rls_transaction(
     pool: &PgPool,
     tenant_id: Uuid,
-) -> Result<Transaction<'_, Postgres>, sqlx::Error> {
+) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let tenant_str = tenant_id.to_string();
 

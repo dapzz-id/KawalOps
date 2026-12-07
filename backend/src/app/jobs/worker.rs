@@ -2,6 +2,7 @@ use sqlx::PgPool;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use crate::app::http::middleware::tenant_rls::begin_tenant_rls_transaction;
 use crate::app::models::job::{JobQueueKind, JobRecord};
 
 /// SQL claim query utilizing `FOR UPDATE SKIP LOCKED` for lock-free concurrent job polling
@@ -76,6 +77,10 @@ impl JobQueueWorker {
         max_attempts: i32,
     ) -> Result<Uuid, sqlx::Error> {
         let id = Uuid::new_v4();
+        let mut tx = match tenant_id {
+            Some(tenant_id) => begin_tenant_rls_transaction(pool, tenant_id).await?,
+            None => pool.begin().await?,
+        };
         sqlx::query(
             r#"
             INSERT INTO jobs (id, queue_name, job_type, tenant_id, payload, status, attempts, max_attempts)
@@ -88,8 +93,9 @@ impl JobQueueWorker {
         .bind(tenant_id)
         .bind(payload)
         .bind(max_attempts.max(1))
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
 
         Ok(id)
     }

@@ -1,8 +1,82 @@
-use axum::{routing::get, Router};
+use axum::{
+    routing::{get, post},
+    Router,
+};
 
-use crate::{app::http::controllers::health_controller, bootstrap::app_state::AppState};
+use crate::{
+    app::http::controllers::{
+        asset_controller, auth_controller, finding_controller, health_controller,
+        notification_controller, team_controller,
+    },
+    bootstrap::app_state::AppState,
+};
 
 /// Control Plane REST API routes (`/api/v1/*`).
 pub fn router() -> Router<AppState> {
-    Router::new().route("/api/v1/health", get(health_controller::health_check))
+    Router::new()
+        .route("/api/v1/health", get(health_controller::health_check))
+        .route("/api/v1/auth/register", post(auth_controller::register))
+        .route("/api/v1/auth/login", post(auth_controller::login))
+        .route("/api/v1/auth/mfa/setup", post(auth_controller::setup_mfa))
+        .route("/api/v1/auth/mfa/verify", post(auth_controller::verify_mfa))
+        .route(
+            "/api/v1/auth/switch-tenant",
+            post(auth_controller::switch_tenant),
+        )
+        .route("/api/v1/auth/logout", post(auth_controller::logout))
+        .route(
+            "/api/v1/team/ownership/transfer",
+            post(team_controller::transfer_ownership),
+        )
+        .route(
+            "/api/v1/team/members",
+            get(team_controller::members).post(team_controller::invite),
+        )
+        .route(
+            "/api/v1/team/members/:id",
+            axum::routing::delete(team_controller::remove),
+        )
+        .route(
+            "/api/v1/team/invitations/:id/accept",
+            post(team_controller::accept_invitation),
+        )
+        .route(
+            "/api/v1/team/members/:id/role",
+            axum::routing::patch(team_controller::change_role),
+        )
+        .route(
+            "/api/v1/team/members/:id/mfa/reset",
+            post(team_controller::reset_mfa),
+        )
+        .route("/api/v1/audit-logs", get(team_controller::audit_logs))
+        .route(
+            "/api/v1/assets",
+            get(asset_controller::list).post(asset_controller::create),
+        )
+        .route(
+            "/api/v1/assets/:id",
+            get(asset_controller::detail)
+                .put(asset_controller::update)
+                .delete(asset_controller::delete),
+        )
+        .route("/api/v1/findings", get(finding_controller::list))
+        .route("/api/v1/findings/:id", get(finding_controller::detail))
+        .route(
+            "/api/v1/findings/:id/status",
+            axum::routing::patch(finding_controller::triage),
+        )
+        .route("/api/v1/dashboard/kpi", get(finding_controller::dashboard))
+        .route(
+            "/api/v1/notification-channels",
+            get(notification_controller::list).post(notification_controller::create),
+        )
+        .route(
+            "/api/v1/notification-channels/:id",
+            axum::routing::put(notification_controller::update)
+                .delete(notification_controller::delete),
+        )
+        .route(
+            "/api/v1/notification-channels/:id/test",
+            post(notification_controller::test),
+        )
 }

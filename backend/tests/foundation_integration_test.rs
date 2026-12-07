@@ -27,6 +27,334 @@ use kawalops_backend::{
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[tokio::test]
+#[ignore = "requires migrated PostgreSQL and KAWALOPS_TEST_DATABASE_URL"]
+async fn control_plane_http_enforces_mfa_roles_and_tenant_rls() {
+    use chrono::{Duration, Utc};
+    use kawalops_backend::{
+        app::{
+            http::middleware::tenant_rls::begin_tenant_rls_transaction,
+            services::auth_service::SessionClaims,
+        },
+        bootstrap::database::connect_lazy_pool,
+    };
+    use serde_json::{json, Value};
+
+    async fn request(
+        app: &axum::Router,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder()
+            .uri(path)
+            .method(method)
+            .header("content-type", "application/json");
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        let response = app
+            .clone()
+            .oneshot(request.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).expect("API JSON response"),
+        )
+    }
+
+    fn totp(secret: &str) -> String {
+        use hmac::{Hmac, Mac};
+        let secret = data_encoding::BASE32_NOPAD
+            .decode(secret.as_bytes())
+            .unwrap();
+        let mut mac = Hmac::<sha1::Sha1>::new_from_slice(&secret).unwrap();
+        mac.update(&(Utc::now().timestamp() as u64 / 30).to_be_bytes());
+        let digest = mac.finalize().into_bytes();
+        let index = (digest[19] & 15) as usize;
+        let value = u32::from_be_bytes(digest[index..index + 4].try_into().unwrap()) & 0x7fff_ffff;
+        format!("{:06}", value % 1_000_000)
+    }
+
+    let mut config = sample_test_config();
+    config.database.url =
+        std::env::var("KAWALOPS_TEST_DATABASE_URL").expect("migrated test database URL");
+    let pool = connect_lazy_pool(&config.database).unwrap();
+    let state = AppState::new(config, Some(pool.clone()))
+        .unwrap()
+        .with_control_plane(&[2; 32], &[3; 32]);
+    let auth = state.auth.clone().unwrap();
+    let app = build_router(state);
+    let suffix = Uuid::new_v4();
+    let (status, registered) = request(&app, "POST", "/api/v1/auth/register", None, json!({"email": format!("a-{suffix}@example.test"), "password": "integration test password", "organization_name": "Test A", "organization_slug": format!("a-{suffix}")})).await;
+    assert_eq!(status, StatusCode::OK, "{registered}");
+    let challenge = registered["data"]["token"].as_str().unwrap();
+    for path in ["/api/v1/assets", "/api/v1/findings", "/api/v1/audit-logs"] {
+        let (status, response) = request(&app, "GET", path, Some(challenge), Value::Null).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(response["error"]["code"], "mfa_required");
+    }
+    let (status, setup) = request(
+        &app,
+        "POST",
+        "/api/v1/auth/mfa/setup",
+        Some(challenge),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{setup}");
+    let code = totp(setup["data"]["totp_secret"].as_str().unwrap());
+    let (status, verified) = request(
+        &app,
+        "POST",
+        "/api/v1/auth/mfa/verify",
+        Some(challenge),
+        json!({"code": code}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{verified}");
+    assert_eq!(
+        verified["data"]["recovery_codes"].as_array().unwrap().len(),
+        10
+    );
+    let token = verified["data"]["token"].as_str().unwrap();
+    let owner = auth.verify(token).unwrap();
+    assert_eq!(owner.role, "owner");
+
+    let tenant_b = Uuid::new_v4();
+    let asset_b = Uuid::new_v4();
+    let finding_b = Uuid::new_v4();
+    let mut tx = begin_tenant_rls_transaction(&pool, tenant_b).await.unwrap();
+    sqlx::query("INSERT INTO tenants (tenant_id, name, slug) VALUES ($1, 'B', $2)")
+        .bind(tenant_b)
+        .bind(format!("b-{suffix}"))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO assets (tenant_id, id, name, identifier, asset_type, environment, status) VALUES ($1, $2, 'B', 'server-b', 'server', 'Production', 'active')")
+        .bind(tenant_b).bind(asset_b).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO findings (tenant_id, id, asset_id, title, source_severity, exposure, contextual_risk_score, severity, fingerprint) VALUES ($1, $2, $3, 'B', 'critical', 'internal_only', 9, 'critical', 'b')")
+        .bind(tenant_b).bind(finding_b).bind(asset_b).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+
+    for (method, path, body) in [
+        ("GET", format!("/api/v1/assets/{asset_b}"), Value::Null),
+        (
+            "DELETE",
+            format!("/api/v1/assets/{asset_b}"),
+            json!({"confirm":true}),
+        ),
+        ("GET", format!("/api/v1/findings/{finding_b}"), Value::Null),
+        (
+            "PATCH",
+            format!("/api/v1/findings/{finding_b}/status"),
+            json!({"status":"resolved"}),
+        ),
+    ] {
+        let (status, body) = request(&app, method, &path, Some(token), body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}: {body}");
+    }
+
+    let mut tx = begin_tenant_rls_transaction(&pool, tenant_b).await.unwrap();
+    sqlx::query("INSERT INTO tenant_memberships (tenant_id, user_id, role, status) VALUES ($1, $2, 'read_only_auditor', 'active')")
+        .bind(tenant_b).bind(owner.sub).execute(&mut *tx).await.unwrap();
+    sqlx::query(
+        "UPDATE users SET tenant_locators = array_append(tenant_locators, $2) WHERE id = $1",
+    )
+    .bind(owner.sub)
+    .bind(tenant_b)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let (status, switched) = request(
+        &app,
+        "POST",
+        "/api/v1/auth/switch-tenant",
+        Some(token),
+        json!({"tenant_id": tenant_b}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{switched}");
+    let switched = switched["data"]["token"].as_str().unwrap();
+    let switched_claims = auth.verify(switched).unwrap();
+    assert_eq!(switched_claims.active_tenant_id, tenant_b);
+    assert_eq!(switched_claims.role, "read_only_auditor");
+    let (status, _) = request(
+        &app,
+        "GET",
+        &format!("/api/v1/assets/{asset_b}"),
+        Some(switched),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = request(
+        &app,
+        "DELETE",
+        &format!("/api/v1/assets/{asset_b}"),
+        Some(switched),
+        json!({"confirm":true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let asset_input = json!({"asset_type":"server", "name":"Test A", "identifier":"server-a", "environment":"Production"});
+    let (status, asset) = request(
+        &app,
+        "POST",
+        "/api/v1/assets",
+        Some(token),
+        asset_input.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{asset}");
+    assert_eq!(asset["data"]["asset_score"], 100);
+    let asset_a: Uuid = asset["data"]["id"].as_str().unwrap().parse().unwrap();
+    let finding_a = Uuid::new_v4();
+    let mut tx = begin_tenant_rls_transaction(&pool, owner.active_tenant_id)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE assets SET status = 'active' WHERE id = $1")
+        .bind(asset_a)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE assets SET status = 'offline' WHERE id = $1")
+        .bind(asset_a)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO findings (tenant_id, id, asset_id, title, source_severity, exposure, contextual_risk_score, severity, fingerprint) VALUES ($1, $2, $3, 'A', 'critical', 'internal_only', 9, 'critical', 'a')")
+        .bind(owner.active_tenant_id).bind(finding_a).bind(asset_a).execute(&mut *tx).await.unwrap();
+    let mut role_tokens = Vec::new();
+    for role in ["admin", "security_analyst", "devops", "read_only_auditor"] {
+        let user = Uuid::new_v4();
+        let sid = Uuid::new_v4();
+        sqlx::query("INSERT INTO users (id, email, password_hash, tenant_locators) VALUES ($1, $2, 'fixture', ARRAY[$3])")
+            .bind(user).bind(format!("{role}-{suffix}@example.test")).bind(owner.active_tenant_id).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO tenant_memberships (tenant_id, user_id, role, status) VALUES ($1, $2, $3, 'active')")
+            .bind(owner.active_tenant_id).bind(user).bind(role).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO user_sessions (tenant_id, id, user_id, session_version, expires_at, mfa_verified_at) VALUES ($1, $2, $3, 0, now() + interval '1 hour', now())")
+            .bind(owner.active_tenant_id).bind(sid).bind(user).execute(&mut *tx).await.unwrap();
+        let claims = SessionClaims {
+            sub: user,
+            sid,
+            role: role.to_owned(),
+            mfa: true,
+            exp: (Utc::now() + Duration::hours(1)).timestamp(),
+            ..owner.clone()
+        };
+        role_tokens.push((role, auth.issue(&claims).unwrap()));
+    }
+    tx.commit().await.unwrap();
+    let (status, kpi) = request(
+        &app,
+        "GET",
+        "/api/v1/dashboard/kpi",
+        Some(token),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{kpi}");
+    assert_eq!(kpi["data"]["security_posture_score"], 85.0);
+    assert_eq!(kpi["data"]["servers"]["offline"], 1);
+
+    let path = format!("/api/v1/findings/{finding_a}/status");
+    for (role, token) in role_tokens {
+        let (read, _) = request(&app, "GET", "/api/v1/assets", Some(&token), Value::Null).await;
+        assert_eq!(read, StatusCode::OK, "{role}");
+        let (audit, _) =
+            request(&app, "GET", "/api/v1/audit-logs", Some(&token), Value::Null).await;
+        assert_eq!(
+            audit,
+            if role == "devops" {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::OK
+            },
+            "{role}"
+        );
+        let (triage, body) = request(
+            &app,
+            "PATCH",
+            &path,
+            Some(&token),
+            json!({"status":"accepted_risk","reason":"fixture"}),
+        )
+        .await;
+        assert_eq!(
+            triage,
+            if matches!(role, "admin" | "security_analyst") {
+                StatusCode::OK
+            } else {
+                StatusCode::FORBIDDEN
+            },
+            "{role}: {body}"
+        );
+        let (delete, _) = request(
+            &app,
+            "DELETE",
+            &format!("/api/v1/assets/{asset_a}"),
+            Some(&token),
+            json!({"confirm":false}),
+        )
+        .await;
+        assert_eq!(
+            delete,
+            if role == "admin" {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::FORBIDDEN
+            },
+            "{role}"
+        );
+    }
+    let (deleted, response) = request(
+        &app,
+        "DELETE",
+        &format!("/api/v1/assets/{asset_a}"),
+        Some(token),
+        json!({"confirm":true}),
+    )
+    .await;
+    assert_eq!(deleted, StatusCode::OK, "{response}");
+    let (read, _) = request(
+        &app,
+        "GET",
+        &format!("/api/v1/findings/{finding_a}"),
+        Some(token),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(read, StatusCode::NOT_FOUND);
+
+    let (reset, body) = request(
+        &app,
+        "POST",
+        &format!("/api/v1/team/members/{}/mfa/reset", owner.sub),
+        Some(token),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(reset, StatusCode::OK, "{body}");
+    for stale_token in [token, switched] {
+        let (status, _) = request(
+            &app,
+            "GET",
+            "/api/v1/assets",
+            Some(stale_token),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+}
+
 fn sample_test_config() -> Config {
     Config {
         app: AppConfig {
@@ -245,7 +573,15 @@ fn r2_presign_enforces_tenant_prefix_ttl_size_and_content_type() {
 #[test]
 fn migrations_and_queue_sql_enforce_rls_skip_locked_and_partitioning() {
     let migrator = sqlx::migrate!("./database/migrations");
-    assert_eq!(migrator.migrations.len(), 3);
+    assert_eq!(
+        migrator
+            .migrations
+            .iter()
+            .take(3)
+            .map(|migration| migration.version)
+            .collect::<Vec<_>>(),
+        [20261207000001, 20261207000002, 20261207000003]
+    );
 
     let m1 = migrator.migrations[0].sql.as_ref();
     assert!(m1.contains("NOBYPASSRLS"));
@@ -274,7 +610,9 @@ fn migrations_and_queue_sql_enforce_rls_skip_locked_and_partitioning() {
 
 #[test]
 fn native_bare_metal_infra_configs_exist_and_enforce_guardrails() {
-    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap();
 
     let nginx_conf =
         std::fs::read_to_string(repo_root.join("infra/nginx/kawalops.conf")).expect("nginx conf");
@@ -284,19 +622,17 @@ fn native_bare_metal_infra_configs_exist_and_enforce_guardrails() {
     assert!(nginx_conf.contains("location /api/"));
     assert!(nginx_conf.contains("location /webhooks/"));
 
-    let systemd_unit = std::fs::read_to_string(
-        repo_root.join("infra/systemd/kawalops-backend.service"),
-    )
-    .expect("systemd service");
+    let systemd_unit =
+        std::fs::read_to_string(repo_root.join("infra/systemd/kawalops-backend.service"))
+            .expect("systemd service");
     assert!(systemd_unit.contains("User=kawalops"));
     assert!(systemd_unit.contains("Restart=always"));
     assert!(systemd_unit.contains("MemoryMax=256M"));
     assert!(systemd_unit.contains("EnvironmentFile="));
 
-    let pg_tuning = std::fs::read_to_string(
-        repo_root.join("infra/postgres/99-kawalops-tuning.conf"),
-    )
-    .expect("postgres tuning");
+    let pg_tuning =
+        std::fs::read_to_string(repo_root.join("infra/postgres/99-kawalops-tuning.conf"))
+            .expect("postgres tuning");
     assert!(pg_tuning.contains("listen_addresses = '127.0.0.1'"));
     assert!(pg_tuning.contains("shared_buffers = 512MB"));
     assert!(pg_tuning.contains("row_security = on"));

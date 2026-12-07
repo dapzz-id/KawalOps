@@ -14,6 +14,23 @@ pub fn connect_lazy_pool(cfg: &DatabaseConfig) -> Result<PgPool, sqlx::Error> {
         .max_connections(cfg.max_connections)
         .min_connections(cfg.min_connections)
         .acquire_timeout(Duration::from_secs(cfg.acquire_timeout_seconds))
+        .after_connect(|connection, _| {
+            Box::pin(async move {
+                let valid_role: bool = sqlx::query_scalar(
+                    "SELECT rolname = 'kawalops_app' AND NOT rolsuper AND NOT rolbypassrls
+                     FROM pg_roles WHERE rolname = current_user",
+                )
+                .fetch_one(connection)
+                .await?;
+                if !valid_role {
+                    return Err(sqlx::Error::Protocol(
+                        "DATABASE_URL must use the non-superuser, NOBYPASSRLS kawalops_app role"
+                            .to_string(),
+                    ));
+                }
+                Ok(())
+            })
+        })
         .connect_lazy(&cfg.url)
 }
 

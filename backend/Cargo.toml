@@ -39,6 +39,17 @@ uuid = { version = "1.10", features = ["v4", "serde"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 dotenvy = "0.15"
 thiserror = "1.0"
+aes-gcm = "0.10"
+argon2 = "0.5"
+base64 = "0.22"
+data-encoding = "2.6"
+hmac = "0.12"
+jsonwebtoken = { version = "9.3", default-features = false }
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls-tls", "ring", "webpki-roots"] }
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+sha1 = "0.10"
+subtle = "2.6"
 
 [dev-dependencies]
 http-body-util = "0.1"

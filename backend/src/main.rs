@@ -1,12 +1,13 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use kawalops_backend::app::services::notification_service::NotificationService;
 use kawalops_backend::bootstrap::{
     app_state::AppState,
     database::{connect_lazy_pool, run_migrations_if_configured},
     router::build_router,
 };
-use kawalops_backend::config::Config;
+use kawalops_backend::config::{app::control_plane_key, Config};
 use tokio::net::TcpListener;
 use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
@@ -16,6 +17,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = dotenvy::dotenv();
 
     let config = Config::from_env()?;
+    let signing_key = control_plane_key("CONTROL_PLANE_JWT_KEY")?;
+    let encryption_key = control_plane_key("CONTROL_PLANE_ENCRYPTION_KEY")?;
+    if signing_key == encryption_key {
+        return Err("Control-plane signing and encryption keys must be different".into());
+    }
 
     tracing_subscriber::registry()
         .with(
@@ -28,7 +34,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     run_migrations_if_configured(&config.database).await?;
 
     let db_pool = connect_lazy_pool(&config.database)?;
-    let state = AppState::new(config.clone(), Some(db_pool))?;
+    let mut state = AppState::new(config.clone(), Some(db_pool))?
+        .with_control_plane(&signing_key, &encryption_key);
+    state.notification = Some(NotificationService::from_env()?);
 
     let worker_handle = state.spawn_background_workers(Duration::from_secs(5));
 

@@ -1,6 +1,20 @@
 use std::env;
 
+use base64::{engine::general_purpose::STANDARD, Engine};
+
 use super::ConfigError;
+
+pub fn control_plane_key(name: &'static str) -> Result<[u8; 32], ConfigError> {
+    let encoded = env::var(name).map_err(|_| ConfigError::MissingVar(name))?;
+    STANDARD
+        .decode(encoded)
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| ConfigError::InvalidValue {
+            key: name,
+            reason: "must contain 32 random bytes encoded as standard base64".to_string(),
+        })
+}
 
 /// Core application & 4 GB VPS bootstrap guardrails configuration.
 #[derive(Debug, Clone)]

@@ -5,9 +5,18 @@ use sqlx::PgPool;
 use tokio::task::JoinHandle;
 use tracing::warn;
 
+use crate::app::services::notification_service::NotificationService;
 use crate::app::{
-    jobs::{metrics_partition_job::MetricsPartitionJob, worker::JobQueueWorker},
-    services::r2_presign_service::{R2PresignError, R2PresignService},
+    http::middleware::rate_limiter::RateLimiter,
+    jobs::{
+        metrics_partition_job::MetricsPartitionJob, notification_worker::NotificationWorker,
+        worker::JobQueueWorker,
+    },
+    services::{
+        auth_service::AuthService,
+        mfa_service::MfaService,
+        r2_presign_service::{R2PresignError, R2PresignService},
+    },
 };
 use crate::config::Config;
 
@@ -17,6 +26,10 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub db_pool: Option<PgPool>,
     pub r2_presign: Arc<R2PresignService>,
+    pub auth: Option<AuthService>,
+    pub mfa: Option<MfaService>,
+    pub auth_rate_limit: RateLimiter,
+    pub notification: Option<NotificationService>,
 }
 
 impl AppState {
@@ -26,13 +39,24 @@ impl AppState {
             config: Arc::new(config),
             db_pool,
             r2_presign: Arc::new(r2_presign),
+            auth: None,
+            mfa: None,
+            auth_rate_limit: RateLimiter::default(),
+            notification: None,
         })
+    }
+
+    pub fn with_control_plane(mut self, signing_key: &[u8; 32], encryption_key: &[u8; 32]) -> Self {
+        self.auth = Some(AuthService::new(signing_key));
+        self.mfa = Some(MfaService::new(encryption_key));
+        self
     }
 
     /// Spawns the lightweight background loop for PostgreSQL `FOR UPDATE SKIP LOCKED` jobs
     /// and daily `server_metrics` partition maintenance.
     pub fn spawn_background_workers(&self, poll_interval: Duration) -> JoinHandle<()> {
         let maybe_pool = self.db_pool.clone();
+        let notification_config = self.mfa.clone().zip(self.notification.clone());
         let retention_days = self.config.app.metrics_raw_retention_days;
 
         tokio::spawn(async move {
@@ -42,6 +66,8 @@ impl AppState {
             };
 
             let worker = JobQueueWorker::new(pool.clone(), "bootstrap-worker-1");
+            let mut notification_worker = notification_config
+                .map(|(mfa, sender)| NotificationWorker::new(pool.clone(), mfa, sender));
             let partition_job = MetricsPartitionJob::new(pool, retention_days);
 
             let mut job_ticker = tokio::time::interval(poll_interval);
@@ -51,6 +77,11 @@ impl AppState {
                 tokio::select! {
                     _ = job_ticker.tick() => {
                         worker.tick_once().await;
+                        if let Some(worker) = notification_worker.as_mut() {
+                            if let Err(err) = worker.tick().await {
+                                warn!(error = %err, "Control-plane notification processing failed");
+                            }
+                        }
                     }
                     _ = partition_ticker.tick() => {
                         if let Err(err) = partition_job.maintain_partitions().await {
