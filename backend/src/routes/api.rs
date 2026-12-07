@@ -5,8 +5,8 @@ use axum::{
 
 use crate::{
     app::http::controllers::{
-        asset_controller, auth_controller, finding_controller, health_controller,
-        notification_controller, team_controller,
+        asset_controller, auth_controller, billing_controller, finding_controller,
+        health_controller, notification_controller, team_controller,
     },
     bootstrap::app_state::AppState,
 };
@@ -32,6 +32,31 @@ pub fn router() -> Router<AppState> {
             post(auth_controller::switch_tenant),
         )
         .route("/api/v1/auth/logout", post(auth_controller::logout))
+        .route(
+            "/api/v1/tenant/profile",
+            get(billing_controller::tenant_profile),
+        )
+        .route(
+            "/api/v1/mobile/profile",
+            get(billing_controller::tenant_profile),
+        )
+        .route("/api/v1/billing/plans", get(billing_controller::plans))
+        .route(
+            "/api/v1/billing/channels",
+            get(billing_controller::channels),
+        )
+        .route(
+            "/api/v1/billing/checkout/preview",
+            post(billing_controller::checkout_preview),
+        )
+        .route(
+            "/api/v1/billing/checkout/sessions",
+            post(billing_controller::create_checkout_session),
+        )
+        .route(
+            "/api/v1/billing/invoices",
+            get(billing_controller::invoices),
+        )
         .route(
             "/api/v1/team/ownership/transfer",
             post(team_controller::transfer_ownership),

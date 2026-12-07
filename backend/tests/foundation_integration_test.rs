@@ -817,10 +817,17 @@ fn sample_test_config() -> Config {
             max_upload_bytes: 50 * 1024 * 1024, // 50 MiB
         },
         belibayar: BeliBayarConfig {
-            base_url: "https://app.belibayar.id".to_string(),
-            api_key: "test_key".to_string(),
-            webhook_secret: "test_secret".to_string(),
+            base_url: "https://api.belibayar.id".to_string(),
+            api_key: "byr_test_key".to_string(),
+            secret_key: "byr_test_secret".to_string(),
+            sandbox: true,
+            channels_path: "/channels".to_string(),
+            create_payment_path: "/transactions".to_string(),
+            webhook_secret: "whsec_integration_test_secret".to_string(),
+            webhook_signature_header: "X-Signature".to_string(),
             fee_mode: BeliBayarFeeMode::GrossUp,
+            timeout_seconds: 15,
+            checkout_expire_minutes: 60,
         },
         ai: AiConfig {
             provider: "gemini".to_string(),
@@ -1126,4 +1133,658 @@ fn r2_presign_and_agent_installer_enforce_ed25519_and_readonly_guardrails() {
             .expect("agent systemd unit");
     assert!(service_unit.contains("ExecStart=/usr/local/bin/kawalops-agent --mode=readonly"));
     assert!(service_unit.contains("MemoryMax=30M"));
+}
+
+#[tokio::test]
+#[ignore = "requires migrated PostgreSQL and KAWALOPS_TEST_DATABASE_URL"]
+async fn belibayar_checkout_webhook_idempotency_mobile_guard_and_quota_provisioning() {
+    use chrono::Utc;
+    use kawalops_backend::app::{
+        http::middleware::tenant_rls::begin_tenant_rls_transaction,
+        jobs::belibayar_channel_sync_job,
+        services::{
+            auth_service::SessionClaims,
+            belibayar_client::{
+                sign_hmac_sha256_hex, BeliBayarClient, BeliBayarClientError,
+                BeliBayarRemoteChannel, BoxFuture, CreateBeliBayarCheckoutRequest,
+                CreateBeliBayarCheckoutResponse,
+            },
+            subscription_quota_guard::SubscriptionQuotaGuard,
+        },
+    };
+    use kawalops_backend::bootstrap::database::connect_lazy_pool;
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+
+    struct MockBeliBayarGateway {
+        seen_amounts: Arc<Mutex<Vec<i64>>>,
+    }
+
+    impl BeliBayarClient for MockBeliBayarGateway {
+        fn list_channels(
+            &self,
+        ) -> BoxFuture<'_, Result<Vec<BeliBayarRemoteChannel>, BeliBayarClientError>> {
+            Box::pin(async move {
+                Ok(vec![
+                    BeliBayarRemoteChannel {
+                        code: "QRIS".to_string(),
+                        name: "QRIS Nasional".to_string(),
+                        method: "qris".to_string(),
+                        logo_url: Some("https://cdn.belibayar.id/qris.png".to_string()),
+                    },
+                    BeliBayarRemoteChannel {
+                        code: "BRIVA".to_string(),
+                        name: "BRI Virtual Account".to_string(),
+                        method: "va".to_string(),
+                        logo_url: Some("https://cdn.belibayar.id/briva.png".to_string()),
+                    },
+                    BeliBayarRemoteChannel {
+                        code: "SHOPEEPAY".to_string(),
+                        name: "ShopeePay".to_string(),
+                        method: "ewallet".to_string(),
+                        logo_url: None,
+                    },
+                ])
+            })
+        }
+
+        fn create_checkout(
+            &self,
+            req: CreateBeliBayarCheckoutRequest,
+        ) -> BoxFuture<'_, Result<CreateBeliBayarCheckoutResponse, BeliBayarClientError>> {
+            let seen_amounts = self.seen_amounts.clone();
+            Box::pin(async move {
+                seen_amounts.lock().unwrap().push(req.amount);
+                Ok(CreateBeliBayarCheckoutResponse {
+                    transaction_id: Some(format!("TRX-{}", req.reference)),
+                    reference: req.reference.clone(),
+                    checkout_url: Some(format!("https://pay.belibayar.id/checkout/{}", req.reference)),
+                    payment_instructions: json!({"channel_code": req.channel_code, "amount": req.amount}),
+                })
+            })
+        }
+    }
+
+    async fn authed_req(
+        app: &axum::Router,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        extra_headers: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder()
+            .uri(path)
+            .method(method)
+            .header("content-type", "application/json");
+        if let Some(tok) = token {
+            builder = builder.header("authorization", format!("Bearer {tok}"));
+        }
+        for (k, v) in extra_headers {
+            builder = builder.header(*k, *v);
+        }
+        let payload = body.map(|v| v.to_string()).unwrap_or_default();
+        let resp = app
+            .clone()
+            .oneshot(builder.body(Body::from(payload)).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    let mut config = sample_test_config();
+    config.database.url = std::env::var("KAWALOPS_TEST_DATABASE_URL").unwrap();
+    let webhook_secret = config.belibayar.webhook_secret.clone();
+    let pool = connect_lazy_pool(&config.database).unwrap();
+
+    let mock_gateway = Arc::new(MockBeliBayarGateway {
+        seen_amounts: Arc::new(Mutex::new(Vec::new())),
+    });
+
+    // 1. Sync channels from BeliBayar mock and ensure seeded tariffs remain intact
+    let synced = belibayar_channel_sync_job::sync_channels(&pool, mock_gateway.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(synced, 3);
+
+    let state = AppState::new(config, Some(pool.clone()))
+        .unwrap()
+        .with_control_plane(&[4; 32], &[5; 32])
+        .with_belibayar_client(mock_gateway.clone());
+    let auth = state.auth.clone().unwrap();
+    let app = build_router(state);
+
+    let suffix = Uuid::new_v4();
+    let email = format!("billing-owner-{suffix}@example.test");
+    let (_, reg) = authed_req(
+        &app,
+        "POST",
+        "/api/v1/auth/register",
+        None,
+        &[],
+        Some(json!({
+            "email": email,
+            "password": "billing test password 123",
+            "organization_name": "PT Billing Test",
+            "organization_slug": format!("billing-{suffix}")
+        })),
+    )
+    .await;
+    let challenge = reg["data"]["token"].as_str().unwrap();
+    let (_, setup) = authed_req(
+        &app,
+        "POST",
+        "/api/v1/auth/mfa/setup",
+        Some(challenge),
+        &[],
+        None,
+    )
+    .await;
+    let totp_secret = data_encoding::BASE32_NOPAD
+        .decode(setup["data"]["totp_secret"].as_str().unwrap().as_bytes())
+        .unwrap();
+    let totp_code = {
+        use hmac::{Hmac, Mac};
+        let mut mac = Hmac::<sha1::Sha1>::new_from_slice(&totp_secret).unwrap();
+        mac.update(&(Utc::now().timestamp() as u64 / 30).to_be_bytes());
+        let d = mac.finalize().into_bytes();
+        let i = (d[19] & 15) as usize;
+        let v = u32::from_be_bytes(d[i..i + 4].try_into().unwrap()) & 0x7fff_ffff;
+        format!("{:06}", v % 1_000_000)
+    };
+    let (_, verified) = authed_req(
+        &app,
+        "POST",
+        "/api/v1/auth/mfa/verify",
+        Some(challenge),
+        &[],
+        Some(json!({"code": totp_code})),
+    )
+    .await;
+    let owner_token = verified["data"]["token"].as_str().unwrap().to_string();
+    let owner_claims = auth.verify(&owner_token).unwrap();
+
+    // Create a second non-billing user (`security_analyst`) in the tenant for RBAC verification
+    let analyst_id = Uuid::new_v4();
+    let analyst_sid = Uuid::new_v4();
+    let mut tx = begin_tenant_rls_transaction(&pool, owner_claims.active_tenant_id)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO users (id, email, password_hash, tenant_locators) VALUES ($1, $2, 'fixture', ARRAY[$3])")
+        .bind(analyst_id).bind(format!("analyst-{suffix}@example.test")).bind(owner_claims.active_tenant_id)
+        .execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO tenant_memberships (tenant_id, user_id, role, status) VALUES ($1, $2, 'security_analyst', 'active')")
+        .bind(owner_claims.active_tenant_id).bind(analyst_id)
+        .execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO user_sessions (tenant_id, id, user_id, session_version, expires_at, mfa_verified_at) VALUES ($1, $2, $3, 0, now() + interval '1 hour', now())")
+        .bind(owner_claims.active_tenant_id).bind(analyst_sid).bind(analyst_id)
+        .execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let analyst_token = auth
+        .issue(&SessionClaims {
+            sub: analyst_id,
+            sid: analyst_sid,
+            role: "security_analyst".to_string(),
+            mfa: true,
+            ..owner_claims.clone()
+        })
+        .unwrap();
+
+    // Also create a pre-registered user to test member invite quotas later
+    let invitee_id = Uuid::new_v4();
+    let invitee_email = format!("invitee-{suffix}@example.test");
+    let invitee_tenant = Uuid::new_v4();
+    let mut tx_inv = begin_tenant_rls_transaction(&pool, invitee_tenant).await.unwrap();
+    sqlx::query("INSERT INTO tenants (tenant_id, name, slug) VALUES ($1, 'Other', $2)")
+        .bind(invitee_tenant).bind(format!("other-{suffix}")).execute(&mut *tx_inv).await.unwrap();
+    sqlx::query("INSERT INTO users (id, email, password_hash, tenant_locators) VALUES ($1, $2, 'fixture', ARRAY[$3])")
+        .bind(invitee_id).bind(&invitee_email).bind(invitee_tenant).execute(&mut *tx_inv).await.unwrap();
+    tx_inv.commit().await.unwrap();
+
+    // 2. Verify seeded 5 tiers & annual 20% discount
+    let (st_plans, plans_resp) =
+        authed_req(&app, "GET", "/api/v1/billing/plans", Some(&owner_token), &[], None).await;
+    assert_eq!(st_plans, StatusCode::OK);
+    let plans = plans_resp["data"].as_array().unwrap();
+    assert_eq!(plans.len(), 5);
+    assert_eq!(plans[0]["code"], "lite");
+    assert_eq!(plans[0]["monthly_price_idr"], 150_000);
+    assert_eq!(plans[0]["annual_price_idr"], 1_440_000);
+    assert_eq!(plans[4]["code"], "ultra");
+    assert_eq!(plans[4]["monthly_price_idr"], 3_000_000);
+    assert_eq!(plans[4]["annual_price_idr"], 28_800_000);
+
+    // 3. Verify channels list + preview formulas (`gross_up` QRIS & `pass_through` BRIVA)
+    let (st_ch, ch_resp) = authed_req(
+        &app,
+        "GET",
+        "/api/v1/billing/channels",
+        Some(&owner_token),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st_ch, StatusCode::OK);
+    let qris_ch = ch_resp["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["code"] == "QRIS")
+        .unwrap();
+    assert_eq!(qris_ch["name"], "QRIS Nasional");
+    assert_eq!(qris_ch["fee_percent_ppm"], 70_000);
+    assert_eq!(qris_ch["fee_mode"], "gross_up");
+
+    let (st_prev_qris, prev_qris) = authed_req(
+        &app,
+        "POST",
+        "/api/v1/billing/checkout/preview",
+        Some(&owner_token),
+        &[],
+        Some(json!({"plan_code": "lite", "billing_cycle": "monthly", "channel_code": "QRIS"})),
+    )
+    .await;
+    assert_eq!(st_prev_qris, StatusCode::OK, "{prev_qris}");
+    assert_eq!(prev_qris["data"]["subtotal_amount"], 150_000);
+    assert_eq!(prev_qris["data"]["admin_fee_amount"], 1_058);
+    assert_eq!(prev_qris["data"]["total_payable_amount"], 151_058);
+
+    let (st_prev_va, prev_va) = authed_req(
+        &app,
+        "POST",
+        "/api/v1/billing/checkout/preview",
+        Some(&owner_token),
+        &[],
+        Some(json!({"plan_code": "standar", "billing_cycle": "annual", "channel_code": "BRIVA"})),
+    )
+    .await;
+    assert_eq!(st_prev_va, StatusCode::OK, "{prev_va}");
+    assert_eq!(prev_va["data"]["subtotal_amount"], 2_880_000);
+    assert_eq!(prev_va["data"]["admin_fee_amount"], 4_000);
+    assert_eq!(prev_va["data"]["total_payable_amount"], 2_884_000);
+
+    // 4. Reject client price/fee manipulation, unauthorized role, & Mobile Companion checkout
+    let (st_tamper, _) = authed_req(
+        &app,
+        "POST",
+        "/api/v1/billing/checkout/preview",
+        Some(&owner_token),
+        &[],
+        Some(json!({
+            "plan_code": "lite",
+            "billing_cycle": "monthly",
+            "channel_code": "QRIS",
+            "total_payable_amount": 100
+        })),
+    )
+    .await;
+    assert_eq!(st_tamper, StatusCode::BAD_REQUEST);
+
+    let (st_analyst, _) = authed_req(
+        &app,
+        "POST",
+        "/api/v1/billing/checkout/sessions",
+        Some(&analyst_token),
+        &[],
+        Some(json!({"plan_code": "lite", "billing_cycle": "monthly", "channel_code": "QRIS"})),
+    )
+    .await;
+    assert_eq!(st_analyst, StatusCode::FORBIDDEN);
+
+    let (st_mobile_hdr, err_mobile) = authed_req(
+        &app,
+        "POST",
+        "/api/v1/billing/checkout/sessions",
+        Some(&owner_token),
+        &[("x-kawalops-client", "mobile")],
+        Some(json!({"plan_code": "lite", "billing_cycle": "monthly", "channel_code": "QRIS"})),
+    )
+    .await;
+    assert_eq!(st_mobile_hdr, StatusCode::FORBIDDEN);
+    assert_eq!(err_mobile["error"]["code"], "web_checkout_only");
+
+    let (st_mobile_ua, _) = authed_req(
+        &app,
+        "GET",
+        "/api/v1/billing/invoices",
+        Some(&owner_token),
+        &[("user-agent", "Dart/3.4 (dart:io)")],
+        None,
+    )
+    .await;
+    assert_eq!(st_mobile_ua, StatusCode::FORBIDDEN);
+
+    let (st_profile, mob_profile) = authed_req(
+        &app,
+        "GET",
+        "/api/v1/mobile/profile",
+        Some(&owner_token),
+        &[("x-kawalops-client", "mobile")],
+        None,
+    )
+    .await;
+    assert_eq!(st_profile, StatusCode::OK, "{mob_profile}");
+    let mob_text = mob_profile.to_string().to_ascii_lowercase();
+    assert!(!mob_text.contains("checkout_url"));
+    assert!(!mob_text.contains("belibayar"));
+    assert!(!mob_text.contains("upgrade_url"));
+    assert_eq!(mob_profile["data"]["subscription"]["status"], "trial");
+
+    // 5. Simulate trial expiration -> normal writes fail (403 trial_expired) yet checkout STILL recovers tenant!
+    let mut tx_exp = begin_tenant_rls_transaction(&pool, owner_claims.active_tenant_id)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE tenant_subscriptions SET status = 'trial_expired', trial_ends_at = now() - interval '1 hour'
+         WHERE tenant_id = $1",
+    )
+    .bind(owner_claims.active_tenant_id)
+    .execute(&mut *tx_exp)
+    .await
+    .unwrap();
+    tx_exp.commit().await.unwrap();
+
+    let (st_expired_write, err_exp) = authed_req(
+        &app,
+        "POST",
+        "/api/v1/assets",
+        Some(&owner_token),
+        &[],
+        Some(json!({"asset_type": "server", "name": "Srv1", "identifier": "10.0.0.1", "environment": "Production"})),
+    )
+    .await;
+    assert_eq!(st_expired_write, StatusCode::FORBIDDEN);
+    assert_eq!(err_exp["error"]["code"], "trial_expired");
+
+    let (st_sess_lite, sess_lite) = authed_req(
+        &app,
+        "POST",
+        "/api/v1/billing/checkout/sessions",
+        Some(&owner_token),
+        &[("x-kawalops-client", "web")],
+        Some(json!({"plan_code": "lite", "billing_cycle": "monthly", "channel_code": "QRIS"})),
+    )
+    .await;
+    assert_eq!(st_sess_lite, StatusCode::OK, "{sess_lite}");
+    assert_eq!(sess_lite["data"]["total_payable_amount"], 151_058);
+    let ref_lite = sess_lite["data"]["invoice"]["reference"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 6. Webhook security: invalid HMAC rejected (401), nominal mismatch rejected (400) + audit logged
+    let bad_wh_body = json!({
+        "event_id": "evt_bad_amount",
+        "reference": ref_lite,
+        "transaction_id": format!("TRX-{ref_lite}"),
+        "status": "PAID",
+        "amount": 150_000
+    })
+    .to_string();
+    let (st_bad_sig, _) = authed_req(
+        &app,
+        "POST",
+        "/webhooks/belibayar",
+        None,
+        &[("x-signature", &"f".repeat(64))],
+        Some(serde_json::from_str(&bad_wh_body).unwrap()),
+    )
+    .await;
+    assert_eq!(st_bad_sig, StatusCode::UNAUTHORIZED);
+
+    let bad_amount_sig = sign_hmac_sha256_hex(&webhook_secret, bad_wh_body.as_bytes());
+    let resp_bad_amt = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/webhooks/belibayar")
+                .method("POST")
+                .header("content-type", "application/json")
+                .header("x-signature", bad_amount_sig)
+                .body(Body::from(bad_wh_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_bad_amt.status(), StatusCode::BAD_REQUEST);
+
+    // 7. Valid PAID webhook activates Lite and replays remain strictly idempotent
+    let paid_wh_body = json!({
+        "event_id": "evt_lite_paid_1",
+        "reference": ref_lite,
+        "transaction_id": format!("TRX-{ref_lite}"),
+        "status": "PAID",
+        "amount": 151_058
+    })
+    .to_string();
+    let paid_sig = sign_hmac_sha256_hex(&webhook_secret, paid_wh_body.as_bytes());
+    let resp_paid = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/webhooks/belibayar")
+                .method("POST")
+                .header("content-type", "application/json")
+                .header("x-signature", paid_sig.clone())
+                .body(Body::from(paid_wh_body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_paid.status(), StatusCode::OK);
+
+    let mut tx_chk = begin_tenant_rls_transaction(&pool, owner_claims.active_tenant_id)
+        .await
+        .unwrap();
+    let period_end_1: chrono::DateTime<Utc> = sqlx::query_scalar(
+        "SELECT current_period_end FROM tenant_subscriptions WHERE status = 'active' AND plan_code = 'lite'",
+    )
+    .fetch_one(&mut *tx_chk)
+    .await
+    .unwrap();
+    let synced_tier: Option<String> =
+        sqlx::query_scalar("SELECT plan_tier FROM tenants WHERE tenant_id = $1")
+            .bind(owner_claims.active_tenant_id)
+            .fetch_one(&mut *tx_chk)
+            .await
+            .unwrap();
+    assert_eq!(synced_tier.as_deref(), Some("lite"));
+    let anomaly_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_logs WHERE action = 'billing.webhook_amount_mismatch'",
+    )
+    .fetch_one(&mut *tx_chk)
+    .await
+    .unwrap();
+    assert_eq!(anomaly_count, 1);
+    tx_chk.rollback().await.unwrap();
+
+    // Replay same event_id AND replay different event_id for the already-paid invoice
+    let resp_replay_1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/webhooks/belibayar")
+                .method("POST")
+                .header("content-type", "application/json")
+                .header("x-signature", paid_sig)
+                .body(Body::from(paid_wh_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_replay_1.status(), StatusCode::OK);
+
+    let replay_2_body = json!({
+        "event_id": "evt_lite_paid_duplicate_different_id",
+        "reference": ref_lite,
+        "transaction_id": format!("TRX-{ref_lite}"),
+        "status": "PAID",
+        "amount": 151_058
+    })
+    .to_string();
+    let replay_2_sig = sign_hmac_sha256_hex(&webhook_secret, replay_2_body.as_bytes());
+    let resp_replay_2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/webhooks/belibayar")
+                .method("POST")
+                .header("content-type", "application/json")
+                .header("x-signature", replay_2_sig)
+                .body(Body::from(replay_2_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_replay_2.status(), StatusCode::OK);
+
+    let mut tx_chk2 = begin_tenant_rls_transaction(&pool, owner_claims.active_tenant_id)
+        .await
+        .unwrap();
+    let period_end_after: chrono::DateTime<Utc> =
+        sqlx::query_scalar("SELECT current_period_end FROM tenant_subscriptions")
+            .fetch_one(&mut *tx_chk2)
+            .await
+            .unwrap();
+    assert_eq!(period_end_after, period_end_1, "duplicate webhook must never double-extend");
+    tx_chk2.rollback().await.unwrap();
+
+    // 8. Quota enforcement on `Lite` (2 servers, 1 user, 20 AI queries/month), then upgrade to `Standar`
+    for i in 1..=2 {
+        let (st_srv, body) = authed_req(
+            &app,
+            "POST",
+            "/api/v1/assets",
+            Some(&owner_token),
+            &[],
+            Some(json!({"asset_type": "server", "name": format!("Srv{i}"), "identifier": format!("10.0.0.{i}"), "environment": "Production"})),
+        )
+        .await;
+        assert_eq!(st_srv, StatusCode::OK, "{body}");
+    }
+    let (st_srv_3, srv_3_err) = authed_req(
+        &app,
+        "POST",
+        "/api/v1/assets",
+        Some(&owner_token),
+        &[],
+        Some(json!({"asset_type": "server", "name": "Srv3", "identifier": "10.0.0.3", "environment": "Production"})),
+    )
+    .await;
+    assert_eq!(st_srv_3, StatusCode::PAYMENT_REQUIRED);
+    assert_eq!(srv_3_err["error"]["code"], "quota_exceeded");
+
+    let (st_inv_lite, inv_lite_err) = authed_req(
+        &app,
+        "POST",
+        "/api/v1/team/members",
+        Some(&owner_token),
+        &[],
+        Some(json!({"email": invitee_email, "role": "devops"})),
+    )
+    .await;
+    assert_eq!(st_inv_lite, StatusCode::PAYMENT_REQUIRED);
+    assert_eq!(inv_lite_err["error"]["code"], "quota_exceeded");
+
+    let mut tx_ai = begin_tenant_rls_transaction(&pool, owner_claims.active_tenant_id)
+        .await
+        .unwrap();
+    for _ in 0..20 {
+        SubscriptionQuotaGuard::enforce_and_consume_ai_query(
+            &mut tx_ai,
+            owner_claims.active_tenant_id,
+        )
+        .await
+        .unwrap();
+    }
+    let ai_21 = SubscriptionQuotaGuard::enforce_and_consume_ai_query(
+        &mut tx_ai,
+        owner_claims.active_tenant_id,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(ai_21.0, StatusCode::PAYMENT_REQUIRED);
+    tx_ai.commit().await.unwrap();
+
+    // Upgrade to Standar via BRIVA (pass_through: 300_000 + 4_000 = 304_000)
+    let (st_sess_std, sess_std) = authed_req(
+        &app,
+        "POST",
+        "/api/v1/billing/checkout/sessions",
+        Some(&owner_token),
+        &[],
+        Some(json!({"plan_code": "standar", "billing_cycle": "monthly", "channel_code": "BRIVA"})),
+    )
+    .await;
+    assert_eq!(st_sess_std, StatusCode::OK);
+    assert_eq!(sess_std["data"]["total_payable_amount"], 304_000);
+    let ref_std = sess_std["data"]["invoice"]["reference"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let std_wh_body = json!({
+        "event_id": "evt_standar_upgrade_1",
+        "reference": ref_std,
+        "status": "PAID",
+        "amount": 304_000
+    })
+    .to_string();
+    let std_sig = sign_hmac_sha256_hex(&webhook_secret, std_wh_body.as_bytes());
+    let resp_std = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/webhooks/belibayar")
+                .method("POST")
+                .header("content-type", "application/json")
+                .header("x-signature", std_sig)
+                .body(Body::from(std_wh_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_std.status(), StatusCode::OK);
+
+    // Server #3, Member #2, and AI query #21 now succeed cleanly on Standar!
+    let (st_srv_3_ok, _) = authed_req(
+        &app,
+        "POST",
+        "/api/v1/assets",
+        Some(&owner_token),
+        &[],
+        Some(json!({"asset_type": "server", "name": "Srv3", "identifier": "10.0.0.3", "environment": "Production"})),
+    )
+    .await;
+    assert_eq!(st_srv_3_ok, StatusCode::OK);
+
+    let (st_inv_ok, _) = authed_req(
+        &app,
+        "POST",
+        "/api/v1/team/members",
+        Some(&owner_token),
+        &[],
+        Some(json!({"email": invitee_email, "role": "devops"})),
+    )
+    .await;
+    assert_eq!(st_inv_ok, StatusCode::OK);
+
+    let mut tx_ai2 = begin_tenant_rls_transaction(&pool, owner_claims.active_tenant_id)
+        .await
+        .unwrap();
+    let ai_21_ok = SubscriptionQuotaGuard::enforce_and_consume_ai_query(
+        &mut tx_ai2,
+        owner_claims.active_tenant_id,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ai_21_ok.used, 21);
+    assert_eq!(ai_21_ok.limit, Some(75));
+    tx_ai2.commit().await.unwrap();
+    assert_eq!(
+        *mock_gateway.seen_amounts.lock().unwrap(),
+        vec![151_058, 304_000]
+    );
 }

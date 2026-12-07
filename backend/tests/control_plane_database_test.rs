@@ -646,3 +646,114 @@ async fn streaming_cve_sync_and_matcher_deduplicate_adjust_context_and_autoresol
     assert_eq!(leaked_sbom, 0);
     tx_b.rollback().await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires migrated PostgreSQL and KAWALOPS_TEST_DATABASE_URL"]
+async fn billing_tables_enforce_tenant_rls_and_agent_enrollment_quota() {
+    use axum::http::StatusCode;
+    use kawalops_backend::app::services::subscription_quota_guard::SubscriptionQuotaGuard;
+
+    let pool = app_pool().await;
+    let tenant_a = Uuid::new_v4();
+    let tenant_b = Uuid::new_v4();
+    let user_a = Uuid::new_v4();
+    let invoice_a = Uuid::new_v4();
+
+    let mut tx_a = begin_tenant_rls_transaction(&pool, tenant_a).await.unwrap();
+    insert_tenant(&mut tx_a, tenant_a).await;
+    sqlx::query(
+        "INSERT INTO tenant_subscriptions (tenant_id, plan_code, status, billing_cycle, current_period_start, current_period_end)
+         VALUES ($1, 'lite', 'active', 'monthly', now(), now() + interval '1 month')",
+    )
+    .bind(tenant_a)
+    .execute(&mut *tx_a)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO billing_invoices (
+            tenant_id, id, reference, plan_code, billing_cycle, channel_code,
+            fee_mode, fee_percent_ppm, fee_flat_idr, subtotal_amount_idr,
+            admin_fee_amount_idr, total_payable_amount_idr, status, created_by_user_id, expires_at
+         ) VALUES (
+            $1, $2, $3, 'lite', 'monthly', 'QRIS',
+            'gross_up', 70000, 0, 150000,
+            1058, 151058, 'pending', $4, now() + interval '1 hour'
+         )",
+    )
+    .bind(tenant_a)
+    .bind(invoice_a)
+    .bind(format!("KWL-RLS-{}", invoice_a.simple()))
+    .bind(user_a)
+    .execute(&mut *tx_a)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO webhook_events (provider, idempotency_key, tenant_id, invoice_id, event_status, processing_status, received_amount_idr)
+         VALUES ('belibayar', $1, $2, $3, 'PENDING', 'ignored_non_paid', 151058)",
+    )
+    .bind(format!("evt-rls-{}", invoice_a.simple()))
+    .bind(tenant_a)
+    .bind(invoice_a)
+    .execute(&mut *tx_a)
+    .await
+    .unwrap();
+    SubscriptionQuotaGuard::enforce_and_consume_ai_query(&mut tx_a, tenant_a)
+        .await
+        .unwrap();
+
+    // Enroll 2 active agents on Lite (`max_server_agents = 2`), verify 3rd is blocked with 402 Payment Required
+    for idx in 1..=2 {
+        let asset_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO assets (tenant_id, name, identifier, asset_type, environment, status)
+             VALUES ($1, $2, $2, 'server', 'Production', 'active') RETURNING id",
+        )
+        .bind(tenant_a)
+        .bind(format!("lite-srv-{idx}"))
+        .fetch_one(&mut *tx_a)
+        .await
+        .unwrap();
+        SubscriptionQuotaGuard::enforce_active_agent_enrollment_quota(&mut tx_a, tenant_a)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO server_agents (tenant_id, asset_id) VALUES ($1, $2)")
+            .bind(tenant_a)
+            .bind(asset_id)
+            .execute(&mut *tx_a)
+            .await
+            .unwrap();
+    }
+    let blocked = SubscriptionQuotaGuard::enforce_active_agent_enrollment_quota(&mut tx_a, tenant_a)
+        .await
+        .unwrap_err();
+    assert_eq!(blocked.0, StatusCode::PAYMENT_REQUIRED);
+    tx_a.commit().await.unwrap();
+
+    // Tenant B must observe 0 rows across all tenant-scoped billing tables under FORCE ROW LEVEL SECURITY
+    let mut tx_b = begin_tenant_rls_transaction(&pool, tenant_b).await.unwrap();
+    insert_tenant(&mut tx_b, tenant_b).await;
+    let inv_cnt: i64 = sqlx::query_scalar("SELECT count(*) FROM billing_invoices WHERE id = $1")
+        .bind(invoice_a)
+        .fetch_one(&mut *tx_b)
+        .await
+        .unwrap();
+    let sub_cnt: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM tenant_subscriptions WHERE tenant_id = $1")
+            .bind(tenant_a)
+            .fetch_one(&mut *tx_b)
+            .await
+            .unwrap();
+    let wh_cnt: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM webhook_events WHERE invoice_id = $1")
+            .bind(invoice_a)
+            .fetch_one(&mut *tx_b)
+            .await
+            .unwrap();
+    let usage_cnt: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM tenant_usage_counters WHERE tenant_id = $1")
+            .bind(tenant_a)
+            .fetch_one(&mut *tx_b)
+            .await
+            .unwrap();
+    assert_eq!((inv_cnt, sub_cnt, wh_cnt, usage_cnt), (0, 0, 0, 0));
+    tx_b.rollback().await.unwrap();
+}

@@ -3,15 +3,19 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::app::http::{
-    controllers::{
-        asset_controller::ensure_writable,
-        auth_controller::{audit, lock_user},
+use crate::app::{
+    http::{
+        controllers::{
+            asset_controller::ensure_writable,
+            auth_controller::{audit, lock_user},
+        },
+        middleware::{
+            auth_jwt::AuthJwt, rbac_guard::can_manage_role,
+            tenant_rls::begin_tenant_rls_transaction,
+        },
+        resources::control_plane::{success, ApiError, ApiResult},
     },
-    middleware::{
-        auth_jwt::AuthJwt, rbac_guard::can_manage_role, tenant_rls::begin_tenant_rls_transaction,
-    },
-    resources::control_plane::{success, ApiError, ApiResult},
+    services::subscription_quota_guard::SubscriptionQuotaGuard,
 };
 use crate::bootstrap::app_state::AppState;
 use axum::extract::State;
@@ -97,29 +101,12 @@ pub async fn invite(mut session: AuthJwt, Json(input): Json<Invite>) -> ApiResul
     if input.role == "owner" || !can_manage_role(&session.claims.role, &input.role) {
         return Err(ApiError::FORBIDDEN);
     }
-    ensure_writable(&mut session).await?;
     let tenant = session.claims.active_tenant_id;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 4))")
         .bind(tenant.to_string())
         .execute(&mut *session.tx)
         .await?;
-    let tier: Option<String> = sqlx::query_scalar("SELECT plan_tier FROM tenants")
-        .fetch_one(&mut *session.tx)
-        .await?;
-    let limit = match tier.as_deref() {
-        Some("standar") => 3,
-        Some("plus") => 5,
-        Some("pro") => 15,
-        Some("ultra") => i64::MAX,
-        _ => 1,
-    };
-    let count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM tenant_memberships WHERE status <> 'revoked'")
-            .fetch_one(&mut *session.tx)
-            .await?;
-    if count >= limit {
-        return Err(ApiError::conflict("Member quota reached"));
-    }
+    SubscriptionQuotaGuard::enforce_member_invite_quota(&mut session.tx, tenant).await?;
     let user: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
         .bind(input.email.trim().to_lowercase())
         .fetch_optional(&mut *session.tx)

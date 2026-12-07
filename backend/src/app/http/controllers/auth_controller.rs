@@ -63,6 +63,13 @@ pub async fn register(
         .bind(slug)
         .execute(&mut *tx)
         .await?;
+    sqlx::query(
+        "INSERT INTO tenant_subscriptions (tenant_id, plan_code, status, trial_ends_at)
+         SELECT tenant_id, NULL, 'trial', trial_ends_at FROM tenants WHERE tenant_id = $1",
+    )
+    .bind(tenant_id)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query("INSERT INTO users (id, email, password_hash, tenant_locators, last_active_tenant_id) VALUES ($1, $2, $3, ARRAY[$4], $4)")
         .bind(user_id).bind(email).bind(password_hash).bind(tenant_id).execute(&mut *tx).await?;
     sqlx::query("INSERT INTO tenant_memberships (tenant_id, user_id, role, status) VALUES ($1, $2, 'owner', 'active')")

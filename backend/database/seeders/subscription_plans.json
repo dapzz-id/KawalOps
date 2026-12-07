@@ -1,0 +1,102 @@
+[
+  {
+    "code": "lite",
+    "name": "Lite",
+    "monthly_price_idr": 150000,
+    "annual_price_idr": 1440000,
+    "annual_discount_percent": 20,
+    "max_server_agents": 2,
+    "max_domains": 1,
+    "max_mobile_scans_per_month": 1,
+    "max_ai_queries_per_month": 20,
+    "max_users": 1,
+    "max_remediations_per_month": 0,
+    "metrics_retention_days": 14,
+    "features": {
+      "remediation_mode": "readonly_only",
+      "two_person_approval": false,
+      "sso_saml": false,
+      "custom_allowlist_review": false
+    }
+  },
+  {
+    "code": "standar",
+    "name": "Standar",
+    "monthly_price_idr": 300000,
+    "annual_price_idr": 2880000,
+    "annual_discount_percent": 20,
+    "max_server_agents": 5,
+    "max_domains": 3,
+    "max_mobile_scans_per_month": 3,
+    "max_ai_queries_per_month": 75,
+    "max_users": 3,
+    "max_remediations_per_month": 10,
+    "metrics_retention_days": 30,
+    "features": {
+      "remediation_mode": "allowlisted_capped",
+      "two_person_approval": false,
+      "sso_saml": false,
+      "custom_allowlist_review": false
+    }
+  },
+  {
+    "code": "plus",
+    "name": "Plus",
+    "monthly_price_idr": 600000,
+    "annual_price_idr": 5760000,
+    "annual_discount_percent": 20,
+    "max_server_agents": 12,
+    "max_domains": 8,
+    "max_mobile_scans_per_month": 10,
+    "max_ai_queries_per_month": 250,
+    "max_users": 5,
+    "max_remediations_per_month": null,
+    "metrics_retention_days": 90,
+    "features": {
+      "remediation_mode": "allowlisted_unlimited",
+      "two_person_approval": false,
+      "sso_saml": false,
+      "custom_allowlist_review": false
+    }
+  },
+  {
+    "code": "pro",
+    "name": "Pro",
+    "monthly_price_idr": 1500000,
+    "annual_price_idr": 14400000,
+    "annual_discount_percent": 20,
+    "max_server_agents": 35,
+    "max_domains": 25,
+    "max_mobile_scans_per_month": 30,
+    "max_ai_queries_per_month": 800,
+    "max_users": 15,
+    "max_remediations_per_month": null,
+    "metrics_retention_days": 180,
+    "features": {
+      "remediation_mode": "allowlisted_unlimited",
+      "two_person_approval": true,
+      "sso_saml": false,
+      "custom_allowlist_review": false
+    }
+  },
+  {
+    "code": "ultra",
+    "name": "Ultra",
+    "monthly_price_idr": 3000000,
+    "annual_price_idr": 28800000,
+    "annual_discount_percent": 20,
+    "max_server_agents": 80,
+    "max_domains": 60,
+    "max_mobile_scans_per_month": 100,
+    "max_ai_queries_per_month": 2000,
+    "max_users": null,
+    "max_remediations_per_month": null,
+    "metrics_retention_days": 365,
+    "features": {
+      "remediation_mode": "allowlisted_unlimited",
+      "two_person_approval": true,
+      "sso_saml": true,
+      "custom_allowlist_review": true
+    }
+  }
+]

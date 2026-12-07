@@ -9,10 +9,11 @@ use crate::routes;
 pub const MAX_API_JSON_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 pub fn build_router(state: AppState) -> Router {
+    let webhook_routes = routes::webhooks::router(state.clone());
     Router::new()
         .merge(routes::api::router())
         .merge(routes::agent_ingest::router())
-        .merge(routes::webhooks::router())
+        .merge(webhook_routes)
         .layer(RequestBodyLimitLayer::new(MAX_API_JSON_BODY_BYTES))
         .layer(TraceLayer::new_for_http())
         .with_state(state)

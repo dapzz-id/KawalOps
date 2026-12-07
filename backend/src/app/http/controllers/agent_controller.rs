@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
@@ -17,7 +19,10 @@ use crate::{
             middleware::{auth_jwt::AuthJwt, tenant_rls::begin_tenant_rls_transaction},
             resources::control_plane::{success, ApiError, ApiResult},
         },
-        services::agent_mtls_service as mtls,
+        services::{
+            agent_mtls_service as mtls,
+            subscription_quota_guard::SubscriptionQuotaGuard,
+        },
     },
     bootstrap::app_state::AppState,
 };
@@ -158,12 +163,12 @@ pub struct Enrollment {
 const UNAUTHORIZED: ApiError = ApiError(
     StatusCode::UNAUTHORIZED,
     "unauthorized_agent",
-    "Agent authentication failed",
+    Cow::Borrowed("Agent authentication failed"),
 );
 const UNAVAILABLE: ApiError = ApiError(
     StatusCode::SERVICE_UNAVAILABLE,
     "agent_unavailable",
-    "Agent service unavailable",
+    Cow::Borrowed("Agent service unavailable"),
 );
 
 pub async fn enroll(
@@ -180,28 +185,13 @@ pub async fn enroll(
         .bind(input.tenant_id)
         .execute(&mut *tx)
         .await?;
-    let quota: Option<i64> = sqlx::query_scalar(
-        "SELECT (CASE plan_tier WHEN 'lite' THEN 2 WHEN 'standar' THEN 5 WHEN 'plus' THEN 12
-           WHEN 'pro' THEN 35 WHEN 'ultra' THEN 80 ELSE CASE WHEN trial_ends_at > now() THEN 1 ELSE 0 END END)::bigint
-         FROM tenants WHERE tenant_id = $1",
-    ).bind(input.tenant_id).fetch_optional(&mut *tx).await?;
     let asset: Option<Uuid> = sqlx::query_scalar(
         "SELECT a.id FROM assets a JOIN agent_enrollment_tokens t ON (t.tenant_id, t.asset_id) = (a.tenant_id, a.id)
          WHERE t.token_hash = digest($1::text, 'sha256') AND t.expires_at > now()
            AND t.consumed_at IS NULL AND t.revoked_at IS NULL AND a.status = 'pending_enrollment' FOR UPDATE OF a",
     ).bind(&input.token).fetch_optional(&mut *tx).await?;
     let asset = asset.ok_or(UNAUTHORIZED)?;
-    let count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM server_agents WHERE revoked_at IS NULL")
-            .fetch_one(&mut *tx)
-            .await?;
-    if count >= quota.ok_or(UNAUTHORIZED)? {
-        return Err(ApiError(
-            StatusCode::FORBIDDEN,
-            "agent_quota",
-            "Agent quota reached",
-        ));
-    }
+    SubscriptionQuotaGuard::enforce_active_agent_enrollment_quota(&mut tx, input.tenant_id).await?;
     if mtls::consume_enrollment_token(&mut tx, &input.token).await? != Some(asset) {
         return Err(UNAUTHORIZED);
     }
@@ -325,7 +315,7 @@ pub async fn rotate(
         return Err(ApiError(
             StatusCode::CONFLICT,
             "rotation_unavailable",
-            "Certificate cannot be rotated",
+            Cow::Borrowed("Certificate cannot be rotated"),
         ));
     }
     let cert = state

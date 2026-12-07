@@ -13,7 +13,10 @@ use crate::app::{
         resources::control_plane::{success, ApiError, ApiResult},
     },
     models::finding::recompute_for_environment,
-    services::{asset_credential_revoker, finding_risk::Environment},
+    services::{
+        asset_credential_revoker, finding_risk::Environment,
+        subscription_quota_guard::SubscriptionQuotaGuard,
+    },
 };
 
 #[derive(Deserialize)]
@@ -104,34 +107,12 @@ pub async fn create(mut session: AuthJwt, Json(input): Json<CreateAsset>) -> Api
         .bind(tenant.to_string())
         .execute(&mut *session.tx)
         .await?;
-    ensure_writable(&mut session).await?;
-    let tier: Option<String> = sqlx::query_scalar("SELECT plan_tier FROM tenants")
-        .fetch_one(&mut *session.tx)
-        .await?;
-    let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM assets WHERE asset_type = $1 AND status IS DISTINCT FROM 'revoked'",
+    SubscriptionQuotaGuard::enforce_asset_creation_quota(
+        &mut session.tx,
+        tenant,
+        &input.asset_type,
     )
-    .bind(&input.asset_type)
-    .fetch_one(&mut *session.tx)
     .await?;
-    let limit = match (tier.as_deref(), input.asset_type.as_str()) {
-        (None, "mobile_app") => Some(0),
-        (None, _) => Some(1),
-        (Some("lite"), "server") => Some(2),
-        (Some("standar"), "server") => Some(5),
-        (Some("plus"), "server") => Some(12),
-        (Some("pro"), "server") => Some(35),
-        (Some("ultra"), "server") => Some(80),
-        (Some("lite"), "domain") => Some(1),
-        (Some("standar"), "domain") => Some(3),
-        (Some("plus"), "domain") => Some(8),
-        (Some("pro"), "domain") => Some(25),
-        (Some("ultra"), "domain") => Some(60),
-        _ => None,
-    };
-    if limit.is_some_and(|limit| count >= limit) {
-        return Err(ApiError::conflict("Asset quota reached"));
-    }
     let id = Uuid::new_v4();
     let server = input.asset_type == "server";
     let asset: Value = sqlx::query_scalar(
@@ -236,18 +217,7 @@ pub async fn delete(
 }
 
 pub(crate) async fn ensure_writable(session: &mut AuthJwt) -> Result<(), ApiError> {
-    let trial_active: bool = sqlx::query_scalar(
-        "SELECT plan_tier IS NOT NULL OR trial_ends_at > now() FROM tenants WHERE tenant_id = $1",
-    )
-    .bind(session.claims.active_tenant_id)
-    .fetch_one(&mut *session.tx)
-    .await?;
-    if !trial_active {
-        return Err(ApiError(
-            axum::http::StatusCode::FORBIDDEN,
-            "trial_expired",
-            "Trial expired. The tenant is read-only.",
-        ));
-    }
-    Ok(())
+    SubscriptionQuotaGuard::ensure_writable(&mut session.tx, session.claims.active_tenant_id)
+        .await
+        .map(|_| ())
 }

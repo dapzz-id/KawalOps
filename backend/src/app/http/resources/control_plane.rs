@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -7,42 +9,55 @@ use serde::Serialize;
 
 use super::api_response::ApiResponse;
 
-pub struct ApiError(pub StatusCode, pub &'static str, pub &'static str);
+#[derive(Debug)]
+pub struct ApiError(
+    pub StatusCode,
+    pub &'static str,
+    pub Cow<'static, str>,
+);
 
 impl ApiError {
     pub const UNAUTHORIZED: Self = Self(
         StatusCode::UNAUTHORIZED,
         "unauthorized",
-        "Invalid credentials or session",
+        Cow::Borrowed("Invalid credentials or session"),
     );
     pub const FORBIDDEN: Self = Self(
         StatusCode::FORBIDDEN,
         "forbidden",
-        "This operation is forbidden",
+        Cow::Borrowed("This operation is forbidden"),
     );
     pub const MFA_REQUIRED: Self = Self(
         StatusCode::FORBIDDEN,
         "mfa_required",
-        "Complete MFA before continuing",
+        Cow::Borrowed("Complete MFA before continuing"),
     );
-    pub const NOT_FOUND: Self = Self(StatusCode::NOT_FOUND, "not_found", "Resource not found");
+    pub const NOT_FOUND: Self = Self(
+        StatusCode::NOT_FOUND,
+        "not_found",
+        Cow::Borrowed("Resource not found"),
+    );
     pub const UNAVAILABLE: Self = Self(
         StatusCode::SERVICE_UNAVAILABLE,
         "unavailable",
-        "Control plane unavailable",
+        Cow::Borrowed("Control plane unavailable"),
     );
     pub const RATE_LIMITED: Self = Self(
         StatusCode::TOO_MANY_REQUESTS,
         "rate_limited",
-        "Try again later",
+        Cow::Borrowed("Try again later"),
     );
 
-    pub fn invalid(message: &'static str) -> Self {
-        Self(StatusCode::BAD_REQUEST, "invalid_request", message)
+    pub fn invalid(message: impl Into<Cow<'static, str>>) -> Self {
+        Self(StatusCode::BAD_REQUEST, "invalid_request", message.into())
     }
 
-    pub fn conflict(message: &'static str) -> Self {
-        Self(StatusCode::CONFLICT, "conflict", message)
+    pub fn conflict(message: impl Into<Cow<'static, str>>) -> Self {
+        Self(StatusCode::CONFLICT, "conflict", message.into())
+    }
+
+    pub fn payment_required(code: &'static str, message: impl Into<Cow<'static, str>>) -> Self {
+        Self(StatusCode::PAYMENT_REQUIRED, code, message.into())
     }
 }
 

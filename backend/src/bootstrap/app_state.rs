@@ -5,16 +5,18 @@ use sqlx::PgPool;
 use tokio::task::JoinHandle;
 use tracing::warn;
 
-use crate::app::services::notification_service::NotificationService;
 use crate::app::{
     http::middleware::rate_limiter::RateLimiter,
     jobs::{
-        agent_heartbeat_job, cve_sync_job, metrics_partition_job::MetricsPartitionJob,
-        notification_worker::NotificationWorker, worker::JobQueueWorker,
+        agent_heartbeat_job, belibayar_channel_sync_job, cve_sync_job,
+        metrics_partition_job::MetricsPartitionJob, notification_worker::NotificationWorker,
+        worker::JobQueueWorker,
     },
     services::{
         auth_service::AuthService,
+        belibayar_client::{BeliBayarClient, BeliBayarHttpClient},
         mfa_service::MfaService,
+        notification_service::NotificationService,
         r2_presign_service::{R2PresignError, R2PresignService},
     },
 };
@@ -27,6 +29,7 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub db_pool: Option<PgPool>,
     pub r2_presign: Arc<R2PresignService>,
+    pub belibayar_client: Arc<dyn BeliBayarClient>,
     pub auth: Option<AuthService>,
     pub mfa: Option<MfaService>,
     pub auth_rate_limit: RateLimiter,
@@ -36,11 +39,14 @@ pub struct AppState {
 impl AppState {
     pub fn new(config: Config, db_pool: Option<PgPool>) -> Result<Self, R2PresignError> {
         let r2_presign = R2PresignService::new(config.storage_r2.clone())?;
+        let belibayar_client = BeliBayarHttpClient::new(config.belibayar.clone())
+            .map_err(|err| R2PresignError::InvalidEndpoint(err.to_string()))?;
         Ok(Self {
             agent_auth: None,
             config: Arc::new(config),
             db_pool,
             r2_presign: Arc::new(r2_presign),
+            belibayar_client: Arc::new(belibayar_client),
             auth: None,
             mfa: None,
             auth_rate_limit: RateLimiter::default(),
@@ -54,12 +60,19 @@ impl AppState {
         self
     }
 
-    /// Spawns the lightweight background loop for PostgreSQL `FOR UPDATE SKIP LOCKED` jobs
-    /// and daily `server_metrics` partition maintenance.
+    pub fn with_belibayar_client(mut self, client: Arc<dyn BeliBayarClient>) -> Self {
+        self.belibayar_client = client;
+        self
+    }
+
+    /// Spawns the lightweight background loop for PostgreSQL `FOR UPDATE SKIP LOCKED` jobs,
+    /// daily `server_metrics` partition maintenance, and periodic BeliBayar channel sync.
     pub fn spawn_background_workers(&self, poll_interval: Duration) -> JoinHandle<()> {
         let maybe_pool = self.db_pool.clone();
         let notification_config = self.mfa.clone().zip(self.notification.clone());
         let retention_days = self.config.app.metrics_raw_retention_days;
+        let belibayar_client = self.belibayar_client.clone();
+        let sync_belibayar_enabled = self.config.belibayar.is_live_api_configured();
 
         tokio::spawn(async move {
             let Some(pool) = maybe_pool else {
@@ -81,6 +94,13 @@ impl AppState {
                 .unwrap_or(21_600)
                 .max(60);
             let mut cve_sync_ticker = tokio::time::interval(Duration::from_secs(cve_sync_interval));
+            let channel_sync_interval = std::env::var("BELIBAYAR_CHANNEL_SYNC_INTERVAL_SECONDS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(3600)
+                .max(60);
+            let mut channel_sync_ticker =
+                tokio::time::interval(Duration::from_secs(channel_sync_interval));
 
             loop {
                 tokio::select! {
@@ -103,6 +123,13 @@ impl AppState {
                     _ = cve_sync_ticker.tick() => {
                         if let Err(err) = cve_sync_job::sync_configured_feeds(&pool).await {
                             warn!(error = %err, "Streaming CVE advisory sync failed");
+                        }
+                    }
+                    _ = channel_sync_ticker.tick() => {
+                        if sync_belibayar_enabled {
+                            if let Err(err) = belibayar_channel_sync_job::sync_channels(&pool, belibayar_client.as_ref()).await {
+                                warn!(error = %err, "Periodic BeliBayar channel sync failed");
+                            }
                         }
                     }
                     _ = partition_ticker.tick() => {
