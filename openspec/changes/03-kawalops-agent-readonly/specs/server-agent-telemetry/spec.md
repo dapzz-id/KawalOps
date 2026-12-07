@@ -6,6 +6,13 @@ Menyediakan agen server statis ringan (`kawalops-agent`) yang beroperasi eksklus
 
 ## ADDED Requirements
 
+### Requirement: Platform Rilis MVP
+Rilis MVP MUST mendukung Linux x86_64 dan aarch64 pada Ubuntu, Debian, RHEL/Rocky Linux, dan Amazon Linux. Pengumpulan telemetri, SBOM, dan audit CIS MUST dipisahkan dari inti agent melalui trait platform. Windows Server dijadwalkan pada Fase 2/3.
+
+#### Scenario: Pengumpulan data pada platform Linux
+- **WHEN** agent dijalankan pada distribusi dan arsitektur Linux yang didukung
+- **THEN** inti agent MUST menggunakan implementasi platform Linux untuk telemetri, SBOM, dan audit CIS
+
 ### Requirement: Profil Resource Ringan dan Mode Default Read-Only
 Biner `kawalops-agent` MUST dikompilasi sebagai single static binary tanpa ketergantungan runtime eksternal yang menjaga konsumsi RAM di bawah 30 MB dan rata-rata CPU di bawah 2% pada host klien, serta secara bawaan berjalan ketat dalam `--mode=readonly` tanpa kapabilitas eksekusi perintah dari cloud (nol RCE dan nol upload skrip bebas).
 
@@ -18,11 +25,15 @@ Biner `kawalops-agent` MUST dikompilasi sebagai single static binary tanpa keter
 - **THEN** biner agent MUST mengabaikan dan menolak aksi tersebut karena tidak memuat eksekutor shell bebas dan berjalan eksklusif pada jalur pembacaan telemetri
 
 ### Requirement: Komunikasi Outbound-Only dengan Mutual TLS dan Rotasi Sertifikat
-`kawalops-agent` MUST menginisiasi seluruh koneksi secara *outbound-only* menuju Ingestion Gateway KawalOps menggunakan protokol terenkripsi TLS 1.3 dengan autentikasi dua arah **Mutual TLS (mTLS)** tanpa membuka port *listening* inbound pada host klien.
+`kawalops-agent` MUST menginisiasi seluruh koneksi secara *outbound-only* menggunakan HTTPS REST terkompresi (gzip/zstd) via Nginx dengan TLS 1.3. Enrollment pertama MUST menggunakan token sekali pakai. Seluruh rotasi sertifikat dan ingestion telemetri, SBOM, dan CIS MUST menggunakan mTLS.
 
 #### Scenario: Pendaftaran awal dan rotasi sertifikat mTLS
 - **WHEN** `kawalops-agent` pertama kali dijalankan menggunakan *one-time enrollment token* milik tenant
-- **THEN** Backend Rust MUST memvalidasi kuota active server agent sesuai paket tenant, menerbitkan sertifikat klien mTLS berumur terbatas yang terikat pada `tenant_id` dan `agent_id`, langsung menghanguskan token pendaftaran sekali pakai tersebut, dan mendukung pembaruan sertifikat otomatis sebelum kedaluwarsa
+- **THEN** Backend Rust MUST memvalidasi kuota active server agent sesuai paket tenant, menerima token sekali pakai yang dibuat paling lama 15 menit sebelumnya, menerbitkan sertifikat klien yang berlaku 30 hari dan terikat pada `tenant_id` dan `agent_id`, serta menghanguskan token dalam transaksi enrollment
+
+#### Scenario: Rotasi sebelum sertifikat kedaluwarsa
+- **WHEN** sisa masa berlaku sertifikat paling lama tujuh hari
+- **THEN** agent MUST memulai rotasi dan menulis sertifikat serta kunci baru secara atomik. Backend MUST mencabut sertifikat lama setelah sertifikat baru terkonfirmasi aktif atau setelah masa tenggang maksimal lima menit
 
 #### Scenario: Revokasi otoritatif sertifikat Server Agent
 - **WHEN** `Owner` atau `Admin` mencabut akses sebuah Server Agent dari dashboard
@@ -39,5 +50,5 @@ Biner `kawalops-agent` MUST menerapkan filter *hardcoded deny-list* yang tidak d
 Agent SHALL mengirimkan metrik kesehatan host (utilisasi CPU, RAM, Disk I/O, dan status layanan inti) setiap interval 30–60 detik ke endpoint ingestion Backend Rust untuk disimpan pada tabel partisi `server_metrics`, serta memicu peringatan ketika heartbeat agent terputus.
 
 #### Scenario: Deteksi server offline melampaui ambang batas heartbeat
-- **WHEN** sebuah `kawalops-agent` aktif tidak mengirimkan heartbeat telemetri melampaui ambang toleransi yang ditetapkan (misalnya 3 interval berturut-turut)
+- **WHEN** sebuah `kawalops-agent` aktif melewatkan tiga interval heartbeat berturut-turut
 - **THEN** background job pemantau di Backend Rust MUST memperbarui status server menjadi `Offline` dan menjadwalkan pengiriman notifikasi insiden berprioritas tinggi ke kanal peringatan aktif tenant

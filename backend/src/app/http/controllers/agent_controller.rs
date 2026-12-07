@@ -1,0 +1,496 @@
+use axum::{
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+    Json,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use sqlx::{Postgres, Transaction};
+use subtle::ConstantTimeEq;
+use uuid::Uuid;
+
+use crate::{
+    app::{
+        http::{
+            controllers::asset_controller::ensure_writable,
+            middleware::{auth_jwt::AuthJwt, tenant_rls::begin_tenant_rls_transaction},
+            resources::control_plane::{success, ApiError, ApiResult},
+        },
+        services::agent_mtls_service as mtls,
+    },
+    bootstrap::app_state::AppState,
+};
+
+pub async fn issue_token(mut session: AuthJwt, Path(asset): Path<Uuid>) -> ApiResult<Value> {
+    session.require("agent.enroll")?;
+    ensure_writable(&mut session).await?;
+    let token = mtls::issue_enrollment_token(&mut session.tx, asset)
+        .await?
+        .ok_or(ApiError::NOT_FOUND)?;
+    let tenant = session.claims.active_tenant_id;
+    session.tx.commit().await?;
+    success(json!({"tenant_id": tenant, "token": token}))
+}
+
+pub async fn revoke(mut session: AuthJwt, Path(asset): Path<Uuid>) -> ApiResult<Value> {
+    session.require("agent.revoke")?;
+    ensure_writable(&mut session).await?;
+    let id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM assets WHERE id = $1 AND asset_type = 'server' FOR UPDATE",
+    )
+    .bind(asset)
+    .fetch_optional(&mut *session.tx)
+    .await?;
+    id.ok_or(ApiError::NOT_FOUND)?;
+    crate::app::services::asset_credential_revoker::revoke_agent_credentials(
+        &mut session.tx,
+        asset,
+    )
+    .await?;
+    sqlx::query(
+        "UPDATE assets SET status = 'revoked', updated_at = now()
+         WHERE id = $1 AND status IN ('active', 'offline')",
+    )
+    .bind(asset)
+    .execute(&mut *session.tx)
+    .await?;
+    session.tx.commit().await?;
+    success(json!({"revoked": true}))
+}
+
+#[derive(Deserialize)]
+pub struct Enrollment {
+    tenant_id: Uuid,
+    token: String,
+    csr: String,
+}
+
+const UNAUTHORIZED: ApiError = ApiError(
+    StatusCode::UNAUTHORIZED,
+    "unauthorized_agent",
+    "Agent authentication failed",
+);
+const UNAVAILABLE: ApiError = ApiError(
+    StatusCode::SERVICE_UNAVAILABLE,
+    "agent_unavailable",
+    "Agent service unavailable",
+);
+
+pub async fn enroll(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<Enrollment>,
+) -> ApiResult<Value> {
+    let auth = state.agent_auth.as_ref().ok_or(UNAVAILABLE)?;
+    auth.verify_proxy(&headers)?;
+    let pool = state.db_pool.as_ref().ok_or(UNAVAILABLE)?;
+    let mut tx = begin_tenant_rls_transaction(pool, input.tenant_id).await?;
+    // Serialize enrollments without granting the runtime role UPDATE on billing data.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text, 31))")
+        .bind(input.tenant_id)
+        .execute(&mut *tx)
+        .await?;
+    let quota: Option<i64> = sqlx::query_scalar(
+        "SELECT (CASE plan_tier WHEN 'lite' THEN 2 WHEN 'standar' THEN 5 WHEN 'plus' THEN 12
+           WHEN 'pro' THEN 35 WHEN 'ultra' THEN 80 ELSE CASE WHEN trial_ends_at > now() THEN 1 ELSE 0 END END)::bigint
+         FROM tenants WHERE tenant_id = $1",
+    ).bind(input.tenant_id).fetch_optional(&mut *tx).await?;
+    let asset: Option<Uuid> = sqlx::query_scalar(
+        "SELECT a.id FROM assets a JOIN agent_enrollment_tokens t ON (t.tenant_id, t.asset_id) = (a.tenant_id, a.id)
+         WHERE t.token_hash = digest($1::text, 'sha256') AND t.expires_at > now()
+           AND t.consumed_at IS NULL AND t.revoked_at IS NULL AND a.status = 'pending_enrollment' FOR UPDATE OF a",
+    ).bind(&input.token).fetch_optional(&mut *tx).await?;
+    let asset = asset.ok_or(UNAUTHORIZED)?;
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM server_agents WHERE revoked_at IS NULL")
+            .fetch_one(&mut *tx)
+            .await?;
+    if count >= quota.ok_or(UNAUTHORIZED)? {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "agent_quota",
+            "Agent quota reached",
+        ));
+    }
+    if mtls::consume_enrollment_token(&mut tx, &input.token).await? != Some(asset) {
+        return Err(UNAUTHORIZED);
+    }
+    let agent: Uuid = sqlx::query_scalar(
+        "INSERT INTO server_agents (tenant_id, asset_id) VALUES ($1, $2) RETURNING id",
+    )
+    .bind(input.tenant_id)
+    .bind(asset)
+    .fetch_one(&mut *tx)
+    .await?;
+    let cert = auth
+        .ca
+        .sign(&input.csr, input.tenant_id, agent)
+        .map_err(|_| ApiError::invalid("Invalid certificate request"))?;
+    mtls::record_certificate(&mut tx, input.tenant_id, agent, &cert).await?;
+    sqlx::query("UPDATE assets SET status = 'active', updated_at = now() WHERE id = $1")
+        .bind(asset)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    success(json!({"tenant_id": input.tenant_id, "agent_id": agent, "certificate": cert.pem()}))
+}
+
+pub struct AgentAuth {
+    pub ca: mtls::CertificateAuthority,
+    proxy_token: String,
+}
+
+impl AgentAuth {
+    pub fn new(ca: mtls::CertificateAuthority, proxy_token: String) -> Result<Self, &'static str> {
+        if proxy_token.len() != 64 || !proxy_token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err("Agent proxy token must contain exactly 64 hexadecimal characters");
+        }
+        Ok(Self { ca, proxy_token })
+    }
+
+    fn verify_proxy(&self, headers: &HeaderMap) -> Result<(), ApiError> {
+        let presented = headers.get("x-kawalops-agent-proxy").ok_or(UNAUTHORIZED)?;
+        if !bool::from(presented.as_bytes().ct_eq(self.proxy_token.as_bytes())) {
+            return Err(UNAUTHORIZED);
+        }
+        Ok(())
+    }
+}
+
+async fn authenticated(
+    state: &AppState,
+    headers: &HeaderMap,
+    tenant: Uuid,
+    agent: Uuid,
+) -> Result<(Transaction<'static, Postgres>, [u8; 32]), ApiError> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    state
+        .agent_auth
+        .as_ref()
+        .ok_or(UNAVAILABLE)?
+        .verify_proxy(headers)?;
+    let encoded = headers
+        .get("x-kawalops-client-certificate")
+        .and_then(|h| h.to_str().ok())
+        .ok_or(UNAUTHORIZED)?;
+    let decoded: String =
+        url::form_urlencoded::parse(format!("cert={}", encoded.replace('+', "%2B")).as_bytes())
+            .next()
+            .ok_or(UNAUTHORIZED)?
+            .1
+            .into_owned();
+    let pem = decoded
+        .trim()
+        .strip_prefix("-----BEGIN CERTIFICATE-----")
+        .and_then(|v| v.strip_suffix("-----END CERTIFICATE-----"))
+        .ok_or(UNAUTHORIZED)?;
+    let der = STANDARD
+        .decode(pem.split_whitespace().collect::<String>())
+        .map_err(|_| UNAUTHORIZED)?;
+    let fingerprint = Sha256::digest(der).into();
+    let pool = state.db_pool.as_ref().ok_or(UNAVAILABLE)?;
+    let mut tx = begin_tenant_rls_transaction(pool, tenant).await?;
+    if !mtls::accept_certificate(&mut tx, agent, &fingerprint).await? {
+        return Err(UNAUTHORIZED);
+    }
+    Ok((tx, fingerprint))
+}
+
+#[derive(Deserialize)]
+pub struct Rotation {
+    csr: String,
+}
+
+pub async fn rotate(
+    State(state): State<AppState>,
+    Path((tenant, agent)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(input): Json<Rotation>,
+) -> ApiResult<Value> {
+    let (mut tx, fingerprint) = authenticated(&state, &headers, tenant, agent).await?;
+    let request_hash = Sha256::digest(input.csr.as_bytes());
+    let previous: Option<String> = sqlx::query_scalar(
+        "SELECT replacement_certificate_pem FROM agent_certificates
+         WHERE agent_id = $1 AND fingerprint = $2 AND rotation_csr_hash = $3",
+    )
+    .bind(agent)
+    .bind(fingerprint.as_slice())
+    .bind(&request_hash[..])
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(cert) = previous {
+        tx.commit().await?;
+        return success(json!({"certificate": cert}));
+    }
+    let updated = sqlx::query(
+        "UPDATE agent_certificates SET superseded_at = now()
+         WHERE agent_id = $1 AND fingerprint = $2 AND superseded_at IS NULL
+           AND expires_at <= now() + interval '7 days'",
+    )
+    .bind(agent)
+    .bind(fingerprint.as_slice())
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() != 1 {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "rotation_unavailable",
+            "Certificate cannot be rotated",
+        ));
+    }
+    let cert = state
+        .agent_auth
+        .as_ref()
+        .ok_or(UNAVAILABLE)?
+        .ca
+        .sign(&input.csr, tenant, agent)
+        .map_err(|_| ApiError::invalid("Invalid certificate request"))?;
+    mtls::record_certificate(&mut tx, tenant, agent, &cert).await?;
+    sqlx::query(
+        "UPDATE agent_certificates SET rotation_csr_hash = $3, replacement_certificate_pem = $4
+         WHERE agent_id = $1 AND fingerprint = $2",
+    )
+    .bind(agent)
+    .bind(fingerprint.as_slice())
+    .bind(&request_hash[..])
+    .bind(cert.pem())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    success(json!({"certificate": cert.pem()}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Heartbeat {
+    interval_seconds: i32,
+    cpu_usage_pct: f32,
+    ram_usage_pct: f32,
+    disk_usage_pct: f32,
+    disk_read_bps: i64,
+    disk_write_bps: i64,
+    load_avg_1m: f32,
+    services_healthy: bool,
+}
+
+pub async fn heartbeat(
+    State(state): State<AppState>,
+    Path((tenant, agent)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(input): Json<Heartbeat>,
+) -> ApiResult<Value> {
+    let (mut tx, _) = authenticated(&state, &headers, tenant, agent).await?;
+    if !(30..=60).contains(&input.interval_seconds)
+        || [
+            input.cpu_usage_pct,
+            input.ram_usage_pct,
+            input.disk_usage_pct,
+        ]
+        .iter()
+        .any(|value| !(0.0..=100.0).contains(value))
+        || input.disk_read_bps < 0
+        || input.disk_write_bps < 0
+        || !input.load_avg_1m.is_finite()
+        || input.load_avg_1m < 0.0
+    {
+        return Err(ApiError::invalid("Invalid agent heartbeat"));
+    }
+    let asset: Uuid = sqlx::query_scalar(
+        "UPDATE server_agents SET last_heartbeat_at = now(), heartbeat_interval_seconds = $2 WHERE id = $1 RETURNING asset_id",
+    ).bind(agent).bind(input.interval_seconds).fetch_one(&mut *tx).await?;
+    sqlx::query("UPDATE assets SET status = 'active', updated_at = now() WHERE id = $1 AND status = 'offline'")
+        .bind(asset).execute(&mut *tx).await?;
+    sqlx::query(
+        "INSERT INTO server_metrics (tenant_id, server_id, recorded_at, cpu_usage_pct, ram_usage_pct,
+          disk_usage_pct, disk_read_bps, disk_write_bps, load_avg_1m, services_healthy)
+         VALUES ($1, $2, now(), $3, $4, $5, $6, $7, $8, $9)",
+    ).bind(tenant).bind(asset).bind(input.cpu_usage_pct).bind(input.ram_usage_pct).bind(input.disk_usage_pct)
+       .bind(input.disk_read_bps).bind(input.disk_write_bps).bind(input.load_avg_1m).bind(input.services_healthy)
+       .execute(&mut *tx).await?;
+    tx.commit().await?;
+    success(json!({"accepted": true}))
+}
+
+pub async fn confirm(
+    State(state): State<AppState>,
+    Path((tenant, agent)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+) -> ApiResult<Value> {
+    let (tx, _) = authenticated(&state, &headers, tenant, agent).await?;
+    tx.commit().await?;
+    success(json!({"accepted": true}))
+}
+
+#[derive(Deserialize, Serialize, Eq, PartialEq, Ord, PartialOrd)]
+#[serde(deny_unknown_fields)]
+struct PackageKey {
+    ecosystem: String,
+    name: String,
+    architecture: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Package {
+    key: PackageKey,
+    version: String,
+    active: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Inventory {
+    base_hash: Option<String>,
+    upsert: Vec<Package>,
+    remove: Vec<PackageKey>,
+}
+
+fn valid_inventory_field(field: &str) -> bool {
+    !field.is_empty() && field.len() <= 256 && field.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+impl PackageKey {
+    fn valid(&self) -> bool {
+        [&self.ecosystem, &self.name, &self.architecture]
+            .iter()
+            .all(|value| valid_inventory_field(value))
+    }
+}
+
+pub async fn sbom(
+    State(state): State<AppState>,
+    Path((tenant, agent)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(input): Json<Inventory>,
+) -> ApiResult<Value> {
+    use data_encoding::HEXLOWER;
+    use std::collections::BTreeMap;
+
+    let (mut tx, _) = authenticated(&state, &headers, tenant, agent).await?;
+    if input.upsert.len() + input.remove.len() > 20_000
+        || input
+            .upsert
+            .iter()
+            .any(|entry| !entry.key.valid() || !valid_inventory_field(&entry.version))
+        || input.remove.iter().any(|key| !key.valid())
+    {
+        return Err(ApiError::invalid("Invalid package inventory"));
+    }
+    let snapshot: Option<(Vec<u8>, sqlx::types::Json<Vec<Package>>)> =
+        sqlx::query_as("SELECT inventory_hash, packages FROM sbom_snapshots WHERE agent_id = $1")
+            .bind(agent)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let mut packages = BTreeMap::new();
+    if let Some(base_hash) = input.base_hash {
+        let (hash, previous) = snapshot
+            .as_ref()
+            .ok_or(ApiError::conflict("Full inventory required"))?;
+        if HEXLOWER.encode(hash) != base_hash {
+            return Err(ApiError::conflict("Inventory base hash changed"));
+        }
+        packages.extend(previous.0.iter().map(|entry| (&entry.key, entry)));
+    } else if !input.remove.is_empty() {
+        return Err(ApiError::invalid("Full inventory cannot remove packages"));
+    }
+    for key in &input.remove {
+        packages.remove(key);
+    }
+    for entry in &input.upsert {
+        packages.insert(&entry.key, entry);
+    }
+    if packages.len() > 20_000 {
+        return Err(ApiError::invalid("Package inventory is too large"));
+    }
+    let packages = packages.into_values().collect::<Vec<_>>();
+    let json = serde_json::to_vec(&packages).map_err(|_| UNAVAILABLE)?;
+    if json.len() > 2 * 1024 * 1024 {
+        return Err(ApiError::invalid("Package inventory is too large"));
+    }
+    let hash = Sha256::digest(&json);
+    sqlx::query(
+        "INSERT INTO sbom_snapshots (tenant_id, agent_id, inventory_hash, packages)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (tenant_id, agent_id) DO UPDATE SET inventory_hash = excluded.inventory_hash,
+         packages = excluded.packages, updated_at = now()
+         WHERE sbom_snapshots.inventory_hash <> excluded.inventory_hash",
+    )
+    .bind(tenant)
+    .bind(agent)
+    .bind(&hash[..])
+    .bind(sqlx::types::Json(packages))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    success(json!({"inventory_hash": HEXLOWER.encode(&hash)}))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CisRule {
+    SshPermitRootLogin,
+    CriticalFilePermissions,
+    PasswordPolicy,
+    LocalFirewall,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CisReport {
+    failed: Vec<CisRule>,
+}
+
+pub async fn cis(
+    State(state): State<AppState>,
+    Path((tenant, agent)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(input): Json<CisReport>,
+) -> ApiResult<Value> {
+    use crate::app::{
+        models::finding::{record, NewFinding},
+        services::finding_risk::{Exposure, Severity},
+    };
+    let (mut tx, _) = authenticated(&state, &headers, tenant, agent).await?;
+    if input.failed.len() > 4 {
+        return Err(ApiError::invalid("Invalid CIS report"));
+    }
+    let asset: Uuid = sqlx::query_scalar("SELECT asset_id FROM server_agents WHERE id = $1")
+        .bind(agent)
+        .fetch_one(&mut *tx)
+        .await?;
+    for rule in input.failed {
+        let (fingerprint, title) = match rule {
+            CisRule::SshPermitRootLogin => (
+                "cis:ssh-permit-root-login",
+                "CIS SSH: set PermitRootLogin to no",
+            ),
+            CisRule::CriticalFilePermissions => (
+                "cis:critical-file-permissions",
+                "CIS file permissions: restrict access to critical system files",
+            ),
+            CisRule::PasswordPolicy => (
+                "cis:password-policy",
+                "CIS password policy: enable password quality enforcement",
+            ),
+            CisRule::LocalFirewall => (
+                "cis:local-firewall",
+                "CIS firewall: enable and configure the local firewall",
+            ),
+        };
+        record(
+            &mut tx,
+            asset,
+            NewFinding {
+                title,
+                fingerprint,
+                base_cvss: None,
+                source_severity: Severity::Medium,
+                exposure: Exposure::InternalOnly,
+            },
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    success(json!({"accepted": true}))
+}

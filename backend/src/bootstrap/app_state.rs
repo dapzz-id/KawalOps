@@ -9,8 +9,8 @@ use crate::app::services::notification_service::NotificationService;
 use crate::app::{
     http::middleware::rate_limiter::RateLimiter,
     jobs::{
-        metrics_partition_job::MetricsPartitionJob, notification_worker::NotificationWorker,
-        worker::JobQueueWorker,
+        agent_heartbeat_job, metrics_partition_job::MetricsPartitionJob,
+        notification_worker::NotificationWorker, worker::JobQueueWorker,
     },
     services::{
         auth_service::AuthService,
@@ -23,6 +23,7 @@ use crate::config::Config;
 /// Shared application state injected into Axum routers, controllers, and background workers.
 #[derive(Clone)]
 pub struct AppState {
+    pub agent_auth: Option<Arc<crate::app::http::controllers::agent_controller::AgentAuth>>,
     pub config: Arc<Config>,
     pub db_pool: Option<PgPool>,
     pub r2_presign: Arc<R2PresignService>,
@@ -36,6 +37,7 @@ impl AppState {
     pub fn new(config: Config, db_pool: Option<PgPool>) -> Result<Self, R2PresignError> {
         let r2_presign = R2PresignService::new(config.storage_r2.clone())?;
         Ok(Self {
+            agent_auth: None,
             config: Arc::new(config),
             db_pool,
             r2_presign: Arc::new(r2_presign),
@@ -68,13 +70,19 @@ impl AppState {
             let worker = JobQueueWorker::new(pool.clone(), "bootstrap-worker-1");
             let mut notification_worker = notification_config
                 .map(|(mfa, sender)| NotificationWorker::new(pool.clone(), mfa, sender));
-            let partition_job = MetricsPartitionJob::new(pool, retention_days);
+            let partition_job = MetricsPartitionJob::new(pool.clone(), retention_days);
 
             let mut job_ticker = tokio::time::interval(poll_interval);
             let mut partition_ticker = tokio::time::interval(Duration::from_secs(3600));
+            let mut heartbeat_ticker = tokio::time::interval(Duration::from_secs(15));
 
             loop {
                 tokio::select! {
+                    _ = heartbeat_ticker.tick() => {
+                        if let Err(err) = agent_heartbeat_job::sweep(&pool).await {
+                            warn!(error = %err, "Agent heartbeat sweep failed");
+                        }
+                    }
                     _ = job_ticker.tick() => {
                         worker.tick_once().await;
                         if let Some(worker) = notification_worker.as_mut() {

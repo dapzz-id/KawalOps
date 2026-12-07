@@ -14,6 +14,14 @@ use crate::{
 /// Control Plane REST API routes (`/api/v1/*`).
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route(
+            "/api/v1/assets/:id/agent/enrollment-token",
+            post(crate::app::http::controllers::agent_controller::issue_token),
+        )
+        .route(
+            "/api/v1/assets/:id/agent/revoke",
+            post(crate::app::http::controllers::agent_controller::revoke),
+        )
         .route("/api/v1/health", get(health_controller::health_check))
         .route("/api/v1/auth/register", post(auth_controller::register))
         .route("/api/v1/auth/login", post(auth_controller::login))

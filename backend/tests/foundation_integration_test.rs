@@ -29,6 +29,387 @@ use uuid::Uuid;
 
 #[tokio::test]
 #[ignore = "requires migrated PostgreSQL and KAWALOPS_TEST_DATABASE_URL"]
+async fn agent_mtls_enrollment_rotation_and_revocation() {
+    use flate2::{write::GzEncoder, Compression};
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use kawalops_backend::{
+        app::{
+            http::{
+                controllers::agent_controller::{revoke, AgentAuth},
+                middleware::{auth_jwt::AuthJwt, tenant_rls::begin_tenant_rls_transaction},
+            },
+            services::{
+                agent_mtls_service::{issue_enrollment_token, CertificateAuthority},
+                auth_service::{AuthService, SessionClaims},
+            },
+        },
+        bootstrap::database::connect_lazy_pool,
+    };
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+    use serde_json::{json, Value};
+    use std::{convert::Infallible, io::Write, sync::Arc};
+    use tokio::net::TcpListener;
+    use tokio_rustls::{
+        rustls::{
+            pki_types::PrivateKeyDer, server::WebPkiClientVerifier, RootCertStore, ServerConfig,
+        },
+        TlsAcceptor,
+    };
+
+    let mut config = sample_test_config();
+    config.database.url = std::env::var("KAWALOPS_TEST_DATABASE_URL").unwrap();
+    let pool = connect_lazy_pool(&config.database).unwrap();
+    let tenant = Uuid::new_v4();
+    let mut tx = begin_tenant_rls_transaction(&pool, tenant).await.unwrap();
+    sqlx::query(
+        "INSERT INTO tenants (tenant_id, name, slug) VALUES ($1, 'TLS test', $1::uuid::text)",
+    )
+    .bind(tenant)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let asset: Uuid = sqlx::query_scalar(
+        "INSERT INTO assets (tenant_id, name, identifier, asset_type, environment, status)
+         VALUES ($1, 'TLS test', 'test', 'server', 'QA', 'pending_enrollment') RETURNING id",
+    )
+    .bind(tenant)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    let token = issue_enrollment_token(&mut tx, asset)
+        .await
+        .unwrap()
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().unwrap();
+    let ca = ca_params.self_signed(&ca_key).unwrap();
+    let server_key = KeyPair::generate().unwrap();
+    let server_cert = CertificateParams::new(vec!["127.0.0.1".to_owned()])
+        .unwrap()
+        .signed_by(&server_key, &ca, &ca_key)
+        .unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(ca.der().clone()).unwrap();
+    let tls =
+        ServerConfig::builder_with_protocol_versions(&[&tokio_rustls::rustls::version::TLS13])
+            .with_client_cert_verifier(
+                WebPkiClientVerifier::builder(Arc::new(roots))
+                    .allow_unauthenticated()
+                    .build()
+                    .unwrap(),
+            )
+            .with_single_cert(
+                vec![server_cert.der().clone()],
+                PrivateKeyDer::try_from(server_key.serialize_der()).unwrap(),
+            )
+            .unwrap();
+    let proxy_secret = "a".repeat(64);
+    let mut state = AppState::new(config, Some(pool.clone())).unwrap();
+    state.agent_auth = Some(Arc::new(
+        AgentAuth::new(
+            CertificateAuthority::from_pem(&ca.pem(), &ca_key.serialize_pem()).unwrap(),
+            proxy_secret.clone(),
+        )
+        .unwrap(),
+    ));
+    let router = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("https://{}", listener.local_addr().unwrap());
+    let proxy = tokio::spawn(async move {
+        let acceptor = TlsAcceptor::from(Arc::new(tls));
+        while let Ok((stream, _)) = listener.accept().await {
+            let (acceptor, router, proxy_secret) =
+                (acceptor.clone(), router.clone(), proxy_secret.clone());
+            tokio::spawn(async move {
+                let Ok(stream) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let cert = stream
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .and_then(|certs| certs.first())
+                    .map(|certificate| {
+                        use base64::{engine::general_purpose::STANDARD, Engine};
+                        let pem = format!(
+                            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+                            STANDARD.encode(certificate)
+                        );
+                        url::form_urlencoded::byte_serialize(pem.as_bytes())
+                            .collect::<String>()
+                            .replace('+', "%20")
+                    });
+                let handler = service_fn(move |mut request: Request<hyper::body::Incoming>| {
+                    request
+                        .headers_mut()
+                        .remove("x-kawalops-client-certificate");
+                    request
+                        .headers_mut()
+                        .insert("x-kawalops-agent-proxy", proxy_secret.parse().unwrap());
+                    if let Some(cert) = &cert {
+                        request
+                            .headers_mut()
+                            .insert("x-kawalops-client-certificate", cert.parse().unwrap());
+                    }
+                    let router = router.clone();
+                    async move {
+                        Ok::<_, Infallible>(router.oneshot(request.map(Body::new)).await.unwrap())
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), handler)
+                    .await;
+            });
+        }
+    });
+
+    let make_client = |identity| {
+        let mut client = reqwest::Client::builder()
+            .no_proxy()
+            .min_tls_version(reqwest::tls::Version::TLS_1_3)
+            .add_root_certificate(reqwest::Certificate::from_pem(ca.pem().as_bytes()).unwrap());
+        if let Some(identity) = identity {
+            client = client.identity(identity);
+        }
+        client.build().unwrap()
+    };
+    let first_key = KeyPair::generate().unwrap();
+    let csr = CertificateParams::default()
+        .serialize_request(&first_key)
+        .unwrap()
+        .pem()
+        .unwrap();
+    let anonymous = make_client(None);
+    let enroll_payload = json!({"tenant_id":tenant,"token":token,"csr":csr});
+    let enrollment = anonymous
+        .post(format!("{origin}/agent/v1/enroll"))
+        .json(&enroll_payload)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        anonymous
+            .post(format!("{origin}/agent/v1/enroll"))
+            .json(&enroll_payload)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let agent = enrollment["data"]["agent_id"].as_str().unwrap();
+    let endpoint = format!("{origin}/agent/v1/{tenant}/{agent}");
+    let first_cert = enrollment["data"]["certificate"].as_str().unwrap();
+    let identity = |cert: &str, key: &KeyPair| {
+        reqwest::Identity::from_pem(format!("{cert}\n{}", key.serialize_pem()).as_bytes()).unwrap()
+    };
+    let first = make_client(Some(identity(first_cert, &first_key)));
+    assert_eq!(
+        anonymous
+            .post(format!("{endpoint}/confirm"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+    gzip.write_all(
+        json!({
+           "interval_seconds":30, "cpu_usage_pct":1, "ram_usage_pct":2, "disk_usage_pct":3,
+           "disk_read_bps":4, "disk_write_bps":5, "load_avg_1m":0.1, "services_healthy":true
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        first
+            .post(format!("{endpoint}/heartbeat"))
+            .header("content-type", "application/json")
+            .header("content-encoding", "gzip")
+            .body(gzip.finish().unwrap())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let inventory = json!({
+        "base_hash":null, "remove":[],
+        "upsert":[{"key":{"ecosystem":"deb","name":"fixture","architecture":"amd64"},
+                   "version":"1.0","active":true}]
+    });
+    let compressed = zstd::encode_all(inventory.to_string().as_bytes(), 1).unwrap();
+    let inventory_response = first
+        .post(format!("{endpoint}/sbom"))
+        .header("content-type", "application/json")
+        .header("content-encoding", "zstd")
+        .body(compressed)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let hash = inventory_response["data"]["inventory_hash"]
+        .as_str()
+        .unwrap();
+    assert_eq!(hash.len(), 64);
+    let diff = json!({"base_hash":hash,"remove":[{"ecosystem":"deb","name":"fixture","architecture":"amd64"}],"upsert":[]});
+    assert_eq!(
+        first
+            .post(format!("{endpoint}/sbom"))
+            .json(&diff)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        first
+            .post(format!("{endpoint}/sbom"))
+            .json(&diff)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        first
+            .post(format!("{endpoint}/cis"))
+            .json(&json!({"failed":["ssh_permit_root_login"]}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let mut tx = begin_tenant_rls_transaction(&pool, tenant).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM server_metrics WHERE server_id = $1")
+            .bind(asset)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap(),
+        1
+    );
+    sqlx::query("UPDATE agent_certificates SET expires_at = now() + interval '6 days'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let second_key = KeyPair::generate().unwrap();
+    let second_csr = CertificateParams::default()
+        .serialize_request(&second_key)
+        .unwrap()
+        .pem()
+        .unwrap();
+    let rotation = first
+        .post(format!("{endpoint}/rotate"))
+        .json(&json!({"csr":second_csr}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let repeated = first
+        .post(format!("{endpoint}/rotate"))
+        .json(&json!({"csr":second_csr}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        rotation["data"]["certificate"],
+        repeated["data"]["certificate"]
+    );
+    assert_eq!(
+        first
+            .post(format!("{endpoint}/confirm"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let second = make_client(Some(identity(
+        rotation["data"]["certificate"].as_str().unwrap(),
+        &second_key,
+    )));
+    assert_eq!(
+        second
+            .post(format!("{endpoint}/confirm"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        first
+            .post(format!("{endpoint}/confirm"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let session = AuthJwt {
+        claims: SessionClaims {
+            sub: Uuid::new_v4(),
+            active_tenant_id: tenant,
+            sid: Uuid::new_v4(),
+            role: "owner".into(),
+            mfa: true,
+            exp: chrono::Utc::now().timestamp() + 300,
+            iss: AuthService::ISSUER.into(),
+        },
+        tx: begin_tenant_rls_transaction(&pool, tenant).await.unwrap(),
+    };
+    assert!(revoke(session, axum::extract::Path(asset)).await.is_ok());
+    let mut tx = begin_tenant_rls_transaction(&pool, tenant).await.unwrap();
+    let status: String = sqlx::query_scalar("SELECT status FROM assets WHERE id = $1")
+        .bind(asset)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(status, "revoked");
+    tx.rollback().await.unwrap();
+    assert_eq!(
+        second
+            .post(format!("{endpoint}/confirm"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    proxy.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires migrated PostgreSQL and KAWALOPS_TEST_DATABASE_URL"]
 async fn control_plane_http_enforces_mfa_roles_and_tenant_rls() {
     use chrono::{Duration, Utc};
     use kawalops_backend::{

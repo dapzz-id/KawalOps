@@ -37,6 +37,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut state = AppState::new(config.clone(), Some(db_pool))?
         .with_control_plane(&signing_key, &encryption_key);
     state.notification = Some(NotificationService::from_env()?);
+    if let Ok(proxy_token) = std::env::var("AGENT_PROXY_TOKEN") {
+        use kawalops_backend::app::{
+            http::controllers::agent_controller::AgentAuth,
+            services::agent_mtls_service::CertificateAuthority,
+        };
+        let cert = std::fs::read_to_string(std::env::var("AGENT_CLIENT_CA_CERT_FILE")?)?;
+        let key = std::fs::read_to_string(std::env::var("AGENT_CLIENT_CA_KEY_FILE")?)?;
+        state.agent_auth = Some(std::sync::Arc::new(AgentAuth::new(
+            CertificateAuthority::from_pem(&cert, &key)?,
+            proxy_token,
+        )?));
+    }
 
     let worker_handle = state.spawn_background_workers(Duration::from_secs(5));
 

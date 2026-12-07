@@ -2,8 +2,8 @@
 
 ## 1. Skema Database Ingestion Agent, mTLS, SBOM, & CVE
 
-- [ ] 1.1 Buat migrasi tabel `server_agents`, `agent_enrollment_tokens`, `agent_certificates` (status aktif/revoked), `sbom_snapshots` (hash & daftar paket terkompresi/terstruktur), dan `cve_advisories` beserta kebijakan PostgreSQL RLS
-- [ ] 1.2 Implementasikan `AgentMtlsService` di `backend/src/app/services/` untuk penerbitan token pendaftaran, penandatanganan sertifikat klien mTLS, rotasi sertifikat, revokasi otoritatif (*Pessimistic Confirmation*), serta validasi kuota active agent per paket tenant
+- [x] 1.1 Buat migrasi tabel `server_agents`, `agent_enrollment_tokens`, `agent_certificates` (status aktif/revoked), `sbom_snapshots` (hash & daftar paket terkompresi/terstruktur), dan `cve_advisories` beserta kebijakan PostgreSQL RLS
+- [x] 1.2 Implementasikan `AgentMtlsService` di `backend/src/app/services/` untuk penerbitan token pendaftaran, penandatanganan sertifikat klien mTLS, rotasi sertifikat, revokasi otoritatif (*Pessimistic Confirmation*), serta validasi kuota active agent per paket tenant
 
 ## 2. Biner `kawalops-agent` (Read-Only, mTLS, & Hardcoded Deny-List)
 
@@ -14,9 +14,9 @@
 
 ## 3. Ingestion Gateway, CVE Matcher, & Pemantau Heartbeat di Backend Rust
 
-- [ ] 3.1 Implementasikan endpoint ingestion mTLS pada `backend/src/routes/agent_ingest.rs` dan `agent_controller.rs` untuk menerima heartbeat metrik (ke partisi `server_metrics`), diff SBOM, dan hasil audit CIS Benchmarks
+- [x] 3.1 Implementasikan endpoint ingestion mTLS pada `backend/src/routes/agent_ingest.rs` dan `agent_controller.rs` untuk menerima heartbeat metrik (ke partisi `server_metrics`), diff SBOM, dan hasil audit CIS Benchmarks
 - [ ] 3.2 Implementasikan job sinkronisasi streaming advisory CVE (OSV/NVD) dan service `CveMatcher` dengan fingerprint deduplikasi temuan, auto-resolve saat paket ter-patch, serta penyesuaian skor risiko berdasarkan konteks proses aktif
-- [ ] 3.3 Implementasikan job pemantau heartbeat periodik untuk menandai agent `Offline` dan memicu job notifikasi kritis
+- [x] 3.3 Implementasikan job pemantau heartbeat periodik untuk menandai agent `Offline` dan memicu job notifikasi kritis
 
 ## 4. Verifikasi Footprint, Keamanan, & Dokumentasi Handoff
 

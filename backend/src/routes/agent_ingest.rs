@@ -1,9 +1,29 @@
-use axum::Router;
+use axum::{routing::post, Router};
+use tower_http::decompression::RequestDecompressionLayer;
 
+use crate::app::http::controllers::agent_controller;
 use crate::bootstrap::app_state::AppState;
 
 /// KawalOps Server Security Agent outbound-only mTLS ingestion routes (`/agent/v1/*`).
-/// Endpoint handlers are populated in OpenSpec Change `03-kawalops-agent-readonly`.
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route("/agent/v1/enroll", post(agent_controller::enroll))
+        .route(
+            "/agent/v1/:tenant/:agent/rotate",
+            post(agent_controller::rotate),
+        )
+        .route(
+            "/agent/v1/:tenant/:agent/confirm",
+            post(agent_controller::confirm),
+        )
+        .route(
+            "/agent/v1/:tenant/:agent/heartbeat",
+            post(agent_controller::heartbeat),
+        )
+        .route(
+            "/agent/v1/:tenant/:agent/sbom",
+            post(agent_controller::sbom),
+        )
+        .route("/agent/v1/:tenant/:agent/cis", post(agent_controller::cis))
+        .layer(RequestDecompressionLayer::new())
 }

@@ -35,6 +35,158 @@ async fn insert_tenant(tx: &mut Transaction<'_, Postgres>, tenant_id: Uuid) {
 
 #[tokio::test]
 #[ignore = "requires migrated PostgreSQL and KAWALOPS_TEST_DATABASE_URL"]
+async fn agent_credentials_are_tenant_scoped_and_revoked_by_asset_hook() {
+    use kawalops_backend::app::{jobs::agent_heartbeat_job, services::agent_mtls_service};
+
+    let pool = app_pool().await;
+    let tenant_id = Uuid::new_v4();
+    let mut tx = begin_tenant_rls_transaction(&pool, tenant_id)
+        .await
+        .unwrap();
+    insert_tenant(&mut tx, tenant_id).await;
+    let asset_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO assets (tenant_id, name, identifier, asset_type, environment, status)
+         VALUES ($1, 'Agent fixture', 'test', 'server', 'QA', 'pending_enrollment') RETURNING id",
+    )
+    .bind(tenant_id)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    let token = agent_mtls_service::issue_enrollment_token(&mut tx, asset_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let ttl: bool = sqlx::query_scalar(
+        "SELECT expires_at = now() + interval '15 minutes'
+         FROM agent_enrollment_tokens WHERE token_hash = digest($1::text, 'sha256')",
+    )
+    .bind(&token)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert!(ttl);
+    assert_eq!(
+        agent_mtls_service::consume_enrollment_token(&mut tx, &token)
+            .await
+            .unwrap(),
+        Some(asset_id)
+    );
+    assert_eq!(
+        agent_mtls_service::consume_enrollment_token(&mut tx, &token)
+            .await
+            .unwrap(),
+        None
+    );
+    let agent_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO server_agents (tenant_id, asset_id) VALUES ($1, $2) RETURNING id",
+    )
+    .bind(tenant_id)
+    .bind(asset_id)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO agent_certificates (tenant_id, agent_id, fingerprint, expires_at)
+         VALUES ($1, $2, $3, now() + interval '1 day')",
+    )
+    .bind(tenant_id)
+    .bind(agent_id)
+    .bind([42_u8; 32].as_slice())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+
+    assert!(
+        agent_mtls_service::accept_certificate(&mut tx, agent_id, &[42; 32])
+            .await
+            .unwrap()
+    );
+    sqlx::query("UPDATE assets SET status = 'active' WHERE id = $1")
+        .bind(asset_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO notification_channels (tenant_id, channel_type, email_address)
+         VALUES ($1, 'email', 'heartbeat@example.test')",
+    )
+    .bind(tenant_id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE server_agents SET heartbeat_interval_seconds = 30,
+         last_heartbeat_at = now() - interval '89 seconds' WHERE id = $1",
+    )
+    .bind(agent_id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(agent_heartbeat_job::mark_offline(&mut tx).await.unwrap(), 0);
+    sqlx::query(
+        "UPDATE server_agents SET last_heartbeat_at = now() - interval '90 seconds' WHERE id = $1",
+    )
+    .bind(agent_id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(agent_heartbeat_job::mark_offline(&mut tx).await.unwrap(), 1);
+    assert_eq!(agent_heartbeat_job::mark_offline(&mut tx).await.unwrap(), 0);
+    let alerts: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM jobs WHERE job_type = 'asset.server_offline' AND payload->>'asset_id' = $1",
+    ).bind(asset_id.to_string()).fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(alerts, 1);
+    sqlx::query(
+        "INSERT INTO agent_enrollment_tokens (tenant_id, asset_id, token_hash, expires_at)
+         VALUES ($1, $2, digest('test token', 'sha256'), now() + interval '1 hour')",
+    )
+    .bind(tenant_id)
+    .bind(asset_id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+
+    for scope in [Uuid::new_v4(), tenant_id] {
+        sqlx::query("SELECT set_config($1, $2, true)")
+            .bind(RLS_TENANT_SETTING_KEY)
+            .bind(scope.to_string())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        kawalops_backend::app::services::asset_credential_revoker::revoke(&mut tx, asset_id)
+            .await
+            .unwrap();
+        for statement in [
+            "SELECT revoked_at IS NOT NULL FROM server_agents WHERE id = $1",
+            "SELECT revoked_at IS NOT NULL FROM agent_certificates WHERE agent_id = $1",
+        ] {
+            let result: Option<bool> = sqlx::query_scalar(statement)
+                .bind(agent_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .unwrap();
+            assert_eq!(result, (scope == tenant_id).then_some(true));
+        }
+        let token_revoked: Option<bool> = sqlx::query_scalar(
+            "SELECT revoked_at IS NOT NULL FROM agent_enrollment_tokens
+             WHERE asset_id = $1 AND consumed_at IS NULL",
+        )
+        .bind(asset_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(token_revoked, (scope == tenant_id).then_some(true));
+        assert!(
+            !agent_mtls_service::accept_certificate(&mut tx, agent_id, &[42; 32])
+                .await
+                .unwrap()
+        );
+    }
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires migrated PostgreSQL and KAWALOPS_TEST_DATABASE_URL"]
 async fn asset_and_finding_rows_are_visible_only_in_their_tenant() {
     let pool = app_pool().await;
     let tenant_a = Uuid::new_v4();

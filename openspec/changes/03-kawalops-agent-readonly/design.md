@@ -18,7 +18,7 @@ Sesuai PRD v1.9 Bagian 5.2, 6, 7, dan 8.1, `kawalops-agent` merupakan pembeda ut
 
 ## Decisions
 
-1. **Rust Static Binary (`musl` untuk Linux x86_64/aarch64 & MSVC untuk Windows Server):**
+1. **Rust Static Binary (`musl` untuk Linux x86_64/aarch64):**
    - *Keputusan:* Membangun `kawalops-agent` menggunakan Rust (`tokio` current-thread / lightweight runtime + `rustls` untuk mTLS tanpa ketergantungan OpenSSL sistem host).
    - *Alasan:* Menghasilkan satu biner statis murni (~8–15 MB ukuran biner, < 15–25 MB RSS RAM saat runtime), berbagi ekosistem dengan Backend Rust, dan bebas masalah ketidakcocokan versi `glibc`/OpenSSL antar-distro Linux.
 2. **Centralized `SafeFsReader` untuk Hardcoded Deny-List:**
@@ -36,4 +36,8 @@ Sesuai PRD v1.9 Bagian 5.2, 6, 7, dan 8.1, `kawalops-agent` merupakan pembeda ut
 - **[Risiko] Ukuran sinkronisasi feed CVE lokal membebani RAM saat parsing:**
   - *Mitigasi:* Gunakan streaming JSON parser (tanpa memuat seluruh arsip advisory sekaligus ke RAM) pada background job sinkronisasi OSV/NVD, serta simpan hanya indeks paket/ekosistem yang relevan di PostgreSQL.
 - **[Risiko] Target OS prioritas pertama untuk rilis biner MVP:**
-  - *Mitigasi:* Fokus pengujian integrasi utama pada Linux (`Ubuntu/Debian` & `RHEL/Rocky/Amazon Linux`) serta siapkan abstraksi service manager lintas OS untuk `Windows Server` sesuai PRD Bagian 5.2.
+   - *Mitigasi:* Rilis MVP mendukung Ubuntu, Debian, RHEL/Rocky Linux, dan Amazon Linux pada x86_64 dan aarch64. Trait platform memisahkan telemetri, SBOM, dan audit CIS dari inti agent. Windows Server dijadwalkan pada Fase 2/3.
+
+**Keputusan Owner 8 Desember 2026:** Gunakan HTTPS REST terkompresi (gzip/zstd) via Nginx. Enrollment pertama memakai token sekali pakai melalui TLS 1.3. Rotasi sertifikat dan ingestion mewajibkan mTLS.
+
+Sertifikat klien berlaku 30 hari. Agent memulai rotasi pada sisa masa berlaku paling lama tujuh hari dan menyimpan pasangan sertifikat serta kunci baru secara atomik. Sertifikat lama dicabut saat pasangan baru terkonfirmasi aktif atau paling lambat setelah masa tenggang lima menit. Token enrollment berlaku 15 menit dan hanya dapat dipakai satu kali. Server berstatus `active` menjadi `offline` setelah tiga interval heartbeat berturut-turut terlewat dan transisinya memicu alert server down.

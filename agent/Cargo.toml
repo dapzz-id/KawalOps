@@ -1,0 +1,15 @@
+[package]
+name = "kawalops-agent"
+version = "0.1.0"
+edition = "2021"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio = { version = "1", features = ["macros", "rt", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rcgen = "0.13"
+x509-parser = "0.16"
+uuid = { version = "1", features = ["serde"] }
+flate2 = "1"
