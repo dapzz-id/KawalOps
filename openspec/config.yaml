@@ -1,0 +1,33 @@
+schema: spec-driven
+
+context: |
+  Proyek: KawalOps — SaaS Continuous Threat Exposure Management (CTEM) & Server Monitoring Multi-Tenant (PRD v1.9 + Owner Override Native Bare-Metal Linux).
+  Bahasa artefak OpenSpec: Bahasa Indonesia (gunakan kata kunci normatif MUST / SHALL pada bagian Requirement agar lolos validasi ketat).
+  Sumber aturan wajib: Baca AGENTS.md, openspec/project.md, dan docs/AI_HANDOFF.md sebelum menyusun atau menerapkan perubahan.
+  Aturan mutlak:
+  - docs/PRD-KawalOps.md (docs/PRD.md) bersifat READ-ONLY / IMMUTABLE. Zero scope creep di luar spesifikasi yang disetujui.
+  - OWNER OVERRIDE DEPLOYMENT: DILARANG menggunakan Docker, Docker Compose, Dockerfile, atau Caddy. Seluruh deployment Bootstrap VPS 4 GB menggunakan Native Bare-Metal Linux: Nginx native (TLS 1.3 + static serving frontend/dist + reverse proxy ke 127.0.0.1:8080), systemd (kawalops-backend.service dengan MemoryMax=256M menjalankan binary cargo build --release), PostgreSQL 16 lokal native (127.0.0.1:5432, shared_buffers=512MB), serta isolasi Scanner Worker via systemd-run cgroups (MemoryMax=1G, CPUQuota=200%, concurrency=1).
+  - Backend Modular Monolith terkunci pada Rust (Axum + Tokio + SQLx) dengan struktur folder standar Laravel di backend/src/app/{http,models,services,jobs}, backend/src/{routes,config,bootstrap}, dan backend/database/{migrations,seeders}.
+  - Plafon VPS Bootstrap 4 GB RAM / 4 vCPU / 40 GB NVMe + 4 GB Swap (vm.swappiness=10, vm.vfs_cache_pressure=50), PostgreSQL 16 (RLS NOBYPASSRLS, Table Partitioning server_metrics, Queue FOR UPDATE SKIP LOCKED), Cloudflare R2 private bucket + Direct Presigned URL.
+  - Server Agent kawalops-agent (< 30 MB RAM, outbound-only HTTPS/gRPC mTLS, default --mode=readonly, hardcoded file deny-list, tanpa RCE).
+  - Billing BeliBayar (Web Checkout Only, biaya admin dinamis per kanal ditanggung pembeli & dihitung server-side di Rust, webhook signature + idempotency).
+  - AI Copilot via External LLM API (Zero Data Retention) + Secret Redaction DLP + validasi JSON ketat + PostgreSQL Semantic Cache.
+  - Web React Vite SPA di frontend/ (Tailwind + TanStack Query) & Flutter Android Companion App di mobile/ (Riverpod, Dio, Skeletonizer, FCM, Keystore, patuh Google Play Billing & Dual-Use Policy).
+  - Setiap ambiguitas yang belum spesifik wajib dicatat di OPEN QUESTIONS pada docs/AI_HANDOFF.md.
+
+rules:
+  proposal:
+    - Nyatakan secara eksplisit batas cakupan Fase 1 MVP (apa yang termasuk dan apa yang berada di luar cakupan / Fase 2-3).
+    - Pastikan selaras dengan arsitektur Native Bare-Metal Linux pada VPS 4 GB RAM dan struktur folder Rust bergaya Laravel.
+  specs:
+    - Tulis setiap Requirement dengan kata kunci normatif MUST atau SHALL serta minimal satu Scenario berformat WHEN / THEN yang terukur.
+  design:
+    - Sertakan keputusan isolasi keamanan (PostgreSQL RLS, systemd/cgroups, mTLS, Secret Redaction, atau Pessimistic vs Optimistic UX) dan anggaran memori VPS 4 GB.
+  tasks:
+    - Pecah langkah implementasi secara granular mengikuti struktur folder baku dan akhiri dengan tugas verifikasi nyata serta pembaruan docs/AI_HANDOFF.md.
+
+operations:
+  apply:
+    guidance:
+      - Dilarang memulai implementasi kode di luar task OpenSpec yang ditugaskan secara eksplisit oleh pemilik proyek.
+      - Wajib memperbarui Bagian 3 (AI Changelog) dan Bagian 4 (Next Steps) di docs/AI_HANDOFF.md pada akhir sesi.

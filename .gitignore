@@ -1,0 +1,13 @@
+# Rust build artifacts
+/target/
+/backend/target/
+/agent/target/
+
+# Local environment secrets (never commit credentials)
+.env
+.env.*
+!.env.example
+
+# OS / IDE temporary files
+.DS_Store
+Thumbs.db

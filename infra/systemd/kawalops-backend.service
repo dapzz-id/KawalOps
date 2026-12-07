@@ -1,0 +1,56 @@
+# KawalOps — systemd Unit File untuk Backend Modular Monolith Rust (Native Bare-Metal)
+# Lokasi instalasi: /etc/systemd/system/kawalops-backend.service
+# Build biner     : cd /opt/kawalops/backend && cargo build --release
+# Aktivasi        : sudo systemctl daemon-reload && sudo systemctl enable --now kawalops-backend
+#
+# Catatan Isolasi Ephemeral Scanner Worker (Fase 2 — Native Linux cgroups v2):
+#   Dijalankan secara transien dengan batas keras concurrency = 1:
+#   systemd-run --unit="kawalops-scanner-${JOB_ID}" --wait --collect \
+#     -p MemoryMax=1G -p MemorySwapMax=0 -p CPUQuota=200% \
+#     -p DynamicUser=yes -p NoNewPrivileges=yes -p PrivateTmp=yes \
+#     /opt/kawalops/bin/kawalops-scanner-worker ...
+
+[Unit]
+Description=KawalOps Backend Modular Monolith (Rust / Axum / SQLx)
+Documentation=file:///opt/kawalops/AGENTS.md
+After=network-online.target postgresql.service
+Wants=network-online.target
+Requires=postgresql.service
+
+[Service]
+Type=simple
+User=kawalops
+Group=kawalops
+WorkingDirectory=/opt/kawalops/backend
+EnvironmentFile=/opt/kawalops/.env
+ExecStart=/opt/kawalops/backend/target/release/kawalops-backend
+
+Restart=always
+RestartSec=3
+
+# Plafon keras memori & CPU cgroups v2 (target RSS aktual ~50-120 MB pada VPS 4 GB)
+MemoryAccounting=true
+MemoryHigh=192M
+MemoryMax=256M
+CPUAccounting=true
+CPUQuota=100%
+
+# Hardening keamanan proses non-root pada Linux bare-metal
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+UMask=0077
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=kawalops-backend
+
+[Install]
+WantedBy=multi-user.target
