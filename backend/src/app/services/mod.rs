@@ -5,6 +5,7 @@ pub mod belibayar_client;
 pub mod belibayar_fee_service;
 pub mod copilot_service;
 pub mod cve_matcher_service;
+pub mod fcm_service;
 pub mod finding_risk;
 pub mod mfa_service;
 pub mod notification_service;

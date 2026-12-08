@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -6,6 +8,7 @@ use crate::app::{
     http::middleware::tenant_rls::begin_tenant_rls_transaction,
     jobs::worker::JobQueueWorker,
     services::{
+        fcm_service::{FcmClient, FcmDeliveryError, FcmPushMessage},
         mfa_service::MfaService,
         notification_service::{NotificationSender, NotificationService},
     },
@@ -15,6 +18,7 @@ pub struct NotificationWorker<S = NotificationService> {
     pool: PgPool,
     mfa: MfaService,
     sender: S,
+    fcm: Option<Arc<dyn FcmClient>>,
     cursor: Option<Uuid>,
 }
 
@@ -34,14 +38,27 @@ struct Destination {
     slack_webhook_encrypted: Option<Vec<u8>>,
 }
 
+#[derive(sqlx::FromRow)]
+struct MobileDeviceTarget {
+    id: Uuid,
+    device_token: String,
+    platform: String,
+}
+
 impl<S: NotificationSender> NotificationWorker<S> {
     pub fn new(pool: PgPool, mfa: MfaService, sender: S) -> Self {
         Self {
             pool,
             mfa,
             sender,
+            fcm: None,
             cursor: None,
         }
+    }
+
+    pub fn with_fcm_client(mut self, fcm: Arc<dyn FcmClient>) -> Self {
+        self.fcm = Some(fcm);
+        self
     }
 
     pub async fn tick(&mut self) -> Result<(), sqlx::Error> {
@@ -54,6 +71,12 @@ impl<S: NotificationSender> NotificationWorker<S> {
         let Some(tenant) = tenant else {
             return Ok(());
         };
+        self.process_email_slack_job(tenant).await?;
+        self.process_fcm_push_job(tenant).await?;
+        Ok(())
+    }
+
+    async fn process_email_slack_job(&self, tenant: Uuid) -> Result<(), sqlx::Error> {
         let mut tx = begin_tenant_rls_transaction(&self.pool, tenant).await?;
         sqlx::query(
             "WITH expired AS (
@@ -125,6 +148,171 @@ impl<S: NotificationSender> NotificationWorker<S> {
         ).bind(job.id).bind(job.attempts).bind(status).bind(result.err()).bind(backoff as f64)
             .execute(&mut *tx).await?;
         tx.commit().await?;
+        Ok(())
+    }
+
+    async fn process_fcm_push_job(&self, tenant: Uuid) -> Result<(), sqlx::Error> {
+        let Some(ref fcm) = self.fcm else {
+            return Ok(());
+        };
+
+        let mut tx = begin_tenant_rls_transaction(&self.pool, tenant).await?;
+        sqlx::query(
+            "UPDATE jobs SET status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'pending' END,
+                    locked_at = NULL, locked_by = NULL, available_at = now(), updated_at = now(), last_error = 'FCM lease expired'
+             WHERE queue_name = 'fcm' AND status = 'running' AND locked_at < now() - interval '2 minutes'",
+        )
+        .execute(&mut *tx)
+        .await?;
+
+        let job = sqlx::query_as::<_, Job>(
+            "WITH next_job AS (
+                SELECT id FROM jobs WHERE queue_name = 'fcm' AND status = 'pending'
+                AND available_at <= now() AND attempts < max_attempts
+                ORDER BY available_at, created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
+             ) UPDATE jobs j SET status = 'running', attempts = attempts + 1, locked_at = now(), updated_at = now()
+             FROM next_job WHERE j.id = next_job.id RETURNING j.id, j.job_type, j.payload, j.attempts, j.max_attempts",
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some(job) = job else {
+            tx.commit().await?;
+            return Ok(());
+        };
+
+        let devices = sqlx::query_as::<_, MobileDeviceTarget>(
+            "SELECT id, device_token, platform
+             FROM mobile_devices
+             WHERE revoked_at IS NULL
+             ORDER BY last_seen_at DESC
+             LIMIT 100",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let asset_id = uuid_field(&job.payload, "asset_id");
+        let finding_id = uuid_field(&job.payload, "finding_id");
+        let severity = job
+            .payload
+            .get("severity")
+            .and_then(Value::as_str)
+            .unwrap_or("high")
+            .to_string();
+
+        let asset_name = if let Some(aid) = asset_id {
+            sqlx::query_scalar::<_, String>("SELECT name FROM assets WHERE id = $1")
+                .bind(aid)
+                .fetch_optional(&mut *tx)
+                .await?
+                .unwrap_or_else(|| "Server".to_string())
+        } else {
+            "Workspace".to_string()
+        };
+
+        let (title, body) = match job.job_type.as_str() {
+            "finding.critical" => {
+                let finding_title = if let Some(fid) = finding_id {
+                    sqlx::query_scalar::<_, String>("SELECT title FROM findings WHERE id = $1")
+                        .bind(fid)
+                        .fetch_optional(&mut *tx)
+                        .await?
+                        .unwrap_or_else(|| "Critical finding detected".to_string())
+                } else {
+                    "Critical finding detected".to_string()
+                };
+                (
+                    format!("[{}] Critical finding on {}", severity.to_ascii_uppercase(), asset_name),
+                    finding_title,
+                )
+            }
+            "asset.server_offline" => (
+                format!("[{}] Server offline: {}", severity.to_ascii_uppercase(), asset_name),
+                "Agent missed 3 consecutive heartbeat intervals.".to_string(),
+            ),
+            "server.resource_spike" => {
+                let details = job.payload.get("details").cloned().unwrap_or(Value::Null);
+                let cpu = details.get("cpu_usage_pct").and_then(Value::as_f64).unwrap_or(0.0);
+                let ram = details.get("ram_usage_pct").and_then(Value::as_f64).unwrap_or(0.0);
+                let disk = details.get("disk_usage_pct").and_then(Value::as_f64).unwrap_or(0.0);
+                (
+                    format!("[{}] Resource spike on {}", severity.to_ascii_uppercase(), asset_name),
+                    format!("CPU {cpu:.1}%, RAM {ram:.1}%, Disk {disk:.1}% exceeded threshold."),
+                )
+            }
+            _ => (
+                format!("[{}] KawalOps Security Alert", severity.to_ascii_uppercase()),
+                format!("Security notification on {asset_name}."),
+            ),
+        };
+        tx.commit().await?;
+
+        let collapse_key = format!(
+            "{}:{}:{}",
+            severity,
+            job.job_type,
+            asset_id.map(|a| a.to_string()).unwrap_or_else(|| "global".into())
+        );
+
+        let mut revoked_ids = Vec::new();
+        let mut transient_err: Option<String> = None;
+
+        for device in devices {
+            let msg = FcmPushMessage {
+                device_token: device.device_token,
+                platform: device.platform,
+                title: title.clone(),
+                body: body.clone(),
+                severity: severity.clone(),
+                job_type: job.job_type.clone(),
+                collapse_key: collapse_key.clone(),
+                asset_id,
+                finding_id,
+            };
+            match fcm.send_push(&msg).await {
+                Ok(()) => {}
+                Err(FcmDeliveryError::UnregisteredToken) => {
+                    revoked_ids.push(device.id);
+                }
+                Err(err) => {
+                    transient_err = Some(err.to_string());
+                }
+            }
+        }
+
+        let final_status = if transient_err.is_none() {
+            "completed"
+        } else if job.attempts >= job.max_attempts {
+            "failed"
+        } else {
+            "pending"
+        };
+        let backoff = JobQueueWorker::compute_backoff_seconds(job.attempts);
+
+        let mut tx = begin_tenant_rls_transaction(&self.pool, tenant).await?;
+        if !revoked_ids.is_empty() {
+            sqlx::query(
+                "UPDATE mobile_devices SET revoked_at = now(), updated_at = now()
+                 WHERE id = ANY($1::uuid[]) AND revoked_at IS NULL",
+            )
+            .bind(&revoked_ids)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query(
+            "UPDATE jobs SET status = $3, last_error = $4, locked_at = NULL, locked_by = NULL,
+             available_at = CASE WHEN $3 = 'pending' THEN now() + make_interval(secs => $5::float8) ELSE available_at END,
+             updated_at = now() WHERE id = $1 AND status = 'running' AND attempts = $2",
+        )
+        .bind(job.id)
+        .bind(job.attempts)
+        .bind(final_status)
+        .bind(transient_err)
+        .bind(backoff as f64)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
         Ok(())
     }
 

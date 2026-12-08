@@ -3,6 +3,10 @@
 /backend/target/
 /agent/target/
 
+# Frontend dependencies & build output
+/frontend/node_modules/
+/frontend/dist/
+
 # Local environment secrets (never commit credentials)
 .env
 .env.*

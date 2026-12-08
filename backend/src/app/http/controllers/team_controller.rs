@@ -168,6 +168,12 @@ pub async fn remove(mut session: AuthJwt, Path(user): Path<Uuid>) -> ApiResult<V
     .bind(user)
     .execute(&mut *session.tx)
     .await?;
+    sqlx::query(
+        "UPDATE mobile_devices SET revoked_at = now(), updated_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(user)
+    .execute(&mut *session.tx)
+    .await?;
     sqlx::query("UPDATE users SET tenant_locators = array_remove(tenant_locators, $2),
         last_active_tenant_id = CASE WHEN last_active_tenant_id = $2 THEN NULL ELSE last_active_tenant_id END WHERE id = $1")
         .bind(user).bind(tenant).execute(&mut *session.tx).await?;
@@ -260,6 +266,12 @@ pub async fn change_role(
     .bind(user)
     .execute(&mut *session.tx)
     .await?;
+    sqlx::query(
+        "UPDATE mobile_devices SET revoked_at = now(), updated_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(user)
+    .execute(&mut *session.tx)
+    .await?;
     audit(
         &mut session.tx,
         session.claims.active_tenant_id,
@@ -295,6 +307,12 @@ pub async fn reset_mfa(mut session: AuthJwt, Path(user): Path<Uuid>) -> ApiResul
         .await?;
     sqlx::query(
         "UPDATE user_sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(user)
+    .execute(&mut *session.tx)
+    .await?;
+    sqlx::query(
+        "UPDATE mobile_devices SET revoked_at = now(), updated_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
     )
     .bind(user)
     .execute(&mut *session.tx)

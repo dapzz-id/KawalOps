@@ -18,6 +18,7 @@ use crate::app::{
         subscription_quota_guard::SubscriptionQuotaGuard,
     },
 };
+use chrono::{DateTime, Utc};
 
 #[derive(Deserialize)]
 pub struct AssetFilter {
@@ -214,6 +215,97 @@ pub async fn delete(
         .await?;
     session.tx.commit().await?;
     success(json!({"deleted": true, "id": id}))
+}
+
+#[derive(sqlx::FromRow, serde::Serialize)]
+struct TelemetryPoint {
+    recorded_at: DateTime<Utc>,
+    cpu_usage_pct: f64,
+    ram_usage_pct: f64,
+    disk_usage_pct: f64,
+    disk_read_bps: i64,
+    disk_write_bps: i64,
+    load_avg_1m: f64,
+    services_healthy: bool,
+}
+
+#[derive(sqlx::FromRow)]
+struct TelemetryAgentRow {
+    id: Uuid,
+    enrolled_at: DateTime<Utc>,
+    last_heartbeat_at: DateTime<Utc>,
+    heartbeat_interval_seconds: i32,
+    revoked_at: Option<DateTime<Utc>>,
+}
+
+pub async fn telemetry(mut session: AuthJwt, Path(id): Path<Uuid>) -> ApiResult<Value> {
+    session.require("asset.read")?;
+    let (asset_name, asset_type, asset_status): (String, String, Option<String>) =
+        sqlx::query_as("SELECT name, asset_type, status FROM assets WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&mut *session.tx)
+            .await?
+            .ok_or(ApiError::NOT_FOUND)?;
+
+    let agent = sqlx::query_as::<_, TelemetryAgentRow>(
+        "SELECT id, enrolled_at, last_heartbeat_at, heartbeat_interval_seconds, revoked_at
+         FROM server_agents
+         WHERE asset_id = $1
+         ORDER BY enrolled_at DESC
+         LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *session.tx)
+    .await?;
+
+    let sbom_packages_count: Option<i64> = if let Some(ref ag) = agent {
+        sqlx::query_scalar(
+            "SELECT jsonb_array_length(packages)::bigint FROM sbom_snapshots WHERE agent_id = $1",
+        )
+        .bind(ag.id)
+        .fetch_optional(&mut *session.tx)
+        .await?
+    } else {
+        None
+    };
+
+    let series = sqlx::query_as::<_, TelemetryPoint>(
+        "SELECT
+            recorded_at,
+            cpu_usage_pct::float8 AS cpu_usage_pct,
+            ram_usage_pct::float8 AS ram_usage_pct,
+            disk_usage_pct::float8 AS disk_usage_pct,
+            disk_read_bps,
+            disk_write_bps,
+            load_avg_1m::float8 AS load_avg_1m,
+            services_healthy
+         FROM server_metrics
+         WHERE server_id = $1
+         ORDER BY recorded_at DESC
+         LIMIT 30",
+    )
+    .bind(id)
+    .fetch_all(&mut *session.tx)
+    .await?;
+
+    let latest = series.first().and_then(|p| serde_json::to_value(p).ok());
+
+    success(json!({
+        "asset_id": id,
+        "name": asset_name,
+        "asset_type": asset_type,
+        "status": asset_status,
+        "agent": agent.map(|a| json!({
+            "id": a.id,
+            "enrolled_at": a.enrolled_at,
+            "last_heartbeat_at": a.last_heartbeat_at,
+            "heartbeat_interval_seconds": a.heartbeat_interval_seconds,
+            "revoked_at": a.revoked_at,
+        })),
+        "sbom_package_count": sbom_packages_count.unwrap_or(0),
+        "latest": latest,
+        "series": series,
+    }))
 }
 
 pub(crate) async fn ensure_writable(session: &mut AuthJwt) -> Result<(), ApiError> {

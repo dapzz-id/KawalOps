@@ -1,0 +1,441 @@
+import { useEffect, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import { CreditCard, ExternalLink, Receipt, ShieldAlert } from 'lucide-react';
+import { apiRequest, formatIdr } from '../lib/api';
+import {
+  fetchCheckoutPreview,
+  useAuthoritativeCheckoutSession,
+} from '../lib/mutations';
+import { useAuth } from '../context/AuthContext';
+import { useToast } from '../context/ToastContext';
+import {
+  ActionableEmptyState,
+  ConfirmActionDialog,
+  KpiStripSkeleton,
+  SectionErrorBoundary,
+  StatusBadge,
+  TableRowsSkeleton,
+} from '../components/UiPrimitives';
+import type {
+  BillingInvoice,
+  CheckoutPreview,
+  PaymentChannel,
+  SubscriptionPlan,
+  TenantProfileResponse,
+} from '../types/api';
+
+export function BillingPage() {
+  const { hasPermission } = useAuth();
+  const { pushToast } = useToast();
+
+  const [selectedPlan, setSelectedPlan] = useState<string>('standar');
+  const [billingCycle, setBillingCycle] = useState<'monthly' | 'annual'>('monthly');
+  const [selectedChannel, setSelectedChannel] = useState<string>('');
+  const [preview, setPreview] = useState<CheckoutPreview | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [latestCheckoutUrl, setLatestCheckoutUrl] = useState<string | null>(null);
+
+  const checkoutMutation = useAuthoritativeCheckoutSession();
+  const canManageBilling = hasPermission('billing.manage');
+
+  const profileQuery = useQuery({
+    queryKey: ['tenant', 'profile'],
+    queryFn: () => apiRequest<TenantProfileResponse>('/api/v1/tenant/profile'),
+  });
+
+  const plansQuery = useQuery({
+    queryKey: ['billing', 'plans'],
+    enabled: canManageBilling,
+    queryFn: () => apiRequest<SubscriptionPlan[]>('/api/v1/billing/plans'),
+  });
+
+  const channelsQuery = useQuery({
+    queryKey: ['billing', 'channels'],
+    enabled: canManageBilling,
+    queryFn: () => apiRequest<PaymentChannel[]>('/api/v1/billing/channels'),
+  });
+
+  const invoicesQuery = useQuery({
+    queryKey: ['billing', 'invoices'],
+    enabled: canManageBilling,
+    queryFn: () => apiRequest<BillingInvoice[]>('/api/v1/billing/invoices'),
+  });
+
+  // Select default active channel when loaded
+  useEffect(() => {
+    const firstChannel = channelsQuery.data?.[0]?.code;
+    if (firstChannel && !selectedChannel) {
+      setSelectedChannel(firstChannel);
+    }
+  }, [channelsQuery.data, selectedChannel]);
+
+  // Keep plan selection aligned cleanly when plans list loads
+  useEffect(() => {
+    const plans = plansQuery.data;
+    if (plans && plans.length > 0 && !plans.some((p) => p.code === selectedPlan)) {
+      setSelectedPlan(plans[0].code);
+    }
+  }, [plansQuery.data, selectedPlan]);
+
+  // Fetch authoritative server-side fee calculation whenever plan, cycle, or channel changes
+  useEffect(() => {
+    if (!canManageBilling || !selectedPlan || !selectedChannel) return;
+    let cancelled = false;
+    setPreviewLoading(true);
+    void fetchCheckoutPreview({
+      plan_code: selectedPlan,
+      billing_cycle: billingCycle,
+      channel_code: selectedChannel,
+    })
+      .then((res) => {
+        if (!cancelled) setPreview(res);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setPreview(null);
+          pushToast({
+            variant: 'error',
+            title: 'Unable to calculate fee breakdown',
+            message: err instanceof Error ? err.message : 'Checkout preview failed',
+          });
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setPreviewLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [canManageBilling, selectedPlan, billingCycle, selectedChannel, pushToast]);
+
+  if (!canManageBilling) {
+    return (
+      <div className="rounded-lg border border-rose-500/30 bg-surface p-6 text-xs">
+        <div className="flex items-start gap-3">
+          <ShieldAlert className="h-5 w-5 text-rose-400" />
+          <div>
+            <h1 className="text-sm font-semibold text-ink">Billing Access Restricted</h1>
+            <p className="mt-1 text-muted">
+              Only tenant Owners and Admins with <code className="font-mono">billing.manage</code>{' '}
+              permission can view or execute BeliBayar subscription checkout.
+            </p>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const profile = profileQuery.data;
+  const plans = plansQuery.data ?? [];
+  const channels = channelsQuery.data ?? [];
+  const invoices = invoicesQuery.data ?? [];
+
+  function handleConfirmCheckout() {
+    if (!preview) return;
+    checkoutMutation.mutate(
+      {
+        plan_code: selectedPlan,
+        billing_cycle: billingCycle,
+        channel_code: selectedChannel,
+      },
+      {
+        onSuccess: (res) => {
+          setConfirmOpen(false);
+          if (res.checkout_url) {
+            setLatestCheckoutUrl(res.checkout_url);
+          }
+        },
+      },
+    );
+  }
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-lg font-bold tracking-tight text-ink">Billing & Subscription Plans</h1>
+        <p className="text-xs text-muted">
+          Web Checkout powered by BeliBayar Direct API with server-calculated transparent payment channel fees
+        </p>
+      </div>
+
+      {/* Active Subscription Summary */}
+      <SectionErrorBoundary sectionName="Active Subscription Status">
+        {profileQuery.isLoading ? (
+          <KpiStripSkeleton />
+        ) : profile ? (
+          <div className="grid grid-cols-1 gap-px overflow-hidden rounded-lg border border-line bg-line md:grid-cols-4">
+            <div className="h-28 bg-surface p-4">
+              <p className="text-[11px] uppercase tracking-wider text-muted">Active Plan</p>
+              <p className="mt-2 text-xl font-bold text-ink">{profile.subscription.plan_name}</p>
+              <p className="mt-1 font-mono text-[11px] capitalize text-signal">
+                {profile.subscription.status} • {profile.subscription.billing_cycle ?? 'trial'}
+              </p>
+            </div>
+            <div className="h-28 bg-surface p-4">
+              <p className="text-[11px] uppercase tracking-wider text-muted">Server Agents Quota</p>
+              <p className="mt-2 font-mono text-2xl font-bold tabular-nums text-ink">
+                {profile.quotas.server_agents.used} / {profile.quotas.server_agents.limit ?? '∞'}
+              </p>
+              <p className="mt-1 text-[11px] text-muted">
+                Domains: {profile.quotas.domains.used} / {profile.quotas.domains.limit ?? '∞'}
+              </p>
+            </div>
+            <div className="h-28 bg-surface p-4">
+              <p className="text-[11px] uppercase tracking-wider text-muted">AI Copilot Quota</p>
+              <p className="mt-2 font-mono text-2xl font-bold tabular-nums text-ink">
+                {profile.quotas.ai_queries_monthly.used} /{' '}
+                {profile.quotas.ai_queries_monthly.limit ?? '∞'}
+              </p>
+              <p className="mt-1 text-[11px] text-muted">Monthly telemetry queries</p>
+            </div>
+            <div className="h-28 bg-surface p-4">
+              <p className="text-[11px] uppercase tracking-wider text-muted">Metrics Retention</p>
+              <p className="mt-2 font-mono text-2xl font-bold tabular-nums text-ink">
+                {profile.quotas.metrics_retention_days}d
+              </p>
+              <p className="mt-1 text-[11px] text-muted">Partitioned PostgreSQL telemetry</p>
+            </div>
+          </div>
+        ) : null}
+      </SectionErrorBoundary>
+
+      {/* Plan Upgrade + BeliBayar Dynamic Fee Calculator */}
+      <SectionErrorBoundary sectionName="Web Checkout Configurator">
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
+          <div className="space-y-4 rounded-lg border border-line bg-surface p-5 lg:col-span-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-ink">1. Select Plan & Billing Cycle</h2>
+              <div className="inline-flex rounded border border-line bg-elevated p-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setBillingCycle('monthly')}
+                  className={`rounded px-3 py-1 font-medium ${
+                    billingCycle === 'monthly' ? 'bg-signal text-slate-950' : 'text-muted'
+                  }`}
+                >
+                  Monthly
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBillingCycle('annual')}
+                  className={`rounded px-3 py-1 font-medium ${
+                    billingCycle === 'annual' ? 'bg-signal text-slate-950' : 'text-muted'
+                  }`}
+                >
+                  Annual (10 mo price)
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              {plans.map((plan) => {
+                const price =
+                  billingCycle === 'annual' ? plan.annual_price_idr : plan.monthly_price_idr;
+                const active = selectedPlan === plan.code;
+                return (
+                  <button
+                    key={plan.code}
+                    type="button"
+                    onClick={() => setSelectedPlan(plan.code)}
+                    className={`rounded-lg border p-3.5 text-left transition-colors ${
+                      active
+                        ? 'border-signal bg-signal/10'
+                        : 'border-line bg-elevated hover:border-signal/40'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-sm font-bold text-ink">{plan.name}</span>
+                      <span className="font-mono text-xs font-semibold text-signal">
+                        {formatIdr(price)}
+                      </span>
+                    </div>
+                    <p className="mt-1.5 text-[11px] text-muted">
+                      {plan.max_server_agents} servers • {plan.max_domains} domains •{' '}
+                      {plan.max_ai_queries_per_month} AI/mo
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="pt-2">
+              <h2 className="mb-2.5 text-sm font-semibold text-ink">
+                2. Select BeliBayar Payment Channel
+              </h2>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {channels.map((ch) => {
+                  const active = selectedChannel === ch.code;
+                  return (
+                    <button
+                      key={ch.code}
+                      type="button"
+                      onClick={() => setSelectedChannel(ch.code)}
+                      className={`flex items-center justify-between rounded border px-3 py-2 text-left text-xs ${
+                        active
+                          ? 'border-signal bg-signal/10 text-ink'
+                          : 'border-line bg-elevated text-muted hover:text-ink'
+                      }`}
+                    >
+                      <span className="font-medium">{ch.name}</span>
+                      <span className="font-mono text-[11px] uppercase">{ch.code}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
+          {/* Server-Authoritative Transparent Fee Summary */}
+          <div className="flex flex-col justify-between rounded-lg border border-line bg-surface p-5 text-xs">
+            <div className="space-y-4">
+              <div className="flex items-center gap-2 border-b border-line pb-3">
+                <CreditCard className="h-4 w-4 text-signal" />
+                <h2 className="text-sm font-semibold text-ink">Transparent Payment Summary</h2>
+              </div>
+
+              {previewLoading ? (
+                <div className="space-y-2.5">
+                  <div className="skeleton-shimmer h-4 w-full rounded" />
+                  <div className="skeleton-shimmer h-4 w-3/4 rounded" />
+                  <div className="skeleton-shimmer h-6 w-full rounded" />
+                </div>
+              ) : preview ? (
+                <dl className="space-y-2.5">
+                  <div className="flex justify-between">
+                    <dt className="text-muted">Paket</dt>
+                    <dd className="font-semibold text-ink">
+                      {preview.plan_name} ({preview.billing_cycle})
+                    </dd>
+                  </div>
+                  <div className="flex justify-between">
+                    <dt className="text-muted">Subtotal Harga Paket</dt>
+                    <dd className="font-mono tabular-nums text-ink">
+                      {formatIdr(preview.subtotal_amount)}
+                    </dd>
+                  </div>
+                  <div className="flex justify-between">
+                    <dt className="text-muted">
+                      Biaya Admin Kanal Pembayaran{' '}
+                      <span className="font-mono text-[10px]">({preview.channel_name})</span>
+                    </dt>
+                    <dd className="font-mono tabular-nums text-amber-300">
+                      {formatIdr(preview.admin_fee_amount)}
+                    </dd>
+                  </div>
+                  <div className="flex justify-between border-t border-line pt-2.5 text-sm font-bold">
+                    <dt className="text-ink">Total Bayar</dt>
+                    <dd className="font-mono tabular-nums text-signal">
+                      {formatIdr(preview.total_payable_amount)}
+                    </dd>
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-muted">
+                    Calculated server-side (`{preview.fee_mode}`). 100% of channel admin fee is
+                    displayed prior to creating the BeliBayar invoice.
+                  </p>
+                </dl>
+              ) : (
+                <p className="text-muted">Select a plan and payment channel to preview total.</p>
+              )}
+            </div>
+
+            <div className="mt-5 space-y-2.5">
+              <button
+                type="button"
+                disabled={!preview || previewLoading}
+                onClick={() => setConfirmOpen(true)}
+                className="w-full rounded-md bg-signal px-4 py-2.5 text-xs font-semibold text-slate-950 hover:opacity-90 disabled:opacity-50"
+              >
+                Create BeliBayar Invoice
+              </button>
+
+              {latestCheckoutUrl && (
+                <a
+                  href={latestCheckoutUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-4 py-2 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20"
+                >
+                  Open BeliBayar Checkout
+                  <ExternalLink className="h-3.5 w-3.5" />
+                </a>
+              )}
+            </div>
+          </div>
+        </div>
+      </SectionErrorBoundary>
+
+      {/* Invoice History */}
+      <SectionErrorBoundary sectionName="Billing Invoices">
+        <div className="space-y-3">
+          <div className="flex items-center gap-2">
+            <Receipt className="h-4 w-4 text-signal" />
+            <h2 className="text-sm font-semibold text-ink">Invoice History</h2>
+          </div>
+
+          {invoicesQuery.isLoading ? (
+            <TableRowsSkeleton rows={3} columns={6} />
+          ) : invoices.length === 0 ? (
+            <ActionableEmptyState
+              title="No billing invoices yet"
+              description="Invoices created via BeliBayar Web Checkout will appear here with itemized admin fees and webhook settlement status."
+            />
+          ) : (
+            <div className="overflow-x-auto rounded-lg border border-line bg-surface">
+              <table className="w-full border-collapse text-left text-xs">
+                <thead className="border-b border-line bg-elevated text-[11px] uppercase tracking-wider text-muted">
+                  <tr>
+                    <th className="px-4 py-2.5">Reference</th>
+                    <th className="px-4 py-2.5">Plan</th>
+                    <th className="px-4 py-2.5">Channel</th>
+                    <th className="px-4 py-2.5">Subtotal + Fee</th>
+                    <th className="px-4 py-2.5">Total Pay</th>
+                    <th className="px-4 py-2.5">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-line">
+                  {invoices.map((inv) => (
+                    <tr key={inv.id} className="h-12">
+                      <td className="px-4 py-2 font-mono text-ink">{inv.reference}</td>
+                      <td className="px-4 py-2 capitalize">
+                        {inv.plan_code} ({inv.billing_cycle})
+                      </td>
+                      <td className="px-4 py-2 font-mono text-muted">{inv.channel_code}</td>
+                      <td className="px-4 py-2 font-mono tabular-nums text-muted">
+                        {formatIdr(inv.subtotal_amount_idr)} + {formatIdr(inv.admin_fee_amount_idr)}
+                      </td>
+                      <td className="px-4 py-2 font-mono font-semibold tabular-nums text-ink">
+                        {formatIdr(inv.total_payable_amount_idr)}
+                      </td>
+                      <td className="px-4 py-2">
+                        <StatusBadge status={inv.status} />
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </SectionErrorBoundary>
+
+      <ConfirmActionDialog
+        open={confirmOpen}
+        title="Confirm Subscription Checkout"
+        description={
+          preview
+            ? `Create BeliBayar invoice for ${preview.plan_name} (${preview.billing_cycle}) via ${preview.channel_name}. Total payable: ${formatIdr(preview.total_payable_amount)}.`
+            : ''
+        }
+        confirmLabel="Proceed to BeliBayar"
+        danger={false}
+        isPending={checkoutMutation.isPending}
+        onCancel={() => {
+          if (!checkoutMutation.isPending) setConfirmOpen(false);
+        }}
+        onConfirm={handleConfirmCheckout}
+      />
+    </div>
+  );
+}

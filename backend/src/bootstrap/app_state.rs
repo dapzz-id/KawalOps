@@ -16,6 +16,7 @@ use crate::app::{
         auth_service::AuthService,
         belibayar_client::{BeliBayarClient, BeliBayarHttpClient},
         copilot_service::{GeminiFlashClient, LlmClient},
+        fcm_service::FcmClient,
         mfa_service::MfaService,
         notification_service::NotificationService,
         r2_presign_service::{R2PresignError, R2PresignService},
@@ -32,6 +33,7 @@ pub struct AppState {
     pub r2_presign: Arc<R2PresignService>,
     pub belibayar_client: Arc<dyn BeliBayarClient>,
     pub llm_client: Arc<dyn LlmClient>,
+    pub fcm_client: Option<Arc<dyn FcmClient>>,
     pub auth: Option<AuthService>,
     pub mfa: Option<MfaService>,
     pub auth_rate_limit: RateLimiter,
@@ -52,6 +54,7 @@ impl AppState {
             r2_presign: Arc::new(r2_presign),
             belibayar_client: Arc::new(belibayar_client),
             llm_client: Arc::new(llm_client),
+            fcm_client: None,
             auth: None,
             mfa: None,
             auth_rate_limit: RateLimiter::default(),
@@ -75,11 +78,17 @@ impl AppState {
         self
     }
 
+    pub fn with_fcm_client(mut self, client: Arc<dyn FcmClient>) -> Self {
+        self.fcm_client = Some(client);
+        self
+    }
+
     /// Spawns the lightweight background loop for PostgreSQL `FOR UPDATE SKIP LOCKED` jobs,
     /// daily `server_metrics` partition maintenance, and periodic BeliBayar channel sync.
     pub fn spawn_background_workers(&self, poll_interval: Duration) -> JoinHandle<()> {
         let maybe_pool = self.db_pool.clone();
         let notification_config = self.mfa.clone().zip(self.notification.clone());
+        let fcm_client = self.fcm_client.clone();
         let retention_days = self.config.app.metrics_raw_retention_days;
         let belibayar_client = self.belibayar_client.clone();
         let sync_belibayar_enabled = self.config.belibayar.is_live_api_configured();
@@ -91,8 +100,13 @@ impl AppState {
             };
 
             let worker = JobQueueWorker::new(pool.clone(), "bootstrap-worker-1");
-            let mut notification_worker = notification_config
-                .map(|(mfa, sender)| NotificationWorker::new(pool.clone(), mfa, sender));
+            let mut notification_worker = notification_config.map(|(mfa, sender)| {
+                let mut nw = NotificationWorker::new(pool.clone(), mfa, sender);
+                if let Some(fcm) = fcm_client.clone() {
+                    nw = nw.with_fcm_client(fcm);
+                }
+                nw
+            });
             let partition_job = MetricsPartitionJob::new(pool.clone(), retention_days);
 
             let mut job_ticker = tokio::time::interval(poll_interval);

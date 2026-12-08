@@ -1,6 +1,6 @@
-use axum::{extract::State, Json};
+use axum::{body::Bytes, extract::State, Json};
 use chrono::{Duration, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
@@ -8,7 +8,9 @@ use uuid::Uuid;
 use crate::{
     app::{
         http::{
-            middleware::{auth_jwt::AuthJwt, tenant_rls::begin_tenant_rls_transaction},
+            middleware::{
+                auth_jwt::AuthJwt, rbac_guard, tenant_rls::begin_tenant_rls_transaction,
+            },
             requests::control_plane_auth::{Login, Register, SwitchTenant, VerifyMfa},
             resources::control_plane::{success, ApiError, ApiResult},
         },
@@ -325,7 +327,57 @@ pub async fn switch_tenant(
     success(token)
 }
 
-pub async fn logout(mut session: AuthJwt) -> ApiResult<Value> {
+#[derive(Deserialize)]
+struct LogoutInput {
+    #[serde(default)]
+    device_token: Option<String>,
+}
+
+pub async fn me(mut session: AuthJwt) -> ApiResult<Value> {
+    session.require("organization.read")?;
+    let user_id = session.claims.sub;
+    let tenant_id = session.claims.active_tenant_id;
+
+    let (email, tenant_locators): (String, Vec<Uuid>) =
+        sqlx::query_as("SELECT email, tenant_locators FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_one(&mut *session.tx)
+            .await?;
+
+    let (tenant_name, tenant_slug): (String, String) =
+        sqlx::query_as("SELECT name, slug FROM tenants WHERE tenant_id = $1")
+            .bind(tenant_id)
+            .fetch_one(&mut *session.tx)
+            .await?;
+
+    let permissions = rbac_guard::permissions_for_role(&session.claims.role);
+
+    success(json!({
+        "user_id": user_id,
+        "email": email,
+        "active_tenant_id": tenant_id,
+        "tenant_name": tenant_name,
+        "tenant_slug": tenant_slug,
+        "role": session.claims.role,
+        "mfa": session.claims.mfa,
+        "permissions": permissions,
+        "tenant_locators": tenant_locators,
+    }))
+}
+
+pub async fn logout(mut session: AuthJwt, body: Bytes) -> ApiResult<Value> {
+    if let Ok(Some(input)) = serde_json::from_slice::<Option<LogoutInput>>(&body) {
+        if let Some(token) = input.device_token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            sqlx::query(
+                "UPDATE mobile_devices SET revoked_at = now(), updated_at = now()
+                 WHERE user_id = $1 AND device_token = $2 AND revoked_at IS NULL",
+            )
+            .bind(session.claims.sub)
+            .bind(token)
+            .execute(&mut *session.tx)
+            .await?;
+        }
+    }
     sqlx::query("UPDATE user_sessions SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL")
         .bind(session.claims.sid)
         .execute(&mut *session.tx)

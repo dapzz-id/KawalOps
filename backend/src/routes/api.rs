@@ -6,7 +6,8 @@ use axum::{
 use crate::{
     app::http::controllers::{
         asset_controller, auth_controller, billing_controller, copilot_controller,
-        finding_controller, health_controller, notification_controller, team_controller,
+        finding_controller, health_controller, mobile_device_controller, notification_controller,
+        team_controller,
     },
     bootstrap::app_state::AppState,
 };
@@ -32,6 +33,7 @@ pub fn router() -> Router<AppState> {
             post(auth_controller::switch_tenant),
         )
         .route("/api/v1/auth/logout", post(auth_controller::logout))
+        .route("/api/v1/auth/me", get(auth_controller::me))
         .route(
             "/api/v1/tenant/profile",
             get(billing_controller::tenant_profile),
@@ -39,6 +41,14 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/v1/mobile/profile",
             get(billing_controller::tenant_profile),
+        )
+        .route(
+            "/api/v1/mobile/devices",
+            get(mobile_device_controller::list).post(mobile_device_controller::register),
+        )
+        .route(
+            "/api/v1/mobile/devices/revoke",
+            post(mobile_device_controller::revoke),
         )
         .route("/api/v1/billing/plans", get(billing_controller::plans))
         .route(
@@ -91,6 +101,10 @@ pub fn router() -> Router<AppState> {
             get(asset_controller::detail)
                 .put(asset_controller::update)
                 .delete(asset_controller::delete),
+        )
+        .route(
+            "/api/v1/assets/:id/telemetry",
+            get(asset_controller::telemetry),
         )
         .route("/api/v1/findings", get(finding_controller::list))
         .route("/api/v1/findings/:id", get(finding_controller::detail))

@@ -799,3 +799,162 @@ async fn billing_tables_enforce_tenant_rls_and_agent_enrollment_quota() {
     assert_eq!(leaked_ai_logs, 0);
     tx_b2.rollback().await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires migrated PostgreSQL and KAWALOPS_TEST_DATABASE_URL"]
+async fn mobile_devices_fcm_triggers_severity_grouping_and_auto_revoke() {
+    use kawalops_backend::app::{
+        jobs::notification_worker::NotificationWorker,
+        models::finding::{record, NewFinding},
+        services::{
+            fcm_service::MockFcmClient,
+            finding_risk::{Exposure, Severity},
+            mfa_service::MfaService,
+            notification_service::NotificationSender,
+        },
+    };
+    use std::sync::Arc;
+
+    #[derive(Clone, Default)]
+    struct NoopSender;
+
+    #[axum::async_trait]
+    impl NotificationSender for NoopSender {
+        async fn send_email(&self, _: &str, _: &str, _: &str) -> Result<(), &'static str> {
+            Ok(())
+        }
+        async fn send_slack(&self, _: &str, _: &str) -> Result<(), &'static str> {
+            Ok(())
+        }
+    }
+
+    let pool = app_pool().await;
+    let tenant = Uuid::new_v4();
+    let other_tenant = Uuid::new_v4();
+    let user_id = Uuid::new_v4();
+    let live_token = format!("fcm-live-{tenant}");
+    let stale_token = format!("fcm-stale-{tenant}");
+
+    let mut tx = begin_tenant_rls_transaction(&pool, tenant).await.unwrap();
+    insert_tenant(&mut tx, tenant).await;
+    sqlx::query("INSERT INTO users (id, email, password_hash, tenant_locators) VALUES ($1, $2, 'fixture', ARRAY[$3])")
+        .bind(user_id)
+        .bind(format!("fcm-{tenant}@example.test"))
+        .bind(tenant)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO tenant_memberships (tenant_id, user_id, role, status) VALUES ($1, $2, 'owner', 'active')")
+        .bind(tenant)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO mobile_devices (tenant_id, user_id, device_token, platform, device_name)
+         VALUES ($1, $2, $3, 'android', 'Pixel 9'), ($1, $2, $4, 'android', 'Old Phone')",
+    )
+    .bind(tenant)
+    .bind(user_id)
+    .bind(&live_token)
+    .bind(&stale_token)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+
+    let asset_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO assets (tenant_id, name, identifier, asset_type, environment, status)
+         VALUES ($1, 'Prod App 01', '10.10.0.1', 'server', 'Production', 'active') RETURNING id",
+    )
+    .bind(tenant)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+
+    // 1. CPU/RAM resource spike >= 95% enqueues critical `server.resource_spike` FCM job
+    sqlx::query(
+        "INSERT INTO server_metrics (tenant_id, server_id, recorded_at, cpu_usage_pct, ram_usage_pct, disk_usage_pct, services_healthy)
+         VALUES ($1, $2, now(), 97.4, 82.0, 50.0, true)",
+    )
+    .bind(tenant)
+    .bind(asset_id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+
+    // 2. Server transition active -> offline enqueues `asset.server_offline` FCM job
+    sqlx::query("UPDATE assets SET status = 'offline' WHERE id = $1")
+        .bind(asset_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+    // 3. New critical finding on Production enqueues `finding.critical` FCM job
+    record(
+        &mut tx,
+        asset_id,
+        NewFinding {
+            title: "CVE-2025-1111 OpenSSL Critical",
+            fingerprint: "cve:CVE-2025-1111:deb:openssl",
+            base_cvss: Some(9.8),
+            source_severity: Severity::Critical,
+            exposure: Exposure::PublicAndActiveConfirmed,
+        },
+    )
+    .await
+    .unwrap();
+
+    let fcm_jobs: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM jobs WHERE queue_name = 'fcm' AND status = 'pending'")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    assert_eq!(fcm_jobs, 3);
+    tx.commit().await.unwrap();
+
+    // Verify RLS isolation on `mobile_devices`
+    let mut tx_other = begin_tenant_rls_transaction(&pool, other_tenant).await.unwrap();
+    insert_tenant(&mut tx_other, other_tenant).await;
+    let leaked_devices: i64 = sqlx::query_scalar("SELECT count(*) FROM mobile_devices")
+        .fetch_one(&mut *tx_other)
+        .await
+        .unwrap();
+    assert_eq!(leaked_devices, 0);
+    tx_other.rollback().await.unwrap();
+
+    // Drain all FCM jobs through NotificationWorker with MockFcmClient (`stale_token` simulates UNREGISTERED)
+    let mock_fcm = Arc::new(MockFcmClient::with_invalid_token(&stale_token));
+    let mut worker = NotificationWorker::new(pool.clone(), MfaService::new(&[22; 32]), NoopSender)
+        .with_fcm_client(mock_fcm.clone());
+
+    for _ in 0..100 {
+        worker.tick().await.unwrap();
+        let sent_len = mock_fcm.sent.lock().unwrap().len();
+        if sent_len >= 3 {
+            break;
+        }
+    }
+
+    let sent_msgs = mock_fcm.sent.lock().unwrap().clone();
+    assert_eq!(sent_msgs.len(), 3);
+    assert!(sent_msgs.iter().all(|m| m.device_token == live_token));
+    assert!(sent_msgs.iter().any(|m| m.job_type == "server.resource_spike" && m.severity == "critical"));
+    assert!(sent_msgs.iter().any(|m| m.job_type == "asset.server_offline" && m.severity == "critical"));
+    assert!(sent_msgs.iter().any(|m| m.job_type == "finding.critical" && m.severity == "critical"));
+
+    // Verify `stale_token` was automatically revoked on UNREGISTERED response
+    let mut tx_chk = begin_tenant_rls_transaction(&pool, tenant).await.unwrap();
+    let (live_revoked, stale_revoked): (bool, bool) = sqlx::query_as(
+        "SELECT
+            (SELECT revoked_at IS NOT NULL FROM mobile_devices WHERE device_token = $1),
+            (SELECT revoked_at IS NOT NULL FROM mobile_devices WHERE device_token = $2)",
+    )
+    .bind(&live_token)
+    .bind(&stale_token)
+    .fetch_one(&mut *tx_chk)
+    .await
+    .unwrap();
+    assert!(!live_revoked);
+    assert!(stale_revoked);
+    tx_chk.rollback().await.unwrap();
+}

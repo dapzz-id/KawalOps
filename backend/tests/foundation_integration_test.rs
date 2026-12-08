@@ -2417,3 +2417,184 @@ async fn ai_copilot_enforces_dlp_semantic_cache_anti_injection_and_quotas() {
     assert_eq!(st_b_exp, StatusCode::FORBIDDEN);
     assert_eq!(err_b_exp["error"]["code"], "trial_expired");
 }
+
+#[tokio::test]
+#[ignore = "requires migrated PostgreSQL and KAWALOPS_TEST_DATABASE_URL"]
+async fn mobile_devices_auth_me_and_server_telemetry_endpoints() {
+    use chrono::Utc;
+    use kawalops_backend::app::http::middleware::tenant_rls::begin_tenant_rls_transaction;
+    use kawalops_backend::bootstrap::database::connect_lazy_pool;
+    use serde_json::{json, Value};
+
+    async fn authed(
+        app: &axum::Router,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder()
+            .uri(path)
+            .method(method)
+            .header("content-type", "application/json");
+        if let Some(t) = token {
+            builder = builder.header("authorization", format!("Bearer {t}"));
+        }
+        let raw = body.map(|v| v.to_string()).unwrap_or_default();
+        let resp = app
+            .clone()
+            .oneshot(builder.body(Body::from(raw)).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    let mut config = sample_test_config();
+    config.database.url = std::env::var("KAWALOPS_TEST_DATABASE_URL").unwrap();
+    let pool = connect_lazy_pool(&config.database).unwrap();
+    let state = AppState::new(config, Some(pool.clone()))
+        .unwrap()
+        .with_control_plane(&[8; 32], &[9; 32]);
+    let auth = state.auth.clone().unwrap();
+    let app = build_router(state);
+
+    let suffix = Uuid::new_v4();
+    let (_, reg) = authed(
+        &app,
+        "POST",
+        "/api/v1/auth/register",
+        None,
+        Some(json!({
+            "email": format!("tele-owner-{suffix}@example.test"),
+            "password": "telemetry test password 123",
+            "organization_name": "PT Telemetri",
+            "organization_slug": format!("tele-{suffix}")
+        })),
+    )
+    .await;
+    let challenge = reg["data"]["token"].as_str().unwrap();
+    let (_, setup) = authed(&app, "POST", "/api/v1/auth/mfa/setup", Some(challenge), None).await;
+    let secret = data_encoding::BASE32_NOPAD
+        .decode(setup["data"]["totp_secret"].as_str().unwrap().as_bytes())
+        .unwrap();
+    let totp = {
+        use hmac::{Hmac, Mac};
+        let mut mac = Hmac::<sha1::Sha1>::new_from_slice(&secret).unwrap();
+        mac.update(&(Utc::now().timestamp() as u64 / 30).to_be_bytes());
+        let d = mac.finalize().into_bytes();
+        let i = (d[19] & 15) as usize;
+        let v = u32::from_be_bytes(d[i..i + 4].try_into().unwrap()) & 0x7fff_ffff;
+        format!("{:06}", v % 1_000_000)
+    };
+    let (_, ver) = authed(
+        &app,
+        "POST",
+        "/api/v1/auth/mfa/verify",
+        Some(challenge),
+        Some(json!({"code": totp})),
+    )
+    .await;
+    let token = ver["data"]["token"].as_str().unwrap().to_string();
+    let claims = auth.verify(&token).unwrap();
+
+    // 1. `/api/v1/auth/me` exposes email, active tenant, role, and RBAC permissions
+    let (st_me, me_resp) = authed(&app, "GET", "/api/v1/auth/me", Some(&token), None).await;
+    assert_eq!(st_me, StatusCode::OK, "{me_resp}");
+    assert_eq!(me_resp["data"]["role"], "owner");
+    assert_eq!(me_resp["data"]["tenant_name"], "PT Telemetri");
+    assert!(me_resp["data"]["permissions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p == "billing.manage"));
+
+    // 2. Register and list FCM device token, then verify server telemetry endpoint
+    let dev_tok = format!("fcm-device-{suffix}");
+    let (st_reg, reg_dev) = authed(
+        &app,
+        "POST",
+        "/api/v1/mobile/devices",
+        Some(&token),
+        Some(json!({
+            "device_token": dev_tok,
+            "platform": "android",
+            "device_name": "Pixel 8 Pro",
+            "app_version": "1.0.0"
+        })),
+    )
+    .await;
+    assert_eq!(st_reg, StatusCode::OK, "{reg_dev}");
+    assert_eq!(reg_dev["data"]["registered"], true);
+
+    let (st_list, list_dev) = authed(&app, "GET", "/api/v1/mobile/devices", Some(&token), None).await;
+    assert_eq!(st_list, StatusCode::OK);
+    assert_eq!(list_dev["data"].as_array().unwrap().len(), 1);
+
+    let (st_srv, srv_resp) = authed(
+        &app,
+        "POST",
+        "/api/v1/assets",
+        Some(&token),
+        Some(json!({
+            "asset_type": "server",
+            "name": "Prod Bastion",
+            "identifier": "10.0.10.2",
+            "environment": "Production"
+        })),
+    )
+    .await;
+    assert_eq!(st_srv, StatusCode::OK);
+    let asset_id: Uuid = srv_resp["data"]["id"].as_str().unwrap().parse().unwrap();
+
+    let mut tx = begin_tenant_rls_transaction(&pool, claims.active_tenant_id)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO server_metrics (tenant_id, server_id, recorded_at, cpu_usage_pct, ram_usage_pct, disk_usage_pct, disk_read_bps, disk_write_bps, load_avg_1m, services_healthy)
+         VALUES ($1, $2, now(), 42.5, 61.2, 33.8, 1024, 2048, 0.75, true)",
+    )
+    .bind(claims.active_tenant_id)
+    .bind(asset_id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let (st_tele, tele_resp) = authed(
+        &app,
+        "GET",
+        &format!("/api/v1/assets/{asset_id}/telemetry"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st_tele, StatusCode::OK, "{tele_resp}");
+    assert_eq!(tele_resp["data"]["series"].as_array().unwrap().len(), 1);
+    assert!((tele_resp["data"]["latest"]["cpu_usage_pct"].as_f64().unwrap() - 42.5).abs() < 0.1);
+
+    // 3. Logout with `device_token` automatically revokes the FCM token too
+    let (st_logout, _) = authed(
+        &app,
+        "POST",
+        "/api/v1/auth/logout",
+        Some(&token),
+        Some(json!({ "device_token": dev_tok })),
+    )
+    .await;
+    assert_eq!(st_logout, StatusCode::OK);
+
+    let mut tx_chk = begin_tenant_rls_transaction(&pool, claims.active_tenant_id)
+        .await
+        .unwrap();
+    let revoked: bool = sqlx::query_scalar(
+        "SELECT revoked_at IS NOT NULL FROM mobile_devices WHERE device_token = $1",
+    )
+    .bind(&dev_tok)
+    .fetch_one(&mut *tx_chk)
+    .await
+    .unwrap();
+    assert!(revoked);
+    tx_chk.rollback().await.unwrap();
+}

@@ -32,3 +32,10 @@ pub fn can_manage_role(actor: &str, target: &str) -> bool {
         .get(actor)
         .is_some_and(|entry| entry.managed_roles.iter().any(|allowed| allowed == target))
 }
+
+pub fn permissions_for_role(role: &str) -> Vec<String> {
+    matrix()
+        .get(role)
+        .map(|entry| entry.permissions.clone())
+        .unwrap_or_default()
+}

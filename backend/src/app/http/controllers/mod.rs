@@ -5,5 +5,6 @@ pub mod billing_controller;
 pub mod copilot_controller;
 pub mod finding_controller;
 pub mod health_controller;
+pub mod mobile_device_controller;
 pub mod notification_controller;
 pub mod team_controller;

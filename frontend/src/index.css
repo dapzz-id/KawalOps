@@ -1,0 +1,60 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root,
+:root[data-theme='dark'] {
+  --bg-canvas: #090d12;
+  --bg-surface: #0f1620;
+  --bg-elevated: #151f2c;
+  --border-hairline: rgba(148, 163, 184, 0.16);
+  --text-primary: #e6edf5;
+  --text-muted: #8a99ad;
+  --accent: #38bdf8;
+  --shimmer-base: rgba(30, 41, 59, 0.72);
+  --shimmer-highlight: rgba(71, 85, 105, 0.35);
+}
+
+:root[data-theme='light'] {
+  --bg-canvas: #f5f7fa;
+  --bg-surface: #ffffff;
+  --bg-elevated: #eef2f7;
+  --border-hairline: #d7e0ea;
+  --text-primary: #0f172a;
+  --text-muted: #475569;
+  --accent: #0369a1;
+  --shimmer-base: #e2e8f0;
+  --shimmer-highlight: #f8fafc;
+}
+
+@layer utilities {
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .skeleton-shimmer {
+    background: linear-gradient(
+      90deg,
+      var(--shimmer-base) 25%,
+      var(--shimmer-highlight) 50%,
+      var(--shimmer-base) 75%
+    );
+    background-size: 200% 100%;
+    animation: kawalops-shimmer 1.4s ease-in-out infinite;
+  }
+}
+
+@keyframes kawalops-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skeleton-shimmer {
+    animation: none;
+  }
+}

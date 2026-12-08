@@ -2,16 +2,16 @@
 
 ## 1. Dukungan Backend untuk Perangkat FCM Mobile Companion
 
-- [ ] 1.1 Buat migrasi tabel `mobile_devices` (penyimpanan token FCM per `user_id` & `tenant_id` terproteksi PostgreSQL RLS) beserta endpoint registrasi dan pencabutan token perangkat saat logout
-- [ ] 1.2 Integrasikan pengirim FCM HTTP v1 ke dalam job notifikasi asinkron di `backend/src/app/jobs/` untuk alert server offline, lonjakan CPU/RAM/Disk, dan temuan CVE `Critical` baru dengan pengelompokan severity
+- [x] 1.1 Buat migrasi tabel `mobile_devices` (penyimpanan token FCM per `user_id` & `tenant_id` terproteksi PostgreSQL RLS) beserta endpoint registrasi dan pencabutan token perangkat saat logout
+- [x] 1.2 Integrasikan pengirim FCM HTTP v1 ke dalam job notifikasi asinkron di `backend/src/app/jobs/` untuk alert server offline, lonjakan CPU/RAM/Disk, dan temuan CVE `Critical` baru dengan pengelompokan severity
 
 ## 2. Web Dashboard SPA (`frontend/` — React Vite + Tailwind + TanStack Query)
 
-- [ ] 2.1 Inisialisasi proyek `frontend/` (React + TypeScript + Vite + Tailwind CSS + TanStack Query), konfigurasi desain mode terang/gelap, Top Progress Bar, Error Boundaries modular, Actionable Empty States, dan komponen dasar Skeleton Shimmer (CLS < 0,1)
-- [ ] 2.2 Implementasikan halaman Login, pendaftaran/verifikasi wajib MFA, serta manajemen sesi & guard rute RBAC
-- [ ] 2.3 Implementasikan Executive Risk & Server Health Dashboard, wizard onboarding instalasi 1 baris `kawalops-agent`, dan halaman detail telemetri server
-- [ ] 2.4 Implementasikan tabel & drawer detail temuan kerentanan lengkap dengan mutasi *Optimistic UI* (< 50 ms + auto-rollback & toast Retry) untuk triage dasar, alur *Pessimistic Confirmation* untuk `Accepted Risk`/revokasi mTLS/hapus aset/RBAC, serta panel panduan siap salin AI Security Copilot v1
-- [ ] 2.5 Implementasikan halaman pengaturan kanal notifikasi (Email & Slack), penampil `audit_logs`, dan halaman **BeliBayar Web Checkout** dengan pembaruan real-time rincian biaya admin dinamis per kanal pembayaran
+- [x] 2.1 Inisialisasi proyek `frontend/` (React + TypeScript + Vite + Tailwind CSS + TanStack Query), konfigurasi desain mode terang/gelap, Top Progress Bar, Error Boundaries modular, Actionable Empty States, dan komponen dasar Skeleton Shimmer (CLS < 0,1)
+- [x] 2.2 Implementasikan halaman Login, pendaftaran/verifikasi wajib MFA, serta manajemen sesi & guard rute RBAC
+- [x] 2.3 Implementasikan Executive Risk & Server Health Dashboard, wizard onboarding instalasi 1 baris `kawalops-agent`, dan halaman detail telemetri server
+- [x] 2.4 Implementasikan tabel & drawer detail temuan kerentanan lengkap dengan mutasi *Optimistic UI* (< 50 ms + auto-rollback & toast Retry) untuk triage dasar, alur *Pessimistic Confirmation* untuk `Accepted Risk`/revokasi mTLS/hapus aset/RBAC, serta panel panduan siap salin AI Security Copilot v1
+- [x] 2.5 Implementasikan halaman pengaturan kanal notifikasi (Email & Slack), penampil `audit_logs`, dan halaman **BeliBayar Web Checkout** dengan pembaruan real-time rincian biaya admin dinamis per kanal pembayaran
 
 ## 3. Mobile Companion App v1 (`mobile/` — Flutter Android-First)
 
