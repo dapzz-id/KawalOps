@@ -63,27 +63,27 @@ export function AgentOnboardingModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="agent-onboarding-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-3 backdrop-blur-sm sm:p-4"
     >
-      <div className="w-full max-w-xl rounded-lg border border-line bg-surface shadow-2xl">
-        <div className="flex items-center justify-between border-b border-line px-5 py-4">
-          <div className="flex items-center gap-2">
-            <Terminal className="h-4 w-4 text-signal" />
-            <h3 id="agent-onboarding-title" className="text-sm font-semibold text-ink">
+      <div className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-lg border border-line bg-surface shadow-2xl">
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-line px-4 py-3 sm:px-5 sm:py-4">
+          <div className="flex min-w-0 items-center gap-2">
+            <Terminal className="h-4 w-4 shrink-0 text-signal" />
+            <h3 id="agent-onboarding-title" className="truncate text-sm font-semibold text-ink">
               Enroll KawalOps Agent — {asset.name}
             </h3>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded p-1 text-muted hover:text-ink"
+            className="shrink-0 rounded p-1 text-muted hover:text-ink"
             aria-label="Close modal"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="space-y-4 p-5 text-xs">
+        <div className="flex-1 space-y-4 overflow-y-auto p-4 text-xs sm:p-5">
           <div className="rounded border border-signal/30 bg-signal/5 p-3 text-muted">
             <p className="font-medium text-ink">Strict Read-Only Default (`--mode=readonly`)</p>
             <p className="mt-1 leading-relaxed">
@@ -95,10 +95,10 @@ export function AgentOnboardingModal({
 
           {!enrollment ? (
             <div className="flex flex-col items-start gap-3 rounded border border-line bg-elevated p-4">
-              <p className="text-muted">
+              <p className="leading-relaxed text-muted">
                 Generate a single-use short-lived enrollment token bound to tenant{' '}
-                <span className="font-mono text-ink">{asset.tenant_id}</span> and asset{' '}
-                <span className="font-mono text-ink">{asset.identifier}</span>.
+                <span className="break-all font-mono text-ink">{asset.tenant_id}</span> and asset{' '}
+                <span className="break-all font-mono text-ink">{asset.identifier}</span>.
               </p>
               <button
                 type="button"
@@ -112,38 +112,55 @@ export function AgentOnboardingModal({
             </div>
           ) : (
             <div className="space-y-3">
-              <div className="flex items-center justify-between text-[11px]">
-                <span className="text-muted">Installer origin</span>
-                <span className="font-mono text-ink">{enrollment.install.installer_url}</span>
-              </div>
-              <div className="flex items-center justify-between text-[11px]">
-                <span className="text-muted">Mode & Expiry</span>
-                <span className="font-mono text-emerald-400">
-                  {enrollment.install.mode} • expires in {Math.round(enrollment.expires_in_seconds / 60)}m
-                </span>
+              <div className="grid grid-cols-1 gap-2 rounded border border-line bg-elevated p-3 text-[11px] sm:grid-cols-2">
+                <div className="min-w-0">
+                  <span className="block text-[10px] uppercase tracking-wider text-muted">
+                    Control Plane Origin
+                  </span>
+                  <span
+                    className="mt-0.5 block truncate font-mono text-ink"
+                    title={enrollment.install.origin}
+                  >
+                    {enrollment.install.origin}
+                  </span>
+                </div>
+                <div className="sm:text-right">
+                  <span className="block text-[10px] uppercase tracking-wider text-muted">
+                    Mode &amp; Expiry
+                  </span>
+                  <span className="mt-0.5 block font-mono text-emerald-400">
+                    {enrollment.install.mode} • v{enrollment.install.version} • expires in{' '}
+                    {Math.round(enrollment.expires_in_seconds / 60)}m
+                  </span>
+                </div>
               </div>
 
-              <div className="relative rounded border border-line bg-canvas p-3">
-                <pre className="overflow-x-auto whitespace-pre-wrap break-all pr-16 font-mono text-[11px] leading-relaxed text-ink">
+              <div className="overflow-hidden rounded border border-line bg-canvas">
+                <div className="flex items-center justify-between gap-2 border-b border-line bg-elevated px-3 py-2">
+                  <span className="truncate text-[11px] font-medium text-muted">
+                    One-line Linux installer (includes R2 Presigned URLs for x86_64 &amp; aarch64)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void copyCommand()}
+                    className="inline-flex shrink-0 items-center gap-1 rounded border border-line bg-surface px-2.5 py-1 text-[11px] font-medium text-ink hover:border-signal"
+                  >
+                    {copied ? (
+                      <>
+                        <Check className="h-3 w-3 text-emerald-400" />
+                        Copied
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3 w-3" />
+                        Copy Command
+                      </>
+                    )}
+                  </button>
+                </div>
+                <pre className="max-h-40 overflow-x-auto overflow-y-auto whitespace-pre-wrap break-all p-3 font-mono text-[11px] leading-relaxed text-ink">
                   {enrollment.install.one_line_command}
                 </pre>
-                <button
-                  type="button"
-                  onClick={() => void copyCommand()}
-                  className="absolute right-2.5 top-2.5 inline-flex items-center gap-1 rounded border border-line bg-elevated px-2.5 py-1 text-[11px] font-medium text-ink hover:border-signal"
-                >
-                  {copied ? (
-                    <>
-                      <Check className="h-3 w-3 text-emerald-400" />
-                      Copied
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="h-3 w-3" />
-                      Copy
-                    </>
-                  )}
-                </button>
               </div>
 
               <div className="flex items-start gap-2 rounded border border-amber-500/30 bg-amber-500/10 p-2.5 text-[11px] text-amber-300">

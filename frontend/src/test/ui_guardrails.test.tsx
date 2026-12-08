@@ -6,6 +6,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { AuthProvider } from '../context/AuthContext';
 import { ToastProvider } from '../context/ToastContext';
 import { AuthPage } from '../pages/AuthPage';
+import { AgentOnboardingModal } from '../components/AgentOnboardingModal';
 import { FindingsPage } from '../pages/FindingsPage';
 import { BillingPage } from '../pages/BillingPage';
 import { AppLayout } from '../components/AppLayout';
@@ -905,5 +906,75 @@ describe('KawalOps Web SPA UX & Security Guardrails', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Verify & Enter' }));
 
     expect(await screen.findByText('REC-1111-2222')).toBeInTheDocument();
+  });
+
+  it('keeps AgentOnboardingModal viewport-bounded with clean origin display and scrollable installer box', async () => {
+    const longCommand =
+      "curl -fsSL 'https://r2.kawalops.test/kawalops-prod/agent-releases/0.1.0/install-kawalops-agent.sh?X-Amz-Signature=" +
+      'a'.repeat(500) +
+      "' | sudo KAWALOPS_ORIGIN='https://api.kwo.neuracakrawira.asia' bash -s -- --mode=readonly";
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const url = extractUrl(input);
+      if (url.endsWith('/api/v1/auth/me')) {
+        return Promise.resolve(jsonResponse(envelope(createMe())));
+      }
+      if (url.endsWith('/agent/enrollment-token') && init?.method === 'POST') {
+        return Promise.resolve(
+          jsonResponse(
+            envelope({
+              tenant_id: '00000000-0000-0000-0000-000000000001',
+              token: 'tok-once',
+              expires_in_seconds: 900,
+              install: {
+                mode: 'readonly',
+                version: '0.1.0',
+                origin: 'https://api.kwo.neuracakrawira.asia',
+                installer_url:
+                  'https://r2.kawalops.test/kawalops-prod/agent-releases/0.1.0/install-kawalops-agent.sh?X-Amz-Signature=' +
+                  'b'.repeat(200),
+                one_line_command: longCommand,
+              },
+            }),
+          ),
+        );
+      }
+      return Promise.resolve(jsonResponse(envelope({})));
+    });
+
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+
+    renderWithProviders(
+      <AgentOnboardingModal
+        asset={{
+          id: 'asset-srv-1',
+          tenant_id: '00000000-0000-0000-0000-000000000001',
+          asset_type: 'server',
+          name: 'Akarvana Production Node',
+          identifier: '10.0.10.20',
+          environment: 'Production',
+          labels: [],
+          status: 'pending_enrollment',
+          verification_status: 'pending_verification',
+          created_at: '2026-12-08T00:00:00Z',
+          updated_at: '2026-12-08T00:00:00Z',
+        }}
+        onClose={() => {}}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Generate Enrollment Command' }));
+
+    expect(await screen.findByText('https://api.kwo.neuracakrawira.asia')).toBeInTheDocument();
+    expect(screen.queryByText(new RegExp('b'.repeat(20)))).not.toBeInTheDocument();
+    const dialog = screen.getByRole('dialog');
+    expect(dialog.firstElementChild?.className).toContain('max-h-[90vh]');
+
+    const copyBtn = screen.getByRole('button', { name: /Copy Command/i });
+    fireEvent.click(copyBtn);
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith(longCommand);
+    });
   });
 });
