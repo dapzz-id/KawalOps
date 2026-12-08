@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
+import '../config/app_config.dart';
 import '../models/api_models.dart';
 
 class ApiException implements Exception {
@@ -157,7 +158,7 @@ class DioKawalOpsApiClient implements KawalOpsApiClient {
 
   static String _normalizeBaseUrl(String raw) {
     final trimmed = raw.trim();
-    if (trimmed.isEmpty) return 'https://api.kawalops.id';
+    if (trimmed.isEmpty) return AppConfig.defaultApiBaseUrl;
     return trimmed.endsWith('/')
         ? trimmed.substring(0, trimmed.length - 1)
         : trimmed;

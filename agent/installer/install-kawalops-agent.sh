@@ -3,6 +3,8 @@
 # Mengunduh static binary dari Cloudflare R2 Direct Presigned URL, memverifikasi
 # SHA-256 & tanda tangan Ed25519 SEBELUM eksekusi, mendaftarkan token enrollment,
 # dan mengaktifkan systemd service `kawalops-agent.service` (--mode=readonly).
+# Contoh penggunaan:
+#   curl -fsSL <installer-url> | sudo KAWALOPS_ORIGIN='https://api.kwo.neuracakrawira.asia' ... bash -s -- --mode=readonly
 
 set -euo pipefail
 
@@ -13,7 +15,7 @@ CONF_DIR="/etc/kawalops-agent"
 ENV_FILE="${CONF_DIR}/agent.env"
 SERVICE_FILE="/etc/systemd/system/kawalops-agent.service"
 
-ORIGIN="${KAWALOPS_ORIGIN:-}"
+ORIGIN="${KAWALOPS_ORIGIN:-https://api.kwo.neuracakrawira.asia}"
 TENANT_ID="${KAWALOPS_TENANT_ID:-}"
 ENROLLMENT_TOKEN="${KAWALOPS_ENROLLMENT_TOKEN:-}"
 PUBKEY_PEM="${KAWALOPS_RELEASE_PUBKEY_PEM:-}"

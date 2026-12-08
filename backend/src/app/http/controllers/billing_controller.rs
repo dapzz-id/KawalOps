@@ -195,14 +195,8 @@ pub async fn create_checkout_session(
     let expires_in_seconds = state.config.belibayar.checkout_expire_minutes * 60;
     let expires_at = Utc::now() + Duration::seconds(expires_in_seconds);
 
-    let public_origin = std::env::var("APP_PUBLIC_ORIGIN")
-        .ok()
-        .filter(|s| s.starts_with("https://"))
-        .unwrap_or_else(|| {
-            let domain =
-                std::env::var("APP_DOMAIN").unwrap_or_else(|_| "kawalops.example.com".to_string());
-            format!("https://{domain}")
-        });
+    let api_origin = state.config.app.api_base_url.trim_end_matches('/');
+    let frontend_origin = state.config.app.frontend_url.trim_end_matches('/');
 
     let gateway_response = state
         .belibayar_client
@@ -218,8 +212,8 @@ pub async fn create_checkout_session(
                 input.billing_cycle.as_str()
             ),
             expires_in_seconds,
-            callback_url: Some(format!("{public_origin}/webhooks/belibayar")),
-            redirect_url: Some(format!("{public_origin}/billing/invoices/{invoice_id}")),
+            callback_url: Some(format!("{api_origin}/webhooks/belibayar")),
+            redirect_url: Some(format!("{frontend_origin}/billing/invoices/{invoice_id}")),
         })
         .await
         .map_err(|err| {

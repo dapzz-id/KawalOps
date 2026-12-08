@@ -3,7 +3,7 @@
 
 [Unit]
 Description=KawalOps Server Security Agent (Read-Only Telemetry & Auditing)
-Documentation=https://kawalops.example.com
+Documentation=https://kawalops.neuracakrawira.asia
 After=network-online.target
 Wants=network-online.target
 

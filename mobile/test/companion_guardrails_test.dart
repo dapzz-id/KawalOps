@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kawalops_companion/src/app.dart';
+import 'package:kawalops_companion/src/config/app_config.dart';
 import 'package:kawalops_companion/src/models/api_models.dart';
 import 'package:kawalops_companion/src/services/api_client.dart';
 import 'package:kawalops_companion/src/services/biometric_lock_service.dart';
@@ -485,6 +486,10 @@ void main() {
   test(
     'Google Play compliance: no SharedPreferences, checkout links, or scanner modules',
     () {
+      expect(
+        AppConfig.defaultApiBaseUrl,
+        'https://api.kwo.neuracakrawira.asia',
+      );
       final pubspec = File('pubspec.yaml').readAsStringSync();
       expect(pubspec.contains('shared_preferences'), isFalse);
       expect(pubspec.contains('webview_flutter'), isFalse);

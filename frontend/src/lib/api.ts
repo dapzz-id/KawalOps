@@ -4,6 +4,27 @@ const TOKEN_STORAGE_KEY = 'kawalops_web_token';
 const THEME_STORAGE_KEY = 'kawalops_web_theme';
 const MUTE_STORAGE_KEY = 'kawalops_muted_alerts';
 
+export const DEFAULT_PRODUCTION_API_BASE_URL = 'https://api.kwo.neuracakrawira.asia';
+
+export function getApiBaseUrl(): string {
+  const configured = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim();
+  if (configured) {
+    return configured.replace(/\/+$/, '');
+  }
+  if (import.meta.env.MODE === 'production' || import.meta.env.PROD) {
+    return DEFAULT_PRODUCTION_API_BASE_URL;
+  }
+  return '';
+}
+
+export function buildApiUrl(path: string): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  const base = getApiBaseUrl();
+  if (!base) return path;
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  return `${base}${normalizedPath}`;
+}
+
 export class ApiClientError extends Error {
   status: number;
   code: string;
@@ -97,7 +118,7 @@ export async function apiRequest<T>(
     headers['Authorization'] = `Bearer ${token}`;
   }
 
-  const response = await fetch(path, {
+  const response = await fetch(buildApiUrl(path), {
     method: options.method ?? 'GET',
     headers,
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,

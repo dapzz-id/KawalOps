@@ -6,7 +6,7 @@ class AppConfig {
 
   static const String defaultApiBaseUrl = String.fromEnvironment(
     'KAWALOPS_API_BASE_URL',
-    defaultValue: 'https://api.kawalops.id',
+    defaultValue: 'https://api.kwo.neuracakrawira.asia',
   );
 
   // Optional compile-time credentials strictly for isolated Play Console reviewer demo builds.

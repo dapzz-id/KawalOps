@@ -86,14 +86,7 @@ pub async fn issue_token(
 
     let x86_64_urls = presign_arch("x86_64-unknown-linux-musl")?;
     let aarch64_urls = presign_arch("aarch64-unknown-linux-musl")?;
-    let origin = std::env::var("APP_PUBLIC_ORIGIN")
-        .ok()
-        .filter(|s| s.starts_with("https://"))
-        .unwrap_or_else(|| {
-            let domain =
-                std::env::var("APP_DOMAIN").unwrap_or_else(|_| "kawalops.example.com".to_string());
-            format!("https://{domain}")
-        });
+    let origin = state.config.app.api_base_url.trim_end_matches('/').to_string();
     let ed25519_pubkey_pem = std::env::var("AGENT_RELEASE_ED25519_PUBKEY_PEM")
         .ok()
         .filter(|s| !s.trim().is_empty());

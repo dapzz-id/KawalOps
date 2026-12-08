@@ -796,6 +796,9 @@ fn sample_test_config() -> Config {
             host: "127.0.0.1".to_string(),
             port: 8080,
             log_level: "info".to_string(),
+            frontend_url: "https://kawalops.neuracakrawira.asia".to_string(),
+            api_base_url: "https://api.kwo.neuracakrawira.asia".to_string(),
+            cors_allowed_origins: vec!["https://kawalops.neuracakrawira.asia".to_string()],
             scanner_max_concurrency: 1,
             metrics_raw_retention_days: 14,
         },
@@ -1062,8 +1065,20 @@ fn native_bare_metal_infra_configs_exist_and_enforce_guardrails() {
     assert!(nginx_conf.contains("ssl_protocols TLSv1.3;"));
     assert!(nginx_conf.contains("frontend/dist"));
     assert!(nginx_conf.contains("127.0.0.1:8080"));
+    assert!(nginx_conf.contains("server_name kawalops.neuracakrawira.asia;"));
+    assert!(nginx_conf.contains("server_name api.kwo.neuracakrawira.asia;"));
+    assert!(nginx_conf.contains("/etc/letsencrypt/live/kawalops.neuracakrawira.asia/fullchain.pem"));
+    assert!(nginx_conf.contains("/etc/letsencrypt/live/api.kwo.neuracakrawira.asia/fullchain.pem"));
     assert!(nginx_conf.contains("location /api/"));
+    assert!(nginx_conf.contains("location = /webhooks/belibayar"));
     assert!(nginx_conf.contains("location /webhooks/"));
+    assert!(nginx_conf.contains("location /agent/v1/"));
+    assert!(!nginx_conf.contains("kawalops.example.com"));
+
+    let r2_cors = std::fs::read_to_string(repo_root.join("infra/r2/cors-policy.json"))
+        .expect("r2 cors policy");
+    assert!(r2_cors.contains("\"https://kawalops.neuracakrawira.asia\""));
+    assert!(!r2_cors.contains("kawalops.example.com"));
 
     let systemd_unit =
         std::fs::read_to_string(repo_root.join("infra/systemd/kawalops-backend.service"))
@@ -1083,6 +1098,60 @@ fn native_bare_metal_infra_configs_exist_and_enforce_guardrails() {
     let env_example =
         std::fs::read_to_string(repo_root.join(".env.example")).expect(".env.example");
     assert!(env_example.contains("127.0.0.1:5432/kawalops"));
+    assert!(env_example.contains("APP_FRONTEND_URL=https://kawalops.neuracakrawira.asia"));
+    assert!(env_example.contains("APP_API_BASE_URL=https://api.kwo.neuracakrawira.asia"));
+    assert!(env_example.contains("CORS_ALLOWED_ORIGINS=https://kawalops.neuracakrawira.asia"));
+    assert!(!env_example.contains("kawalops.example.com"));
+}
+
+#[tokio::test]
+async fn cors_allows_only_configured_production_dashboard_origin() {
+    let config = sample_test_config();
+    let state = AppState::new(config, None).expect("valid AppState");
+    let app = build_router(state);
+
+    let preflight = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/login")
+                .method("OPTIONS")
+                .header("origin", "https://kawalops.neuracakrawira.asia")
+                .header("access-control-request-method", "POST")
+                .header(
+                    "access-control-request-headers",
+                    "authorization,content-type,x-kawalops-client",
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("preflight response");
+    assert_eq!(preflight.status(), StatusCode::OK);
+    assert_eq!(
+        preflight
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("https://kawalops.neuracakrawira.asia")
+    );
+
+    let evil_preflight = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/health")
+                .method("GET")
+                .header("origin", "https://evil.example.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("evil origin response");
+    assert_eq!(evil_preflight.status(), StatusCode::OK);
+    assert!(evil_preflight
+        .headers()
+        .get("access-control-allow-origin")
+        .is_none());
 }
 
 #[test]

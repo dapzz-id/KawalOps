@@ -157,7 +157,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                             keyboardType: TextInputType.url,
                             decoration: const InputDecoration(
                               labelText: 'API Origin',
-                              hintText: 'https://api.kawalops.id',
+                              hintText: AppConfig.defaultApiBaseUrl,
                               border: OutlineInputBorder(),
                             ),
                           ),

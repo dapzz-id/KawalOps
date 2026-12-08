@@ -1,7 +1,7 @@
 [
   {
     "AllowedOrigins": [
-      "https://kawalops.example.com"
+      "https://kawalops.neuracakrawira.asia"
     ],
     "AllowedMethods": [
       "PUT",

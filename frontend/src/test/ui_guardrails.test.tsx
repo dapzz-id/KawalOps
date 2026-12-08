@@ -12,7 +12,11 @@ import { FindingDetailDrawer } from '../components/FindingDetailDrawer';
 import { DeterminateUploadBar } from '../components/DeterminateUploadBar';
 import { MultiStageQueueStepper } from '../components/MultiStageQueueStepper';
 import { ComplianceReportsPage } from '../pages/ComplianceReportsPage';
-import { startDirectR2Upload } from '../lib/api';
+import {
+  DEFAULT_PRODUCTION_API_BASE_URL,
+  buildApiUrl,
+  startDirectR2Upload,
+} from '../lib/api';
 import type { AuthMeResponse, FindingRecord } from '../types/api';
 
 function jsonResponse(payload: unknown, status = 200): Response {
@@ -131,6 +135,7 @@ function renderWithProviders(ui: React.ReactElement) {
 afterEach(() => {
   cleanup();
   window.localStorage.clear();
+  vi.unstubAllEnvs();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -797,5 +802,15 @@ describe('KawalOps Web SPA UX & Security Guardrails', () => {
         'noopener,noreferrer',
       );
     });
+  });
+
+  it('resolves production API base URL to https://api.kwo.neuracakrawira.asia', () => {
+    expect(DEFAULT_PRODUCTION_API_BASE_URL).toBe('https://api.kwo.neuracakrawira.asia');
+    expect(buildApiUrl('/api/v1/auth/me')).toBe('/api/v1/auth/me');
+
+    vi.stubEnv('VITE_API_BASE_URL', 'https://api.kwo.neuracakrawira.asia/');
+    expect(buildApiUrl('/api/v1/auth/me')).toBe(
+      'https://api.kwo.neuracakrawira.asia/api/v1/auth/me',
+    );
   });
 });
