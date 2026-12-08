@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
 import { AuthProvider } from '../context/AuthContext';
 import { ToastProvider } from '../context/ToastContext';
+import { AuthPage } from '../pages/AuthPage';
 import { FindingsPage } from '../pages/FindingsPage';
 import { BillingPage } from '../pages/BillingPage';
 import { AppLayout } from '../components/AppLayout';
@@ -17,6 +18,7 @@ import {
   buildApiUrl,
   startDirectR2Upload,
 } from '../lib/api';
+import { buildQrSvgPath, buildTotpOtpAuthUri, encodeQrMatrix } from '../lib/qr';
 import type { AuthMeResponse, FindingRecord } from '../types/api';
 
 function jsonResponse(payload: unknown, status = 200): Response {
@@ -812,5 +814,96 @@ describe('KawalOps Web SPA UX & Security Guardrails', () => {
     expect(buildApiUrl('/api/v1/auth/me')).toBe(
       'https://api.kwo.neuracakrawira.asia/api/v1/auth/me',
     );
+  });
+
+  it('auto-generates and renders local TOTP QR code immediately after Register Workspace', async () => {
+    const calledUrls: string[] = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const url = extractUrl(input);
+      calledUrls.push(`${init?.method ?? 'GET'} ${url}`);
+
+      if (url.endsWith('/api/v1/auth/register') && init?.method === 'POST') {
+        return Promise.resolve(
+          jsonResponse(envelope({ token: 'challenge-reg-jwt', mfa_required: true })),
+        );
+      }
+      if (url.endsWith('/api/v1/auth/mfa/setup') && init?.method === 'POST') {
+        return Promise.resolve(
+          jsonResponse(envelope({ totp_secret: 'QCLFC4KW7VKOV2APAELXFLILP6ONDDMI' })),
+        );
+      }
+      if (url.endsWith('/api/v1/auth/mfa/verify') && init?.method === 'POST') {
+        return Promise.resolve(
+          jsonResponse(
+            envelope({
+              token: 'verified-session-jwt',
+              mfa_required: false,
+              recovery_codes: ['REC-1111-2222', 'REC-3333-4444'],
+            }),
+          ),
+        );
+      }
+      return Promise.resolve(jsonResponse(envelope({})));
+    });
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <ToastProvider>
+          <AuthProvider>
+            <MemoryRouter>
+              <AuthPage />
+            </MemoryRouter>
+          </AuthProvider>
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Register Workspace' }));
+    fireEvent.change(screen.getByLabelText('Organization Name'), {
+      target: { value: 'PT Neura Cakrawira' },
+    });
+    fireEvent.change(screen.getByLabelText('Workspace Slug'), {
+      target: { value: 'neuracakrawira' },
+    });
+    fireEvent.change(screen.getByLabelText('Work Email'), {
+      target: { value: 'owner@neuracakrawira.asia' },
+    });
+    fireEvent.change(screen.getByLabelText('Password (min. 12 characters)'), {
+      target: { value: 'VeryStrongPass#2026' },
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Create Tenant & Continue' }));
+
+    // Immediately displays QR Code SVG + fallback manual secret without an extra Generate click
+    const qrImg = await screen.findByRole('img', { name: 'TOTP Authenticator QR Code' });
+    expect(qrImg).toBeInTheDocument();
+    expect(qrImg.querySelector('path')?.getAttribute('d')).toContain('M');
+    expect(screen.getByText('QCLFC4KW7VKOV2APAELXFLILP6ONDDMI')).toBeInTheDocument();
+    expect(calledUrls).toContain('POST /api/v1/auth/register');
+    expect(calledUrls).toContain('POST /api/v1/auth/mfa/setup');
+
+    // Verify finder patterns of encoded otpauth:// URI matrix
+    const uri = buildTotpOtpAuthUri({
+      email: 'owner@neuracakrawira.asia',
+      secret: 'QCLFC4KW7VKOV2APAELXFLILP6ONDDMI',
+    });
+    const mat = encodeQrMatrix(uri);
+    expect(mat.modules[0][0]).toBe(true);
+    expect(mat.modules[1][1]).toBe(false);
+    expect(mat.modules[3][3]).toBe(true);
+    expect(mat.modules[0][mat.size - 1]).toBe(true);
+    expect(mat.modules[mat.size - 1][0]).toBe(true);
+    expect(buildQrSvgPath(mat).pathData.length).toBeGreaterThan(50);
+
+    fireEvent.change(screen.getByLabelText('6-digit TOTP or recovery code'), {
+      target: { value: '654321' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Verify & Enter' }));
+
+    expect(await screen.findByText('REC-1111-2222')).toBeInTheDocument();
   });
 });
