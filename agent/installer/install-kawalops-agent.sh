@@ -126,6 +126,7 @@ echo "[1/5] Mengunduh binary kawalops-agent (${TARGET_ARCH}), checksum SHA-256, 
 curl -fsSL --proto '=https' --tlsv1.2 "${BINARY_URL}" -o "${TMP_DIR}/kawalops-agent"
 curl -fsSL --proto '=https' --tlsv1.2 "${SHA256_URL}" -o "${TMP_DIR}/kawalops-agent.sha256"
 curl -fsSL --proto '=https' --tlsv1.2 "${SIG_URL}" -o "${TMP_DIR}/kawalops-agent.sig"
+PUBKEY_PEM="${PUBKEY_PEM//\\n/$'\n'}"
 printf '%s\n' "${PUBKEY_PEM}" > "${TMP_DIR}/release-ed25519.pub.pem"
 
 echo "[2/5] Memverifikasi checksum SHA-256 dan tanda tangan digital Ed25519..."

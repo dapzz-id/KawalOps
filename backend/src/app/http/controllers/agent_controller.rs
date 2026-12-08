@@ -89,10 +89,16 @@ pub async fn issue_token(
     let origin = state.config.app.api_base_url.trim_end_matches('/').to_string();
     let ed25519_pubkey_pem = std::env::var("AGENT_RELEASE_ED25519_PUBKEY_PEM")
         .ok()
-        .filter(|s| !s.trim().is_empty());
+        .map(|s| normalize_pem_multiline(&s))
+        .filter(|s| !s.is_empty());
+
+    let pubkey_env_segment = ed25519_pubkey_pem
+        .as_deref()
+        .and_then(format_pubkey_env_segment)
+        .unwrap_or_default();
 
     let one_line_command = format!(
-        "curl -fsSL '{installer_url}' | sudo KAWALOPS_ORIGIN='{origin}' KAWALOPS_TENANT_ID='{tenant}' KAWALOPS_ENROLLMENT_TOKEN='{token}' KAWALOPS_X86_64_BINARY_URL='{}' KAWALOPS_X86_64_SHA256_URL='{}' KAWALOPS_X86_64_SIG_URL='{}' KAWALOPS_AARCH64_BINARY_URL='{}' KAWALOPS_AARCH64_SHA256_URL='{}' KAWALOPS_AARCH64_SIG_URL='{}' bash -s -- --mode=readonly",
+        "curl -fsSL '{installer_url}' | sudo KAWALOPS_ORIGIN='{origin}' KAWALOPS_TENANT_ID='{tenant}' KAWALOPS_ENROLLMENT_TOKEN='{token}' KAWALOPS_X86_64_BINARY_URL='{}' KAWALOPS_X86_64_SHA256_URL='{}' KAWALOPS_X86_64_SIG_URL='{}' KAWALOPS_AARCH64_BINARY_URL='{}' KAWALOPS_AARCH64_SHA256_URL='{}' KAWALOPS_AARCH64_SIG_URL='{}'{pubkey_env_segment} bash -s -- --mode=readonly",
         x86_64_urls["binary_url"].as_str().unwrap_or(""),
         x86_64_urls["sha256_url"].as_str().unwrap_or(""),
         x86_64_urls["sig_url"].as_str().unwrap_or(""),
@@ -795,4 +801,43 @@ pub async fn cis(
     }
     tx.commit().await?;
     success(json!({"accepted": true}))
+}
+
+fn normalize_pem_multiline(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed);
+    unquoted.replace("\r\n", "\n").replace("\\n", "\n").trim().to_string()
+}
+
+fn format_pubkey_env_segment(pem: &str) -> Option<String> {
+    let escaped = pem.trim().replace('\r', "").replace('\n', "\\n");
+    if escaped.is_empty() || escaped.contains('\'') {
+        return None;
+    }
+    Some(format!(" KAWALOPS_RELEASE_PUBKEY_PEM='{escaped}'"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_pubkey_env_segment, normalize_pem_multiline};
+
+    #[test]
+    fn normalizes_and_escapes_release_ed25519_pubkey_for_one_line_installer() {
+        let env_style = "\"-----BEGIN PUBLIC KEY-----\\nMCowBQYDK2VwAyEAtest==\\n-----END PUBLIC KEY-----\"";
+        let normalized = normalize_pem_multiline(env_style);
+        assert_eq!(
+            normalized,
+            "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAtest==\n-----END PUBLIC KEY-----"
+        );
+        assert_eq!(
+            format_pubkey_env_segment(&normalized),
+            Some(
+                " KAWALOPS_RELEASE_PUBKEY_PEM='-----BEGIN PUBLIC KEY-----\\nMCowBQYDK2VwAyEAtest==\\n-----END PUBLIC KEY-----'".to_string()
+            )
+        );
+        assert_eq!(format_pubkey_env_segment("bad'quote"), None);
+    }
 }
