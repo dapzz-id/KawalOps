@@ -6,3 +6,4 @@ pub mod mobile_device_request;
 pub mod mobile_scan_request;
 pub mod presign_request;
 pub mod remediation_request;
+pub mod report_request;

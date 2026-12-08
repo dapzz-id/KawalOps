@@ -3874,3 +3874,461 @@ async fn remediation_allowlisted_mfa_rbac_quota_mtls_dispatch_and_rollback_audit
     assert_eq!(rb_cnt, 1);
     tx_aud.rollback().await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires migrated PostgreSQL and KAWALOPS_TEST_DATABASE_URL"]
+async fn compliance_pdf_reports_trial_lock_generation_r2_presign_and_rls_audit() {
+    use chrono::Utc;
+    use kawalops_backend::app::{
+        http::middleware::tenant_rls::begin_tenant_rls_transaction,
+        jobs::report_worker::ReportWorker,
+        services::{auth_service::SessionClaims, r2_presign_service::MockR2ObjectClient},
+    };
+    use kawalops_backend::bootstrap::database::connect_lazy_pool;
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+
+    fn totp_for_unix(secret: &[u8], unix_secs: u64) -> String {
+        use hmac::{Hmac, Mac};
+        let mut mac = Hmac::<sha1::Sha1>::new_from_slice(secret).unwrap();
+        mac.update(&(unix_secs / 30).to_be_bytes());
+        let d = mac.finalize().into_bytes();
+        let i = (d[19] & 15) as usize;
+        let v = u32::from_be_bytes(d[i..i + 4].try_into().unwrap()) & 0x7fff_ffff;
+        format!("{:06}", v % 1_000_000)
+    }
+
+    async fn authed(
+        app: &axum::Router,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder()
+            .uri(path)
+            .method(method)
+            .header("content-type", "application/json");
+        if let Some(t) = token {
+            builder = builder.header("authorization", format!("Bearer {t}"));
+        }
+        let raw = body.map(|v| v.to_string()).unwrap_or_default();
+        let resp = app
+            .clone()
+            .oneshot(builder.body(Body::from(raw)).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    async fn register_tenant(
+        app: &axum::Router,
+        email: &str,
+        org_slug: &str,
+    ) -> String {
+        let (_, reg) = authed(
+            app,
+            "POST",
+            "/api/v1/auth/register",
+            None,
+            Some(json!({
+                "email": email,
+                "password": "compliance test pass 123",
+                "organization_name": format!("Org {org_slug}"),
+                "organization_slug": org_slug,
+            })),
+        )
+        .await;
+        let ch = reg["data"]["token"].as_str().unwrap().to_string();
+        let (_, setup) = authed(app, "POST", "/api/v1/auth/mfa/setup", Some(&ch), None).await;
+        let secret = data_encoding::BASE32_NOPAD
+            .decode(setup["data"]["totp_secret"].as_str().unwrap().as_bytes())
+            .unwrap();
+        let code = totp_for_unix(&secret, Utc::now().timestamp() as u64);
+        let (_, ver) = authed(
+            app,
+            "POST",
+            "/api/v1/auth/mfa/verify",
+            Some(&ch),
+            Some(json!({ "code": code })),
+        )
+        .await;
+        ver["data"]["token"].as_str().unwrap().to_string()
+    }
+
+    let mut config = sample_test_config();
+    config.database.url = std::env::var("KAWALOPS_TEST_DATABASE_URL").unwrap();
+    let pool = connect_lazy_pool(&config.database).unwrap();
+    let mock_r2 = Arc::new(MockR2ObjectClient::new());
+
+    let state = AppState::new(config, Some(pool.clone()))
+        .unwrap()
+        .with_control_plane(&[21; 32], &[22; 32])
+        .with_r2_object_client(mock_r2.clone());
+    let auth = state.auth.clone().unwrap();
+    let report_deps = state.report_worker_deps(pool.clone(), "test-report-worker");
+    let app = build_router(state);
+
+    let suffix = Uuid::new_v4();
+    let short = &suffix.to_string()[..8];
+    let owner_a = register_tenant(&app, &format!("rep-a-{suffix}@kawalops.test"), &format!("rep-a-{short}")).await;
+    let owner_b = register_tenant(&app, &format!("rep-b-{suffix}@kawalops.test"), &format!("rep-b-{short}")).await;
+    let claims_a = auth.verify(&owner_a).unwrap();
+
+    // 1. Free Trial MUST be rejected with 403 Forbidden (`trial_report_locked`) & enqueue ZERO jobs
+    let (st_trial, trial_body) = authed(
+        &app,
+        "POST",
+        "/api/v1/reports",
+        Some(&owner_a),
+        Some(json!({ "framework": "technical_summary" })),
+    )
+    .await;
+    assert_eq!(st_trial, StatusCode::FORBIDDEN, "{trial_body}");
+    assert_eq!(trial_body["error"]["code"], "trial_report_locked");
+
+    let mut tx_chk = begin_tenant_rls_transaction(&pool, claims_a.active_tenant_id)
+        .await
+        .unwrap();
+    let (rep_cnt, job_cnt, rej_aud_cnt): (i64, i64, i64) = sqlx::query_as(
+        "SELECT
+            (SELECT count(*) FROM compliance_reports),
+            (SELECT count(*) FROM jobs WHERE job_type = 'compliance_pdf.generate'),
+            (SELECT count(*) FROM audit_logs WHERE action = 'report.quota_rejected')",
+    )
+    .fetch_one(&mut *tx_chk)
+    .await
+    .unwrap();
+    assert_eq!(rep_cnt, 0);
+    assert_eq!(job_cnt, 0);
+    assert_eq!(rej_aud_cnt, 1);
+
+    // Seed secondary RBAC users inside Tenant A (security_analyst, devops, read_only_auditor)
+    let mut role_tokens = std::collections::HashMap::new();
+    for role in ["security_analyst", "devops", "read_only_auditor"] {
+        let uid = Uuid::new_v4();
+        let sid = Uuid::new_v4();
+        sqlx::query("INSERT INTO users (id, email, password_hash, tenant_locators) VALUES ($1, $2, 'fixture', ARRAY[$3])")
+            .bind(uid)
+            .bind(format!("{role}-{suffix}@kawalops.test"))
+            .bind(claims_a.active_tenant_id)
+            .execute(&mut *tx_chk)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO tenant_memberships (tenant_id, user_id, role, status) VALUES ($1, $2, $3, 'active')")
+            .bind(claims_a.active_tenant_id)
+            .bind(uid)
+            .bind(role)
+            .execute(&mut *tx_chk)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO user_sessions (tenant_id, id, user_id, session_version, expires_at, mfa_verified_at) VALUES ($1, $2, $3, 0, now() + interval '1 hour', now())")
+            .bind(claims_a.active_tenant_id)
+            .bind(sid)
+            .bind(uid)
+            .execute(&mut *tx_chk)
+            .await
+            .unwrap();
+        let tok = auth
+            .issue(&SessionClaims {
+                sub: uid,
+                sid,
+                role: role.to_string(),
+                mfa: true,
+                ..claims_a.clone()
+            })
+            .unwrap();
+        role_tokens.insert(role, tok);
+    }
+
+    // Activate Plus plan first to verify tier gating against `ojk_bi` (402), then Pro (180d)
+    sqlx::query(
+        "INSERT INTO tenant_subscriptions
+            (tenant_id, plan_code, status, billing_cycle, current_period_start, current_period_end)
+         VALUES ($1, 'plus', 'active', 'monthly', now(), now() + interval '30 days')
+         ON CONFLICT (tenant_id) DO UPDATE SET
+            plan_code = EXCLUDED.plan_code,
+            status = EXCLUDED.status,
+            billing_cycle = EXCLUDED.billing_cycle,
+            current_period_start = EXCLUDED.current_period_start,
+            current_period_end = EXCLUDED.current_period_end,
+            updated_at = now()",
+    )
+    .bind(claims_a.active_tenant_id)
+    .execute(&mut *tx_chk)
+    .await
+    .unwrap();
+
+    // Seed asset + finding containing raw secret/email + remediation job for DLP & mapping tests
+    let asset_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO assets (tenant_id, name, identifier, asset_type, environment, verification_status)
+         VALUES ($1, 'Gateway API', 'api.kawal.example', 'api_endpoint', 'Production', 'verified')
+         RETURNING id",
+    )
+    .bind(claims_a.active_tenant_id)
+    .fetch_one(&mut *tx_chk)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO findings
+            (tenant_id, asset_id, title, base_cvss, source_severity, exposure, contextual_risk_score, severity, fingerprint, status, reason)
+         VALUES ($1, $2, 'Unauthenticated endpoint leaked api_key=sk_live_SUPERSECRETKEY99887766 contact ceo@privatebank.co.id', 9.2, 'critical', 'public_and_active_confirmed', 9.8, 'critical', 'dast:auth:secret-1', 'open', 'exposed key')",
+    )
+    .bind(claims_a.active_tenant_id)
+    .bind(asset_id)
+    .execute(&mut *tx_chk)
+    .await
+    .unwrap();
+
+    let srv_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO assets (tenant_id, name, identifier, asset_type, environment, status)
+         VALUES ($1, 'Hardened Node', '10.10.10.5', 'server', 'Production', 'active')
+         RETURNING id",
+    )
+    .bind(claims_a.active_tenant_id)
+    .fetch_one(&mut *tx_chk)
+    .await
+    .unwrap();
+    let agent_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO server_agents (tenant_id, asset_id, remediation_mode)
+         VALUES ($1, $2, 'remediate_allowlisted')
+         RETURNING id",
+    )
+    .bind(claims_a.active_tenant_id)
+    .bind(srv_id)
+    .fetch_one(&mut *tx_chk)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO remediation_jobs
+            (tenant_id, asset_id, agent_id, playbook_id, params_json, nonce, signature_ed25519, expires_at, approved_by_user_id, status, before_state, after_state, completed_at)
+         VALUES ($1, $2, $3, 'nginx.headers', '{}'::jsonb, 'rep-rem-1', $4, now() + interval '1 hour', $5, 'completed', 'old', 'hsts=on', now())",
+    )
+    .bind(claims_a.active_tenant_id)
+    .bind(srv_id)
+    .bind(agent_id)
+    .bind("a".repeat(128))
+    .bind(claims_a.sub)
+    .execute(&mut *tx_chk)
+    .await
+    .unwrap();
+    tx_chk.commit().await.unwrap();
+
+    // 2. RBAC & tier enforcement checks
+    let devops_tok = &role_tokens["devops"];
+    let auditor_tok = &role_tokens["read_only_auditor"];
+    let analyst_tok = &role_tokens["security_analyst"];
+
+    let (st_dev_gen, _) = authed(
+        &app,
+        "POST",
+        "/api/v1/reports",
+        Some(devops_tok),
+        Some(json!({ "framework": "technical_summary" })),
+    )
+    .await;
+    assert_eq!(st_dev_gen, StatusCode::FORBIDDEN);
+
+    let (st_aud_gen, _) = authed(
+        &app,
+        "POST",
+        "/api/v1/reports",
+        Some(auditor_tok),
+        Some(json!({ "framework": "uu_pdp" })),
+    )
+    .await;
+    assert_eq!(st_aud_gen, StatusCode::FORBIDDEN);
+
+    let (st_plus_ojk, plus_err) = authed(
+        &app,
+        "POST",
+        "/api/v1/reports",
+        Some(&owner_a),
+        Some(json!({ "framework": "ojk_bi" })),
+    )
+    .await;
+    assert_eq!(st_plus_ojk, StatusCode::PAYMENT_REQUIRED, "{plus_err}");
+    assert_eq!(plus_err["error"]["code"], "plan_upgrade_required");
+
+    // Upgrade Tenant A to `pro` (retention 180 days, `ojk_bi` enabled)
+    let mut tx_up = begin_tenant_rls_transaction(&pool, claims_a.active_tenant_id)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tenant_subscriptions SET plan_code = 'pro' WHERE tenant_id = $1")
+        .bind(claims_a.active_tenant_id)
+        .execute(&mut *tx_up)
+        .await
+        .unwrap();
+    tx_up.commit().await.unwrap();
+
+    // 3. Create both `ojk_bi` and `technical_summary` reports as Security Analyst
+    let (st_c1, rep1) = authed(
+        &app,
+        "POST",
+        "/api/v1/reports",
+        Some(analyst_tok),
+        Some(json!({ "framework": "ojk_bi", "title": "OJK POJK11 Report" })),
+    )
+    .await;
+    assert_eq!(st_c1, StatusCode::OK, "{rep1}");
+    let rep1_id: Uuid = rep1["data"]["id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(rep1["data"]["status"], "pending");
+    assert_eq!(rep1["data"]["retention_days"], 180);
+
+    // Download before worker completes MUST return 409 Conflict
+    let (st_early_dl, _) = authed(
+        &app,
+        "GET",
+        &format!("/api/v1/reports/{rep1_id}/download"),
+        Some(auditor_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st_early_dl, StatusCode::CONFLICT);
+
+    let (st_c2, rep2) = authed(
+        &app,
+        "POST",
+        "/api/v1/reports",
+        Some(analyst_tok),
+        Some(json!({ "framework": "technical_summary" })),
+    )
+    .await;
+    assert_eq!(st_c2, StatusCode::OK, "{rep2}");
+    let rep2_id: Uuid = rep2["data"]["id"].as_str().unwrap().parse().unwrap();
+
+    // Execute ReportWorker ticks -> renders pure-Rust PDFs and uploads to MockR2
+    for _ in 0..4 {
+        if ReportWorker::tick(&report_deps).await.unwrap().is_none() {
+            break;
+        }
+    }
+
+    let (st_det, det) = authed(
+        &app,
+        "GET",
+        &format!("/api/v1/reports/{rep1_id}"),
+        Some(auditor_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st_det, StatusCode::OK, "{det}");
+    assert_eq!(det["data"]["status"], "ready");
+    let obj_key = det["data"]["object_key"].as_str().unwrap();
+    assert_eq!(obj_key, format!("{}/reports/{rep1_id}.pdf", claims_a.active_tenant_id));
+    assert!(det["data"]["file_size_bytes"].as_i64().unwrap() > 1000);
+    assert!(det["data"]["summary_metrics"]["redactions_applied"].as_u64().unwrap() >= 2);
+
+    // Verify uploaded R2 PDF bytes literally begin with `%PDF-1.4`, end with `%%EOF`, include PTaaS disclaimer,
+    // and contain ZERO unredacted secrets/emails
+    let pdf_bytes = mock_r2.get_bytes(obj_key).expect("PDF bytes uploaded to R2");
+    assert!(pdf_bytes.starts_with(b"%PDF-1.4\n"));
+    assert!(pdf_bytes.ends_with(b"%%EOF\n"));
+    let pdf_text = String::from_utf8_lossy(&pdf_bytes);
+    assert!(pdf_text.contains("POJK11-PS26"));
+    assert!(pdf_text.contains("PTaaS"));
+    assert!(!pdf_text.contains("sk_live_SUPERSECRETKEY99887766"));
+    assert!(!pdf_text.contains("ceo@privatebank.co.id"));
+
+    // 4. Scoped read/download & audit trail
+    // DevOps can ONLY list/download `technical_summary`, forbidden on `ojk_bi`
+    let (st_dev_list, dev_list) = authed(&app, "GET", "/api/v1/reports", Some(devops_tok), None).await;
+    assert_eq!(st_dev_list, StatusCode::OK);
+    assert_eq!(dev_list["data"].as_array().unwrap().len(), 1);
+    assert_eq!(dev_list["data"][0]["framework"], "technical_summary");
+
+    let (st_dev_ojk, _) = authed(
+        &app,
+        "GET",
+        &format!("/api/v1/reports/{rep1_id}/download"),
+        Some(devops_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st_dev_ojk, StatusCode::FORBIDDEN);
+
+    let (st_dev_tech_dl, _) = authed(
+        &app,
+        "GET",
+        &format!("/api/v1/reports/{rep2_id}/download"),
+        Some(devops_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st_dev_tech_dl, StatusCode::OK);
+
+    // Read-only auditor downloads `ojk_bi` -> Presigned R2 GET URL + `report.downloaded` audit log
+    let (st_dl, dl) = authed(
+        &app,
+        "GET",
+        &format!("/api/v1/reports/{rep1_id}/download"),
+        Some(auditor_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st_dl, StatusCode::OK, "{dl}");
+    let url = dl["data"]["download_url"].as_str().unwrap();
+    assert!(url.contains("X-Amz-Signature="));
+    assert!(url.contains("X-Amz-Expires=600"));
+    assert_eq!(dl["data"]["expires_in_seconds"], 600);
+    assert_eq!(dl["data"]["method"], "GET");
+
+    let mut tx_aud = begin_tenant_rls_transaction(&pool, claims_a.active_tenant_id)
+        .await
+        .unwrap();
+    let (req_cnt, gen_cnt, dl_cnt): (i64, i64, i64) = sqlx::query_as(
+        "SELECT
+            count(*) FILTER (WHERE action = 'report.requested'),
+            count(*) FILTER (WHERE action = 'report.generated'),
+            count(*) FILTER (WHERE action = 'report.downloaded')
+         FROM audit_logs
+         WHERE target_id = $1",
+    )
+    .bind(rep1_id)
+    .fetch_one(&mut *tx_aud)
+    .await
+    .unwrap();
+    assert_eq!(req_cnt, 1);
+    assert_eq!(gen_cnt, 1);
+    assert_eq!(dl_cnt, 1);
+    tx_aud.rollback().await.unwrap();
+
+    // 5. Cross-tenant RLS isolation (Owner B sees 0 Tenant A reports, gets 404)
+    let (st_b_list, b_list) = authed(&app, "GET", "/api/v1/reports", Some(&owner_b), None).await;
+    assert_eq!(st_b_list, StatusCode::OK);
+    assert!(b_list["data"].as_array().unwrap().is_empty());
+
+    let (st_b_dl, _) = authed(
+        &app,
+        "GET",
+        &format!("/api/v1/reports/{rep1_id}/download"),
+        Some(&owner_b),
+        None,
+    )
+    .await;
+    assert_eq!(st_b_dl, StatusCode::NOT_FOUND);
+
+    // 6. Retention expiry guard (`expires_at <= now()` -> 410 Gone)
+    let mut tx_exp = begin_tenant_rls_transaction(&pool, claims_a.active_tenant_id)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE compliance_reports SET expires_at = now() - interval '1 hour' WHERE id = $1")
+        .bind(rep2_id)
+        .execute(&mut *tx_exp)
+        .await
+        .unwrap();
+    tx_exp.commit().await.unwrap();
+
+    let (st_exp, exp_err) = authed(
+        &app,
+        "GET",
+        &format!("/api/v1/reports/{rep2_id}/download"),
+        Some(&owner_a),
+        None,
+    )
+    .await;
+    assert_eq!(st_exp, StatusCode::GONE, "{exp_err}");
+    assert_eq!(exp_err["error"]["code"], "report_expired");
+}

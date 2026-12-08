@@ -2,9 +2,9 @@
 
 ## 1. Backend Compliance PDF Generator & Cloudflare R2 Storage (`backend/`)
 
-- [ ] 1.1 Buat migrasi PostgreSQL 16 tabel `compliance_reports` (terproteksi `FORCE ROW LEVEL SECURITY` role `kawalops_app` `NOBYPASSRLS`, kolom `framework` `technical_summary|executive_technical|uu_pdp|iso_27001|ojk_bi`, `status`, `object_key`, `file_size_bytes`, `disclaimer_version`, `expires_at`, `created_by_user_id`, timestamps) serta izin RBAC `report.generate` & `report.read`
-- [ ] 1.2 Implementasikan `ComplianceMapperService` (pemetaan temuan agent/eksternal/mobile ke kontrol **UU PDP**, **ISO 27001**, **OJK/BI** + disclaimer positioning vs manual PTaaS) dan `PdfReportGeneratorService` berbasis crate PDF pure-Rust ringan (tanpa Chromium)
-- [ ] 1.3 Implementasikan worker asinkron `report_worker.rs` (render PDF di memori berbatas -> upload ke R2 `tenant_id/reports/` via `R2ObjectClient`), endpoint `POST /api/v1/reports`, `GET /api/v1/reports`, dan `GET /api/v1/reports/:id/download` (Presigned URL TTL 5–15 menit + audit log `report.downloaded` + kunci fitur bagi `Trial` pada `SubscriptionQuotaGuard`)
+- [x] 1.1 Buat migrasi PostgreSQL 16 tabel `compliance_reports` (terproteksi `FORCE ROW LEVEL SECURITY` role `kawalops_app` `NOBYPASSRLS`, kolom `framework` `technical_summary|executive_technical|uu_pdp|iso_27001|ojk_bi`, `status`, `object_key`, `file_size_bytes`, `disclaimer_version`, `expires_at`, `created_by_user_id`, timestamps) serta izin RBAC `report.generate` & `report.read`
+- [x] 1.2 Implementasikan `ComplianceMapperService` (pemetaan temuan agent/eksternal/mobile ke kontrol **UU PDP**, **ISO 27001**, **OJK/BI** + disclaimer positioning vs manual PTaaS) dan `PdfReportGeneratorService` berbasis crate PDF pure-Rust ringan (tanpa Chromium)
+- [x] 1.3 Implementasikan worker asinkron `report_worker.rs` (render PDF di memori berbatas -> upload ke R2 `tenant_id/reports/` via `R2ObjectClient`), endpoint `POST /api/v1/reports`, `GET /api/v1/reports`, dan `GET /api/v1/reports/:id/download` (Presigned URL TTL 5–15 menit + audit log `report.downloaded` + kunci fitur bagi `Trial` pada `SubscriptionQuotaGuard`)
 
 ## 2. Pembaruan Web Dashboard SPA Fase 2 (`frontend/`)
 

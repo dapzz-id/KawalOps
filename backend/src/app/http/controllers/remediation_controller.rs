@@ -197,7 +197,8 @@ pub async fn create(
     let mut nonce_raw = [0_u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut nonce_raw);
     let nonce = encode_hex(&nonce_raw);
-    let expires_at = Utc::now() + Duration::minutes(15);
+    let expires_at_unix = (Utc::now() + Duration::minutes(15)).timestamp();
+    let expires_at = chrono::DateTime::from_timestamp(expires_at_unix, 0).expect("valid unix timestamp");
     let canonical_params = spec.canonical_params_json();
     let params_val = spec.canonical_params_value();
     let signature_ed25519 = signer.sign_job(
@@ -207,7 +208,7 @@ pub async fn create(
         spec.id(),
         &canonical_params,
         &nonce,
-        expires_at.timestamp(),
+        expires_at_unix,
     );
 
     let job_row: Value = sqlx::query_scalar(

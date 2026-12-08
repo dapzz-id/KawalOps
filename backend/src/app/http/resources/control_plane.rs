@@ -59,6 +59,10 @@ impl ApiError {
     pub fn payment_required(code: &'static str, message: impl Into<Cow<'static, str>>) -> Self {
         Self(StatusCode::PAYMENT_REQUIRED, code, message.into())
     }
+
+    pub fn gone(code: &'static str, message: impl Into<Cow<'static, str>>) -> Self {
+        Self(StatusCode::GONE, code, message.into())
+    }
 }
 
 impl IntoResponse for ApiError {

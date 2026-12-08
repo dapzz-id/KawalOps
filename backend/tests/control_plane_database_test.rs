@@ -1462,3 +1462,133 @@ async fn remediation_jobs_enforce_tenant_rls_and_quota_by_plan() {
     assert_eq!(cnt_b, 0);
     tx_b_chk.rollback().await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires migrated PostgreSQL and KAWALOPS_TEST_DATABASE_URL"]
+async fn compliance_reports_enforce_tenant_rls_and_plan_retention_matrix() {
+    use kawalops_backend::app::services::subscription_quota_guard::SubscriptionQuotaGuard;
+
+    let pool = app_pool().await;
+    let tenant_a = Uuid::new_v4();
+    let tenant_b = Uuid::new_v4();
+
+    let mut tx_b = begin_tenant_rls_transaction(&pool, tenant_b).await.unwrap();
+    insert_tenant(&mut tx_b, tenant_b).await;
+    tx_b.commit().await.unwrap();
+
+    let mut tx = begin_tenant_rls_transaction(&pool, tenant_a).await.unwrap();
+    insert_tenant(&mut tx, tenant_a).await;
+
+    // 1. Trial tenant MUST be rejected with 403 trial_report_locked
+    let trial_err = SubscriptionQuotaGuard::check_compliance_report_access(
+        &mut tx,
+        tenant_a,
+        "technical_summary",
+    )
+    .await
+    .expect_err("Trial must lock compliance PDF export");
+    assert_eq!(trial_err.0, axum::http::StatusCode::FORBIDDEN);
+    assert_eq!(trial_err.1, "trial_report_locked");
+
+    // 2. Plan tier retention & framework gating matrix: Lite (30d) -> Standar (60d) -> Plus (90d) -> Pro (180d) -> Ultra (365d)
+    sqlx::query(
+        "INSERT INTO tenant_subscriptions
+            (tenant_id, plan_code, status, billing_cycle, current_period_start, current_period_end)
+         VALUES ($1, 'lite', 'active', 'monthly', now(), now() + interval '30 days')",
+    )
+    .bind(tenant_a)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+
+    let lite = SubscriptionQuotaGuard::check_compliance_report_access(
+        &mut tx,
+        tenant_a,
+        "technical_summary",
+    )
+    .await
+    .unwrap();
+    assert_eq!(lite.retention_days, 30);
+
+    let lite_denied =
+        SubscriptionQuotaGuard::check_compliance_report_access(&mut tx, tenant_a, "uu_pdp")
+            .await
+            .expect_err("Lite tier cannot generate uu_pdp");
+    assert_eq!(lite_denied.0, axum::http::StatusCode::PAYMENT_REQUIRED);
+    assert_eq!(lite_denied.1, "plan_upgrade_required");
+
+    sqlx::query("UPDATE tenant_subscriptions SET plan_code = 'standar' WHERE tenant_id = $1")
+        .bind(tenant_a)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let standar = SubscriptionQuotaGuard::check_compliance_report_access(
+        &mut tx,
+        tenant_a,
+        "executive_technical",
+    )
+    .await
+    .unwrap();
+    assert_eq!(standar.retention_days, 60);
+
+    sqlx::query("UPDATE tenant_subscriptions SET plan_code = 'plus' WHERE tenant_id = $1")
+        .bind(tenant_a)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let plus =
+        SubscriptionQuotaGuard::check_compliance_report_access(&mut tx, tenant_a, "iso_27001")
+            .await
+            .unwrap();
+    assert_eq!(plus.retention_days, 90);
+    let plus_ojk =
+        SubscriptionQuotaGuard::check_compliance_report_access(&mut tx, tenant_a, "ojk_bi")
+            .await
+            .expect_err("Plus cannot generate ojk_bi");
+    assert_eq!(plus_ojk.0, axum::http::StatusCode::PAYMENT_REQUIRED);
+
+    sqlx::query("UPDATE tenant_subscriptions SET plan_code = 'pro' WHERE tenant_id = $1")
+        .bind(tenant_a)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let pro =
+        SubscriptionQuotaGuard::check_compliance_report_access(&mut tx, tenant_a, "ojk_bi")
+            .await
+            .unwrap();
+    assert_eq!(pro.retention_days, 180);
+
+    sqlx::query("UPDATE tenant_subscriptions SET plan_code = 'ultra' WHERE tenant_id = $1")
+        .bind(tenant_a)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let ultra =
+        SubscriptionQuotaGuard::check_compliance_report_access(&mut tx, tenant_a, "ojk_bi")
+            .await
+            .unwrap();
+    assert_eq!(ultra.retention_days, 365);
+
+    // 3. Insert report under tenant_a and confirm strict FORCE RLS blocks tenant_b visibility
+    let rep_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO compliance_reports
+            (tenant_id, id, framework, title, status, plan_code_snapshot, created_by_user_id, retention_days, expires_at)
+         VALUES ($1, $2, 'ojk_bi', 'RLS Audit', 'pending', 'ultra', $3, 365, now() + interval '365 days')",
+    )
+    .bind(tenant_a)
+    .bind(rep_id)
+    .bind(Uuid::new_v4())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let mut tx_b_chk = begin_tenant_rls_transaction(&pool, tenant_b).await.unwrap();
+    let cnt_b: i64 = sqlx::query_scalar("SELECT count(*) FROM compliance_reports")
+        .fetch_one(&mut *tx_b_chk)
+        .await
+        .unwrap();
+    assert_eq!(cnt_b, 0);
+    tx_b_chk.rollback().await.unwrap();
+}

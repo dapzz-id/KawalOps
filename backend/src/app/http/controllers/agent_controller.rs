@@ -446,7 +446,7 @@ pub async fn heartbeat(
                  rj.params_json,
                  rj.nonce,
                  rj.signature_ed25519,
-                 EXTRACT(EPOCH FROM rj.expires_at)::bigint",
+                 floor(EXTRACT(EPOCH FROM rj.expires_at))::bigint",
         )
         .bind(agent)
         .fetch_all(&mut *tx)

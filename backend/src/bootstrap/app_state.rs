@@ -11,6 +11,7 @@ use crate::app::{
         agent_heartbeat_job, belibayar_channel_sync_job, cve_sync_job,
         metrics_partition_job::MetricsPartitionJob,
         notification_worker::NotificationWorker,
+        report_worker::{ReportWorker, ReportWorkerDeps},
         scanner_worker::{ScannerWorker, ScannerWorkerDeps},
         worker::JobQueueWorker,
     },
@@ -161,6 +162,14 @@ impl AppState {
         }
     }
 
+    pub fn report_worker_deps(&self, pool: PgPool, worker_id: impl Into<String>) -> ReportWorkerDeps {
+        ReportWorkerDeps {
+            pool,
+            worker_id: worker_id.into(),
+            r2_object_client: self.r2_object_client.clone(),
+        }
+    }
+
     /// Spawns the lightweight background loop for PostgreSQL `FOR UPDATE SKIP LOCKED` jobs,
     /// daily `server_metrics` partition maintenance, and periodic BeliBayar channel sync.
     pub fn spawn_background_workers(&self, poll_interval: Duration) -> JoinHandle<()> {
@@ -180,6 +189,7 @@ impl AppState {
 
             let worker = JobQueueWorker::new(pool.clone(), "bootstrap-worker-1");
             let scanner_deps = state_snapshot.scanner_worker_deps(pool.clone(), "bootstrap-scanner-1");
+            let report_deps = state_snapshot.report_worker_deps(pool.clone(), "bootstrap-report-1");
             let mut notification_worker = notification_config.map(|(mfa, sender)| {
                 let mut nw = NotificationWorker::new(pool.clone(), mfa, sender);
                 if let Some(fcm) = fcm_client.clone() {
@@ -217,6 +227,9 @@ impl AppState {
                         worker.tick_once().await;
                         if let Err(err) = ScannerWorker::tick(&scanner_deps).await {
                             warn!(error = %err, "External scanner queue tick failed");
+                        }
+                        if let Err(err) = ReportWorker::tick(&report_deps).await {
+                            warn!(error = %err, "Compliance PDF report queue tick failed");
                         }
                         if let Err(err) = cve_sync_job::tick_tenant_cve_jobs(&pool).await {
                             warn!(error = %err, "Tenant CVE matching queue failed");

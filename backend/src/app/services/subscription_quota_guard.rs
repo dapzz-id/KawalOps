@@ -62,6 +62,14 @@ pub struct PlanQuotas {
     pub metrics_retention_days: i32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportPlanEntitlement {
+    pub plan_code: String,
+    pub plan_name: String,
+    pub retention_days: i32,
+    pub allowed_frameworks: Vec<&'static str>,
+}
+
 #[derive(Debug, Clone)]
 pub struct TenantEntitlement {
     pub tenant_id: Uuid,
@@ -561,6 +569,95 @@ impl SubscriptionQuotaGuard {
     ) -> Result<(), ApiError> {
         Self::check_remediation_quota(tx, tenant_id).await?;
         Self::consume_remediation_quota(tx, tenant_id).await
+    }
+
+    /// Validates whether the active tenant plan allows generating a Compliance PDF report
+    /// for `framework`, returning the plan's retention window (`30..=365` days).
+    /// Strictly rejects `Trial` with `403 Forbidden` (`trial_report_locked`) and blocks
+    /// framework upgrades beyond the paid tier with `402 Payment Required` (`plan_upgrade_required`).
+    pub async fn check_compliance_report_access(
+        tx: &mut Transaction<'_, Postgres>,
+        tenant_id: Uuid,
+        framework: &str,
+    ) -> Result<ReportPlanEntitlement, ApiError> {
+        let entitlement = Self::ensure_writable(tx, tenant_id).await?;
+        if entitlement.effective_status == "trial" {
+            return Err(ApiError(
+                StatusCode::FORBIDDEN,
+                "trial_report_locked",
+                Cow::Borrowed(
+                    "Compliance PDF report export is locked on the 14-day Free Trial. Subscribe to Lite or higher to generate reports.",
+                ),
+            ));
+        }
+
+        let plan_code = entitlement
+            .plan_code
+            .clone()
+            .ok_or(ApiError::UNAVAILABLE)?;
+        let (retention_days, allowed_frameworks) = Self::report_tier_policy(&plan_code)
+            .ok_or_else(|| {
+                ApiError(
+                    StatusCode::FORBIDDEN,
+                    "plan_feature_locked",
+                    Cow::Borrowed("Active subscription does not enable compliance PDF reports."),
+                )
+            })?;
+
+        if !allowed_frameworks.contains(&framework) {
+            return Err(ApiError::payment_required(
+                "plan_upgrade_required",
+                format!(
+                    "Active plan '{}' does not include the `{framework}` report template. Allowed frameworks: {}.",
+                    entitlement.plan_name,
+                    allowed_frameworks.join(", ")
+                ),
+            ));
+        }
+
+        Ok(ReportPlanEntitlement {
+            plan_code,
+            plan_name: entitlement.plan_name,
+            retention_days,
+            allowed_frameworks,
+        })
+    }
+
+    pub fn report_tier_policy(plan_code: &str) -> Option<(i32, Vec<&'static str>)> {
+        match plan_code {
+            "lite" => Some((30, vec!["technical_summary"])),
+            "standar" => Some((60, vec!["technical_summary", "executive_technical"])),
+            "plus" => Some((
+                90,
+                vec![
+                    "technical_summary",
+                    "executive_technical",
+                    "uu_pdp",
+                    "iso_27001",
+                ],
+            )),
+            "pro" => Some((
+                180,
+                vec![
+                    "technical_summary",
+                    "executive_technical",
+                    "uu_pdp",
+                    "iso_27001",
+                    "ojk_bi",
+                ],
+            )),
+            "ultra" => Some((
+                365,
+                vec![
+                    "technical_summary",
+                    "executive_technical",
+                    "uu_pdp",
+                    "iso_27001",
+                    "ojk_bi",
+                ],
+            )),
+            _ => None,
+        }
     }
 
     /// Checks and atomically reserves 1 AI Copilot query slot for the tenant's active billing month

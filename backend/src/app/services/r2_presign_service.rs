@@ -274,6 +274,76 @@ impl R2PresignService {
         Ok(action.sign(Duration::from_secs(ttl)).into())
     }
 
+    /// Generates a `PUT` Direct Presigned URL for an already validated tenant-scoped key
+    /// (used by server-side workers uploading Compliance PDFs to `<tenant_id>/reports/`).
+    pub fn presign_put_object(
+        &self,
+        tenant_id: Uuid,
+        object_key: &str,
+        content_type: &str,
+        content_length: u64,
+        ttl_seconds: Option<u64>,
+    ) -> Result<PresignedUrlOutput, R2PresignError> {
+        let ttl = self.resolve_and_validate_ttl(ttl_seconds)?;
+        Self::verify_existing_tenant_key(tenant_id, object_key)?;
+
+        if content_length == 0 || content_length > self.config.max_upload_bytes {
+            return Err(R2PresignError::ContentLengthOutOfBounds {
+                size: content_length,
+                max_bytes: self.config.max_upload_bytes,
+            });
+        }
+
+        let normalized_ct = content_type.trim().to_ascii_lowercase();
+        if !ALLOWED_UPLOAD_CONTENT_TYPES.contains(&normalized_ct.as_str()) {
+            return Err(R2PresignError::UnsupportedContentType(
+                content_type.to_string(),
+            ));
+        }
+
+        let mut action = self.bucket.put_object(Some(&self.credentials), object_key);
+        let content_len_str = content_length.to_string();
+        action
+            .headers_mut()
+            .insert("content-type", normalized_ct.clone());
+        action
+            .headers_mut()
+            .insert("content-length", content_len_str.clone());
+
+        let signed_url = action.sign(Duration::from_secs(ttl));
+
+        Ok(PresignedUrlOutput {
+            url: signed_url.into(),
+            method: "PUT",
+            object_key: object_key.to_string(),
+            expires_in_seconds: ttl,
+            required_headers: vec![
+                ("content-type".to_string(), normalized_ct),
+                ("content-length".to_string(), content_len_str),
+            ],
+        })
+    }
+
+    /// Generates a strict 5-15 minute `GET` Direct Presigned URL scoped exclusively to `<tenant_id>/reports/`.
+    pub fn presign_report_download(
+        &self,
+        tenant_id: Uuid,
+        object_key: &str,
+        ttl_seconds: Option<u64>,
+    ) -> Result<PresignedUrlOutput, R2PresignError> {
+        Self::verify_existing_tenant_key(tenant_id, object_key)?;
+        if !object_key.starts_with(&format!("{tenant_id}/reports/")) {
+            return Err(R2PresignError::UnsafeObjectKey(
+                "report key must reside strictly under `<tenant_id>/reports/`".to_string(),
+            ));
+        }
+        self.presign_download(&R2DownloadPresignRequest {
+            tenant_id,
+            object_key: object_key.to_string(),
+            ttl_seconds,
+        })
+    }
+
     pub fn presign_delete(
         &self,
         tenant_id: Uuid,
@@ -377,6 +447,14 @@ pub struct R2ObjectMeta {
 /// Abstract Cloudflare R2 object lifecycle client for `HEAD`, streaming bounded `GET`,
 /// and mandatory post-scan `DELETE` auto-purge without touching Control Plane VPS disk.
 pub trait R2ObjectClient: Send + Sync {
+    fn put_object_bytes<'a>(
+        &'a self,
+        tenant_id: Uuid,
+        object_key: &'a str,
+        content_type: &'a str,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, Result<(), String>>;
+
     fn head_object<'a>(
         &'a self,
         tenant_id: Uuid,
@@ -415,6 +493,35 @@ impl HttpR2ObjectClient {
 }
 
 impl R2ObjectClient for HttpR2ObjectClient {
+    fn put_object_bytes<'a>(
+        &'a self,
+        tenant_id: Uuid,
+        object_key: &'a str,
+        content_type: &'a str,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let len = u64::try_from(bytes.len()).map_err(|_| "payload length overflow".to_string())?;
+            let presigned = self
+                .presign
+                .presign_put_object(tenant_id, object_key, content_type, len, Some(300))
+                .map_err(|e| e.to_string())?;
+            let mut req = self.http.put(presigned.url);
+            for (header, val) in presigned.required_headers {
+                req = req.header(header, val);
+            }
+            let resp = req
+                .body(bytes)
+                .send()
+                .await
+                .map_err(|e| format!("R2 PUT failed: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("R2 PUT returned HTTP {}", resp.status()));
+            }
+            Ok(())
+        })
+    }
+
     fn head_object<'a>(
         &'a self,
         tenant_id: Uuid,
@@ -533,6 +640,7 @@ pub struct MockR2ObjectClient {
     objects: Arc<RwLock<HashMap<String, (Vec<u8>, String)>>>,
     deleted_keys: Arc<RwLock<Vec<String>>>,
     fail_delete: Arc<RwLock<bool>>,
+    fail_put: Arc<RwLock<bool>>,
 }
 
 impl MockR2ObjectClient {
@@ -547,6 +655,14 @@ impl MockR2ObjectClient {
             .insert(key.to_string(), (bytes, content_type.to_string()));
     }
 
+    pub fn get_bytes(&self, key: &str) -> Option<Vec<u8>> {
+        self.objects
+            .read()
+            .expect("lock")
+            .get(key)
+            .map(|(b, _)| b.clone())
+    }
+
     pub fn contains(&self, key: &str) -> bool {
         self.objects.read().expect("lock").contains_key(key)
     }
@@ -558,9 +674,37 @@ impl MockR2ObjectClient {
     pub fn set_fail_delete(&self, fail: bool) {
         *self.fail_delete.write().expect("lock") = fail;
     }
+
+    pub fn set_fail_put(&self, fail: bool) {
+        *self.fail_put.write().expect("lock") = fail;
+    }
 }
 
 impl R2ObjectClient for MockR2ObjectClient {
+    fn put_object_bytes<'a>(
+        &'a self,
+        tenant_id: Uuid,
+        object_key: &'a str,
+        content_type: &'a str,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            R2PresignService::verify_existing_tenant_key(tenant_id, object_key)
+                .map_err(|e| e.to_string())?;
+            if bytes.is_empty() {
+                return Err("cannot upload empty object to R2".to_string());
+            }
+            if *self.fail_put.read().expect("lock") {
+                return Err("mock R2 PutObject simulated transient failure".to_string());
+            }
+            self.objects.write().expect("lock").insert(
+                object_key.to_string(),
+                (bytes, content_type.trim().to_ascii_lowercase()),
+            );
+            Ok(())
+        })
+    }
+
     fn head_object<'a>(
         &'a self,
         tenant_id: Uuid,
