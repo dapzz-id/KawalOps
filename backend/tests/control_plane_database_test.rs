@@ -1227,3 +1227,124 @@ async fn external_scanner_rls_priority_concurrency_and_correlation_engine() {
         .unwrap();
     tx_done.commit().await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires migrated PostgreSQL and KAWALOPS_TEST_DATABASE_URL"]
+async fn mobile_static_scans_enforce_tenant_rls_quota_and_reaper() {
+    use kawalops_backend::app::{
+        http::resources::control_plane::ApiError,
+        jobs::worker::JobQueueWorker,
+        models::job::JobQueueKind,
+        services::subscription_quota_guard::SubscriptionQuotaGuard,
+    };
+    use serde_json::json;
+
+    let pool = app_pool().await;
+    let tenant_a = Uuid::new_v4();
+    let tenant_b = Uuid::new_v4();
+
+    let mut tx_b = begin_tenant_rls_transaction(&pool, tenant_b).await.unwrap();
+    insert_tenant(&mut tx_b, tenant_b).await;
+    tx_b.commit().await.unwrap();
+
+    let mut tx = begin_tenant_rls_transaction(&pool, tenant_a).await.unwrap();
+    insert_tenant(&mut tx, tenant_a).await;
+
+    // Seed active `lite` subscription (`max_mobile_scans_per_month = 1`)
+    sqlx::query(
+        "INSERT INTO tenant_subscriptions
+            (tenant_id, plan_code, status, billing_cycle, current_period_start, current_period_end)
+         VALUES ($1, 'lite', 'active', 'monthly', now() - interval '1 day', now() + interval '29 days')",
+    )
+    .bind(tenant_a)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+
+    let mobile_asset_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO assets (tenant_id, name, identifier, asset_type, environment, verification_status)
+         VALUES ($1, 'Mobile App DB', 'id.kawalops.dbtest', 'mobile_app', 'Production', 'pending_verification')
+         RETURNING id",
+    )
+    .bind(tenant_a)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+
+    // 1. Quota check + atomic consumption on `lite` (max 1/mo)
+    let prio1 = SubscriptionQuotaGuard::enforce_and_consume_mobile_scan_quota(&mut tx, tenant_a)
+        .await
+        .unwrap();
+    assert_eq!(prio1, 20);
+    let err2 = SubscriptionQuotaGuard::check_mobile_scan_presign_quota(&mut tx, tenant_a)
+        .await
+        .expect_err("2nd mobile scan on Lite must fail");
+    assert!(matches!(err2, ApiError(_, "quota_exceeded", _)));
+
+    // 2. Insert mobile_static_scans + stale `mobile_static_scan` job
+    let scan_id = Uuid::new_v4();
+    let obj_key = format!("{tenant_a}/mobile-scans/{scan_id}/fixture.apk");
+    sqlx::query(
+        "INSERT INTO mobile_static_scans
+            (tenant_id, id, asset_id, platform, file_name, object_key, file_size_bytes, status)
+         VALUES ($1, $2, $3, 'android', 'fixture.apk', $4, 4096, 'analyzing')",
+    )
+    .bind(tenant_a)
+    .bind(scan_id)
+    .bind(mobile_asset_id)
+    .bind(&obj_key)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+
+    let job_id = JobQueueWorker::enqueue_with_priority_in_tx(
+        &mut tx,
+        JobQueueKind::Scanner,
+        "mobile_static_scan",
+        Some(tenant_a),
+        json!({ "mobile_scan_id": scan_id, "asset_id": mobile_asset_id }),
+        prio1,
+        1,
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE jobs SET status = 'running', locked_at = now() - interval '20 minutes', locked_by = 'w1' WHERE id = $1",
+    )
+    .bind(job_id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    // 3. RLS check from tenant B sees 0 mobile_static_scans
+    let mut tx_b_chk = begin_tenant_rls_transaction(&pool, tenant_b).await.unwrap();
+    let cnt_b: i64 = sqlx::query_scalar("SELECT count(*) FROM mobile_static_scans")
+        .fetch_one(&mut *tx_b_chk)
+        .await
+        .unwrap();
+    assert_eq!(cnt_b, 0);
+    tx_b_chk.rollback().await.unwrap();
+
+    // 4. Stale reaper cleans both jobs & mobile_static_scans
+    let reaped: Vec<(Uuid, Option<Uuid>, Option<Uuid>)> =
+        sqlx::query_as("SELECT job_id, tenant_id, scan_run_id FROM reap_stale_scanner_jobs(660)")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(reaped.len(), 1);
+    assert_eq!(reaped[0].0, job_id);
+    assert_eq!(reaped[0].2, Some(scan_id));
+
+    let mut tx_chk = begin_tenant_rls_transaction(&pool, tenant_a).await.unwrap();
+    let (status, purge_pending): (String, bool) = sqlx::query_as(
+        "SELECT status, purge_pending FROM mobile_static_scans WHERE id = $1",
+    )
+    .bind(scan_id)
+    .fetch_one(&mut *tx_chk)
+    .await
+    .unwrap();
+    assert_eq!(status, "failed");
+    assert!(purge_pending);
+    tx_chk.rollback().await.unwrap();
+}

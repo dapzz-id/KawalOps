@@ -3005,3 +3005,423 @@ async fn external_scanner_verification_ssrf_r2_dast_and_trial_quota() {
     assert_eq!(rej_ssrf, 1);
     tx_aud.rollback().await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires migrated PostgreSQL and KAWALOPS_TEST_DATABASE_URL"]
+async fn mobile_static_scan_locks_trial_enforces_lite_quota_masks_secrets_and_purges_r2() {
+    use chrono::Utc;
+    use flate2::{write::DeflateEncoder, Compression};
+    use kawalops_backend::app::{
+        http::middleware::tenant_rls::begin_tenant_rls_transaction,
+        jobs::scanner_worker::ScannerWorker,
+        services::{
+            mobile_archive_guard::compute_crc32,
+            r2_presign_service::MockR2ObjectClient,
+        },
+    };
+    use kawalops_backend::bootstrap::database::connect_lazy_pool;
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+    use std::{io::Write, sync::Arc};
+
+    fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for (name, content) in entries {
+            let local_offset = out.len() as u32;
+            let crc = compute_crc32(content);
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(content).unwrap();
+            let comp = enc.finish().unwrap();
+
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&8u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(content.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&comp);
+
+            cd.extend_from_slice(b"PK\x01\x02");
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&8u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(content.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&local_offset.to_le_bytes());
+            cd.extend_from_slice(name.as_bytes());
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    async fn authed(
+        app: &axum::Router,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder()
+            .uri(path)
+            .method(method)
+            .header("content-type", "application/json");
+        if let Some(t) = token {
+            builder = builder.header("authorization", format!("Bearer {t}"));
+        }
+        let raw = body.map(|v| v.to_string()).unwrap_or_default();
+        let resp = app
+            .clone()
+            .oneshot(builder.body(Body::from(raw)).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    async fn register_and_mfa(app: &axum::Router, email: &str, org: &str, slug: &str) -> String {
+        let (_, reg) = authed(
+            app,
+            "POST",
+            "/api/v1/auth/register",
+            None,
+            Some(json!({
+                "email": email,
+                "password": "mobile test password 123",
+                "organization_name": org,
+                "organization_slug": slug
+            })),
+        )
+        .await;
+        let challenge = reg["data"]["token"].as_str().unwrap().to_string();
+        let (_, setup) = authed(app, "POST", "/api/v1/auth/mfa/setup", Some(&challenge), None).await;
+        let secret = data_encoding::BASE32_NOPAD
+            .decode(setup["data"]["totp_secret"].as_str().unwrap().as_bytes())
+            .unwrap();
+        let totp = {
+            use hmac::{Hmac, Mac};
+            let mut mac = Hmac::<sha1::Sha1>::new_from_slice(&secret).unwrap();
+            mac.update(&(Utc::now().timestamp() as u64 / 30).to_be_bytes());
+            let d = mac.finalize().into_bytes();
+            let i = (d[19] & 15) as usize;
+            let v = u32::from_be_bytes(d[i..i + 4].try_into().unwrap()) & 0x7fff_ffff;
+            format!("{:06}", v % 1_000_000)
+        };
+        let (_, ver) = authed(
+            app,
+            "POST",
+            "/api/v1/auth/mfa/verify",
+            Some(&challenge),
+            Some(json!({ "code": totp })),
+        )
+        .await;
+        ver["data"]["token"].as_str().unwrap().to_string()
+    }
+
+    let mut config = sample_test_config();
+    config.database.url = std::env::var("KAWALOPS_TEST_DATABASE_URL").unwrap();
+    let pool = connect_lazy_pool(&config.database).unwrap();
+    let mock_r2 = Arc::new(MockR2ObjectClient::new());
+
+    let state = AppState::new(config, Some(pool.clone()))
+        .unwrap()
+        .with_control_plane(&[14; 32], &[15; 32])
+        .with_r2_object_client(mock_r2.clone());
+    let auth = state.auth.clone().unwrap();
+    let deps = state.scanner_worker_deps(pool.clone(), "test-mobile-scanner-1");
+    let app = build_router(state);
+
+    let suffix = Uuid::new_v4();
+    let token = register_and_mfa(
+        &app,
+        &format!("mob-{suffix}@kawalops.test"),
+        "PT Dompet Digital",
+        &format!("dompet-{}", &suffix.to_string()[..8]),
+    )
+    .await;
+    let claims = auth.verify(&token).unwrap();
+
+    // 1. Free Trial MUST be rejected BEFORE presign URL is issued (402 quota_exceeded + audit_logs)
+    let (st_trial, trial_res) = authed(
+        &app,
+        "POST",
+        "/api/v1/mobile-scans/presign-upload",
+        Some(&token),
+        Some(json!({
+            "asset_id": Uuid::new_v4(),
+            "platform": "android",
+            "file_name": "trial-blocked.apk",
+            "content_type": "application/vnd.android.package-archive",
+            "content_length": 2048
+        })),
+    )
+    .await;
+    assert_eq!(st_trial, StatusCode::PAYMENT_REQUIRED, "{trial_res}");
+    assert_eq!(trial_res["error"]["code"], "quota_exceeded");
+
+    // 2. Activate `lite` plan (`max_mobile_scans_per_month = 1`) and create `mobile_app` asset
+    {
+        let mut tx = begin_tenant_rls_transaction(&pool, claims.active_tenant_id)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE tenant_subscriptions
+             SET plan_code = 'lite', status = 'active', billing_cycle = 'monthly',
+                 current_period_start = now() - interval '1 day',
+                 current_period_end = now() + interval '29 days'
+             WHERE tenant_id = $1",
+        )
+        .bind(claims.active_tenant_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    let (st_asset, asset_res) = authed(
+        &app,
+        "POST",
+        "/api/v1/assets",
+        Some(&token),
+        Some(json!({
+            "asset_type": "mobile_app",
+            "name": "Dompet Android",
+            "identifier": "id.dompet.android",
+            "environment": "Production"
+        })),
+    )
+    .await;
+    assert_eq!(st_asset, StatusCode::OK, "{asset_res}");
+    let mobile_asset_id: Uuid = asset_res["data"]["id"].as_str().unwrap().parse().unwrap();
+
+    // Build realistic APK archive with dangerous manifest flags + cleartext HTTP + hardcoded API key
+    let manifest = br#"<manifest package="id.dompet.android" android:versionName="3.1.0">
+        <uses-permission android:name="android.permission.READ_SMS"/>
+        <application android:debuggable="true" android:allowBackup="true" android:usesCleartextTraffic="true"/>
+    </manifest>"#;
+    let fake_dex = b"dex\n035\x00http://legacy-api.dompet.example/v1/tx\x00AIzaSyD-MobileSecretFixtureKey98765432101\x00";
+    let apk_bytes = make_zip(&[("AndroidManifest.xml", manifest), ("classes.dex", fake_dex)]);
+    let apk_sha: String = Sha256::digest(&apk_bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
+    // 3. Presign upload #1 on `lite` -> succeeds
+    let (st_pre1, pre1_res) = authed(
+        &app,
+        "POST",
+        "/api/v1/mobile-scans/presign-upload",
+        Some(&token),
+        Some(json!({
+            "asset_id": mobile_asset_id,
+            "platform": "android",
+            "file_name": "dompet-v3.1.0.apk",
+            "content_type": "application/vnd.android.package-archive",
+            "content_length": apk_bytes.len()
+        })),
+    )
+    .await;
+    assert_eq!(st_pre1, StatusCode::OK, "{pre1_res}");
+    let scan1_id: Uuid = pre1_res["data"]["scan"]["id"].as_str().unwrap().parse().unwrap();
+    let obj_key1 = pre1_res["data"]["upload"]["object_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(obj_key1.starts_with(&format!("{}/mobile-scans/{scan1_id}/", claims.active_tenant_id)));
+
+    // Upload APK directly to Mock R2
+    mock_r2.put_object(
+        &obj_key1,
+        apk_bytes,
+        "application/vnd.android.package-archive",
+    );
+
+    // 4. Submit scan #1 -> queued -> run ScannerWorker::tick
+    let (st_sub1, sub1_res) = authed(
+        &app,
+        "POST",
+        &format!("/api/v1/mobile-scans/{scan1_id}/submit"),
+        Some(&token),
+        Some(json!({ "sha256_digest": apk_sha })),
+    )
+    .await;
+    assert_eq!(st_sub1, StatusCode::OK, "{sub1_res}");
+    assert_eq!(sub1_res["data"]["status"], "queued");
+
+    for _ in 0..5 {
+        if ScannerWorker::tick(&deps).await.unwrap().is_none() {
+            break;
+        }
+    }
+
+    let (st_get1, get1_res) = authed(
+        &app,
+        "GET",
+        &format!("/api/v1/mobile-scans/{scan1_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st_get1, StatusCode::OK, "{get1_res}");
+    assert_eq!(get1_res["data"]["status"], "completed");
+    assert_eq!(get1_res["data"]["package_identifier"], "id.dompet.android");
+    assert_eq!(get1_res["data"]["version_name"], "3.1.0");
+    assert!(get1_res["data"]["findings_created"].as_i64().unwrap() >= 5);
+    assert!(get1_res["data"]["purged_at"].is_string());
+    assert_eq!(get1_res["data"]["purge_pending"], false);
+
+    // Verify object removed from Mock R2 via `DeleteObject`
+    assert!(!mock_r2.contains(&obj_key1));
+    assert!(mock_r2.deleted_keys().contains(&obj_key1));
+
+    // Verify hardcoded secret was MASKED by DLP before entering PostgreSQL `findings`
+    let (st_f, f_res) = authed(&app, "GET", "/api/v1/findings", Some(&token), None).await;
+    assert_eq!(st_f, StatusCode::OK, "{f_res}");
+    let findings_arr = f_res["data"].as_array().unwrap();
+    assert!(findings_arr.iter().any(|f| f["fingerprint"] == "mob:android:debuggable"));
+    assert!(findings_arr.iter().all(|f| {
+        let t = f["title"].as_str().unwrap_or("");
+        !t.contains("MobileSecretFixtureKey98765432101") && !t.contains("AIzaSyD-")
+    }));
+    assert!(findings_arr
+        .iter()
+        .any(|f| f["title"].as_str().unwrap_or("").contains("[REDACTED_SECRET]")));
+
+    // 5. Lite 2nd scan in the same month MUST be rejected (quota 1/mo)
+    let (st_pre2, pre2_res) = authed(
+        &app,
+        "POST",
+        "/api/v1/mobile-scans/presign-upload",
+        Some(&token),
+        Some(json!({
+            "asset_id": mobile_asset_id,
+            "platform": "android",
+            "file_name": "dompet-v3.2.0.apk",
+            "content_type": "application/vnd.android.package-archive",
+            "content_length": 2048
+        })),
+    )
+    .await;
+    assert_eq!(st_pre2, StatusCode::PAYMENT_REQUIRED, "{pre2_res}");
+
+    // 6. Upgrade to `standar` (`max_mobile_scans_per_month = 3`), upload valid `.ipa` + spoofed ELF `.apk`
+    {
+        let mut tx = begin_tenant_rls_transaction(&pool, claims.active_tenant_id)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE tenant_subscriptions SET plan_code = 'standar' WHERE tenant_id = $1")
+            .bind(claims.active_tenant_id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // Valid `.ipa` scan
+    let ipa_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+        <plist version="1.0"><dict>
+            <key>CFBundleIdentifier</key><string>id.dompet.ios</string>
+            <key>CFBundleShortVersionString</key><string>2.0.0</string>
+            <key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoads</key><true/></dict>
+        </dict></plist>"#;
+    let ipa_bytes = make_zip(&[("Payload/Dompet.app/Info.plist", ipa_plist)]);
+    let (_, pre_ipa) = authed(
+        &app,
+        "POST",
+        "/api/v1/mobile-scans/presign-upload",
+        Some(&token),
+        Some(json!({
+            "asset_id": mobile_asset_id,
+            "platform": "ios",
+            "file_name": "Dompet.ipa",
+            "content_type": "application/octet-stream",
+            "content_length": ipa_bytes.len()
+        })),
+    )
+    .await;
+    let ipa_scan_id: Uuid = pre_ipa["data"]["scan"]["id"].as_str().unwrap().parse().unwrap();
+    let ipa_key = pre_ipa["data"]["upload"]["object_key"].as_str().unwrap().to_string();
+    mock_r2.put_object(&ipa_key, ipa_bytes, "application/octet-stream");
+    authed(&app, "POST", &format!("/api/v1/mobile-scans/{ipa_scan_id}/submit"), Some(&token), None).await;
+
+    // Spoofed ELF `.apk` scan -> must fail invalid magic bytes AND still purge object from R2
+    let bad_bytes = b"\x7fELFnot-a-valid-zip-apk".to_vec();
+    let (_, pre_bad) = authed(
+        &app,
+        "POST",
+        "/api/v1/mobile-scans/presign-upload",
+        Some(&token),
+        Some(json!({
+            "asset_id": mobile_asset_id,
+            "platform": "android",
+            "file_name": "spoofed.apk",
+            "content_type": "application/vnd.android.package-archive",
+            "content_length": bad_bytes.len()
+        })),
+    )
+    .await;
+    let bad_scan_id: Uuid = pre_bad["data"]["scan"]["id"].as_str().unwrap().parse().unwrap();
+    let bad_key = pre_bad["data"]["upload"]["object_key"].as_str().unwrap().to_string();
+    mock_r2.put_object(&bad_key, bad_bytes, "application/vnd.android.package-archive");
+    authed(&app, "POST", &format!("/api/v1/mobile-scans/{bad_scan_id}/submit"), Some(&token), None).await;
+
+    for _ in 0..5 {
+        if ScannerWorker::tick(&deps).await.unwrap().is_none() {
+            break;
+        }
+    }
+
+    let (_, ipa_res) = authed(&app, "GET", &format!("/api/v1/mobile-scans/{ipa_scan_id}"), Some(&token), None).await;
+    assert_eq!(ipa_res["data"]["status"], "completed");
+    assert_eq!(ipa_res["data"]["package_identifier"], "id.dompet.ios");
+    assert!(!mock_r2.contains(&ipa_key));
+
+    let (_, bad_res) = authed(&app, "GET", &format!("/api/v1/mobile-scans/{bad_scan_id}"), Some(&token), None).await;
+    assert_eq!(bad_res["data"]["status"], "failed");
+    assert!(bad_res["data"]["purged_at"].is_string());
+    assert!(!mock_r2.contains(&bad_key));
+
+    // Verify audit logs captured quota rejections + binary purges
+    let mut tx_aud = begin_tenant_rls_transaction(&pool, claims.active_tenant_id)
+        .await
+        .unwrap();
+    let (q_rej, purged_cnt): (i64, i64) = sqlx::query_as(
+        "SELECT
+            count(*) FILTER (WHERE action = 'mobile_scan.quota_rejected'),
+            count(*) FILTER (WHERE action = 'mobile_scan.binary_purged')
+         FROM audit_logs",
+    )
+    .fetch_one(&mut *tx_aud)
+    .await
+    .unwrap();
+    assert_eq!(q_rej, 2); // 1 Trial rejection + 1 Lite quota exhaustion
+    assert_eq!(purged_cnt, 3); // 1 APK + 1 IPA + 1 failed spoofed APK
+    tx_aud.rollback().await.unwrap();
+}

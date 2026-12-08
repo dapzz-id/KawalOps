@@ -421,6 +421,73 @@ impl SubscriptionQuotaGuard {
         ))
     }
 
+    /// Verifies mobile scan access BEFORE issuing a R2 Presigned Upload URL:
+    /// strictly locks out `Trial` tenants and checks monthly quota (`max_mobile_scans_per_month`).
+    pub async fn check_mobile_scan_presign_quota(
+        tx: &mut Transaction<'_, Postgres>,
+        tenant_id: Uuid,
+    ) -> Result<i32, ApiError> {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 43))")
+            .bind(tenant_id.to_string())
+            .execute(&mut **tx)
+            .await?;
+
+        let entitlement = Self::ensure_writable(tx, tenant_id).await?;
+        if entitlement.effective_status == "trial" || entitlement.quotas.max_mobile_scans_per_month <= 0
+        {
+            return Err(ApiError::payment_required(
+                "quota_exceeded",
+                "Mobile Static Analysis (.apk/.ipa) is disabled during 14-Day Free Trial. Upgrade to Lite or higher.",
+            ));
+        }
+
+        let period_month = current_utc_month_start();
+        let used: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(mobile_scans_used, 0)::bigint FROM tenant_usage_counters WHERE period_month = $1",
+        )
+        .bind(period_month)
+        .fetch_optional(&mut **tx)
+        .await?
+        .unwrap_or(0);
+
+        let limit = entitlement.quotas.max_mobile_scans_per_month;
+        if used >= limit {
+            return Err(ApiError::payment_required(
+                "quota_exceeded",
+                format!(
+                    "Active plan '{}' allows at most {limit} mobile static scan(s) per month (used: {used})",
+                    entitlement.plan_name
+                ),
+            ));
+        }
+
+        Ok(Self::tier_priority_for_plan(
+            &entitlement.effective_status,
+            entitlement.plan_code.as_deref(),
+        ))
+    }
+
+    /// Atomically checks and consumes 1 monthly mobile static scan credit upon `submit`.
+    pub async fn enforce_and_consume_mobile_scan_quota(
+        tx: &mut Transaction<'_, Postgres>,
+        tenant_id: Uuid,
+    ) -> Result<i32, ApiError> {
+        let priority = Self::check_mobile_scan_presign_quota(tx, tenant_id).await?;
+        let period_month = current_utc_month_start();
+        sqlx::query(
+            "INSERT INTO tenant_usage_counters (tenant_id, period_month, mobile_scans_used, updated_at)
+             VALUES ($1, $2, 1, now())
+             ON CONFLICT (tenant_id, period_month) DO UPDATE SET
+                 mobile_scans_used = tenant_usage_counters.mobile_scans_used + 1,
+                 updated_at = now()",
+        )
+        .bind(tenant_id)
+        .bind(period_month)
+        .execute(&mut **tx)
+        .await?;
+        Ok(priority)
+    }
+
     /// Checks and atomically reserves 1 AI Copilot query slot for the tenant's active billing month
     /// (or lifetime trial cap of 5 queries). Ready for direct reuse by Change `05-ai-copilot-v1`.
     pub async fn enforce_and_consume_ai_query(

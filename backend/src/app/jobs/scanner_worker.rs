@@ -1,27 +1,32 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use sqlx::PgPool;
+use sha2::{Digest, Sha256};
+use sqlx::{PgPool, Postgres, Transaction};
 use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::app::{
     http::middleware::tenant_rls::begin_tenant_rls_transaction,
+    http::requests::presign_request::R2DownloadPresignRequest,
+    models::finding::{record, NewFinding},
     services::{
         api_dast_service::{ApiDastService, R2SchemaFetcher},
         correlation_engine_service::CorrelationEngineService,
         external_scanner_service::{
             ExternalFindingCandidate, ExternalScannerService, NetworkTlsProbe,
         },
-        finding_risk::Environment,
+        finding_risk::{contextual_risk, Environment, Exposure},
         mfa_service::MfaService,
+        mobile_archive_guard::{EphemeralScanWorkdir, MobilePlatform},
+        mobile_static_analyzer_service::{MobileFindingCandidate, MobileStaticAnalyzerService},
         ownership_verification_service::OwnershipVerificationService,
-        r2_presign_service::R2PresignService,
+        r2_presign_service::{R2ObjectClient, R2PresignService, MAX_MOBILE_UPLOAD_BYTES},
         secret_redaction_service::SecretRedactionService,
         ssrf_guard_service::{DnsResolver, HttpScannerFetcher, SsrfGuardService},
     },
-    http::requests::presign_request::R2DownloadPresignRequest,
 };
 
 #[derive(Clone)]
@@ -29,6 +34,7 @@ pub struct ScannerWorkerDeps {
     pub pool: PgPool,
     pub worker_id: String,
     pub r2_presign: Arc<R2PresignService>,
+    pub r2_object_client: Arc<dyn R2ObjectClient>,
     pub r2_schema_fetcher: Arc<dyn R2SchemaFetcher>,
     pub dns_resolver: Arc<dyn DnsResolver>,
     pub http_fetcher: Arc<dyn HttpScannerFetcher>,
@@ -42,9 +48,18 @@ pub struct ScannerWorkerDeps {
 #[derive(Debug, sqlx::FromRow)]
 struct ClaimedScannerJob {
     id: Uuid,
+    job_type: String,
     payload: Value,
     attempts: i32,
     max_attempts: i32,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct MobileScanRow {
+    asset_id: Uuid,
+    platform: String,
+    object_key: String,
+    sha256_digest: Option<String>,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -139,7 +154,7 @@ impl ScannerWorker {
                AND queue_name = 'scanner'
                AND status = 'pending'
                AND attempts < max_attempts
-             RETURNING id, payload, attempts, max_attempts",
+             RETURNING id, job_type, payload, attempts, max_attempts",
         )
         .bind(job_id)
         .bind(&deps.worker_id)
@@ -164,6 +179,10 @@ impl ScannerWorker {
                 return Err(err);
             }
         };
+
+        if claimed.job_type == "mobile_static_scan" {
+            return Self::execute_mobile_static_scan(deps, tenant_id, claim_tx, claimed).await;
+        }
 
         let Some(scan_run_id) = claimed
             .payload
@@ -635,6 +654,440 @@ impl ScannerWorker {
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn execute_mobile_static_scan(
+        deps: &ScannerWorkerDeps,
+        tenant_id: Uuid,
+        mut claim_tx: Transaction<'_, Postgres>,
+        claimed: ClaimedScannerJob,
+    ) -> Result<Option<Uuid>, sqlx::Error> {
+        let Some(mobile_scan_id) = claimed
+            .payload
+            .get("mobile_scan_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok())
+        else {
+            Self::fail_job_tx(&mut claim_tx, claimed.id, None, "missing_mobile_scan_id").await?;
+            claim_tx.commit().await?;
+            return Ok(Some(claimed.id));
+        };
+
+        let timeout_secs = claimed
+            .payload
+            .get("timeout_seconds")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(deps.default_timeout_seconds)
+            .clamp(30, 1800);
+
+        let scan_row: Option<MobileScanRow> = sqlx::query_as(
+            "UPDATE mobile_static_scans
+             SET status = 'downloading',
+                 started_at = COALESCE(started_at, now()),
+                 updated_at = now()
+             WHERE id = $1
+             RETURNING asset_id, platform, object_key, sha256_digest",
+        )
+        .bind(mobile_scan_id)
+        .fetch_optional(&mut *claim_tx)
+        .await?;
+
+        let Some(scan_meta) = scan_row else {
+            Self::fail_job_tx(&mut claim_tx, claimed.id, None, "mobile_scan_not_found").await?;
+            claim_tx.commit().await?;
+            return Ok(Some(claimed.id));
+        };
+        claim_tx.commit().await?;
+
+        let Some(platform) = MobilePlatform::from_str_opt(&scan_meta.platform) else {
+            let purged = Self::purge_mobile_r2_with_retry(deps, tenant_id, &scan_meta.object_key).await;
+            Self::finish_mobile_scan_failed(
+                &deps.pool,
+                tenant_id,
+                claimed.id,
+                mobile_scan_id,
+                scan_meta.asset_id,
+                &scan_meta.object_key,
+                "unsupported mobile platform",
+                purged,
+            )
+            .await?;
+            return Ok(Some(claimed.id));
+        };
+
+        // RAII ephemeral working dir guarantees cleanup even if static inspection exits early
+        let _workdir = match EphemeralScanWorkdir::create(mobile_scan_id) {
+            Ok(w) => Some(w),
+            Err(err) => {
+                warn!(mobile_scan_id = %mobile_scan_id, error = %err, "Failed creating ephemeral workdir");
+                None
+            }
+        };
+
+        let analysis_res = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
+            let bytes = deps
+                .r2_object_client
+                .download_bounded_bytes(
+                    tenant_id,
+                    &scan_meta.object_key,
+                    MAX_MOBILE_UPLOAD_BYTES as usize,
+                )
+                .await?;
+
+            if let Some(ref expected_sha) = scan_meta.sha256_digest {
+                let actual_sha = hex_lower(&Sha256::digest(&bytes));
+                if !expected_sha.trim().is_empty() && actual_sha != expected_sha.trim().to_ascii_lowercase() {
+                    return Err("Uploaded mobile binary SHA-256 digest mismatch".to_string());
+                }
+            }
+
+            {
+                let mut tx_stage = begin_tenant_rls_transaction(&deps.pool, tenant_id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                sqlx::query(
+                    "UPDATE mobile_static_scans
+                     SET status = 'analyzing', updated_at = now()
+                     WHERE id = $1",
+                )
+                .bind(mobile_scan_id)
+                .execute(&mut *tx_stage)
+                .await
+                .map_err(|e| e.to_string())?;
+                tx_stage.commit().await.map_err(|e| e.to_string())?;
+            }
+
+            MobileStaticAnalyzerService::analyze_archive(&bytes, platform).map_err(|e| e.to_string())
+        })
+        .await;
+
+        let outcome = match analysis_res {
+            Ok(res) => res,
+            Err(_) => Err("scanner_worker_timeout".to_string()),
+        };
+
+        // Mandatory immediate R2 auto-purge on BOTH completion AND permanent failure
+        let purged = Self::purge_mobile_r2_with_retry(deps, tenant_id, &scan_meta.object_key).await;
+
+        match outcome {
+            Ok(report) => {
+                let mut tx = begin_tenant_rls_transaction(&deps.pool, tenant_id).await?;
+                let (created_count, updated_count) = Self::persist_mobile_findings(
+                    &mut tx,
+                    scan_meta.asset_id,
+                    &report.findings,
+                )
+                .await?;
+
+                sqlx::query(
+                    "UPDATE mobile_static_scans
+                     SET status = 'completed',
+                         package_identifier = $2,
+                         version_name = $3,
+                         findings_created = $4,
+                         findings_updated = $5,
+                         summary_counts = $6,
+                         metrics = $7,
+                         last_error = NULL,
+                         purged_at = CASE WHEN $8 THEN now() ELSE purged_at END,
+                         purge_pending = CASE WHEN $8 THEN false ELSE true END,
+                         completed_at = now(),
+                         updated_at = now()
+                     WHERE id = $1",
+                )
+                .bind(mobile_scan_id)
+                .bind(&report.package_identifier)
+                .bind(&report.version_name)
+                .bind(created_count as i32)
+                .bind(updated_count as i32)
+                .bind(&report.summary_counts)
+                .bind(&report.metrics)
+                .bind(purged)
+                .execute(&mut *tx)
+                .await?;
+
+                sqlx::query(
+                    "UPDATE jobs
+                     SET status = 'completed',
+                         locked_at = NULL,
+                         locked_by = NULL,
+                         last_error = NULL,
+                         updated_at = now()
+                     WHERE id = $1",
+                )
+                .bind(claimed.id)
+                .execute(&mut *tx)
+                .await?;
+
+                Self::audit_mobile_purge_and_status(
+                    &mut tx,
+                    mobile_scan_id,
+                    scan_meta.asset_id,
+                    &scan_meta.object_key,
+                    "completed",
+                    purged,
+                    None,
+                )
+                .await?;
+
+                tx.commit().await?;
+                info!(tenant_id = %tenant_id, mobile_scan_id = %mobile_scan_id, "Mobile static scan completed and binary purged");
+            }
+            Err(reason) => {
+                Self::finish_mobile_scan_failed(
+                    &deps.pool,
+                    tenant_id,
+                    claimed.id,
+                    mobile_scan_id,
+                    scan_meta.asset_id,
+                    &scan_meta.object_key,
+                    &reason,
+                    purged,
+                )
+                .await?;
+            }
+        }
+
+        Ok(Some(claimed.id))
+    }
+
+    async fn purge_mobile_r2_with_retry(
+        deps: &ScannerWorkerDeps,
+        tenant_id: Uuid,
+        object_key: &str,
+    ) -> bool {
+        for attempt in 0..2 {
+            match deps.r2_object_client.delete_object(tenant_id, object_key).await {
+                Ok(()) => return true,
+                Err(err) => {
+                    warn!(
+                        tenant_id = %tenant_id,
+                        object_key = %object_key,
+                        attempt,
+                        error = %err,
+                        "R2 auto-purge DeleteObject failed"
+                    );
+                }
+            }
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_mobile_scan_failed(
+        pool: &PgPool,
+        tenant_id: Uuid,
+        job_id: Uuid,
+        mobile_scan_id: Uuid,
+        asset_id: Uuid,
+        object_key: &str,
+        reason: &str,
+        purged: bool,
+    ) -> Result<(), sqlx::Error> {
+        let clean_err = SecretRedactionService::redact(reason);
+        let mut tx = begin_tenant_rls_transaction(pool, tenant_id).await?;
+        Self::fail_job_tx(&mut tx, job_id, None, &clean_err).await?;
+
+        sqlx::query(
+            "UPDATE mobile_static_scans
+             SET status = 'failed',
+                 last_error = $2,
+                 purged_at = CASE WHEN $3 THEN now() ELSE purged_at END,
+                 purge_pending = CASE WHEN $3 THEN false ELSE true END,
+                 completed_at = now(),
+                 updated_at = now()
+             WHERE id = $1",
+        )
+        .bind(mobile_scan_id)
+        .bind(&clean_err)
+        .bind(purged)
+        .execute(&mut *tx)
+        .await?;
+
+        Self::audit_mobile_purge_and_status(
+            &mut tx,
+            mobile_scan_id,
+            asset_id,
+            object_key,
+            "failed",
+            purged,
+            Some(&clean_err),
+        )
+        .await?;
+
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn audit_mobile_purge_and_status(
+        tx: &mut Transaction<'_, Postgres>,
+        mobile_scan_id: Uuid,
+        asset_id: Uuid,
+        object_key: &str,
+        scan_status: &str,
+        purged: bool,
+        error_msg: Option<&str>,
+    ) -> Result<(), sqlx::Error> {
+        let purge_action = if purged {
+            "mobile_scan.binary_purged"
+        } else {
+            "mobile_scan.binary_purge_deferred"
+        };
+        sqlx::query(
+            "INSERT INTO audit_logs (tenant_id, action, target_id, details)
+             VALUES (app_current_tenant_id(), $1, $2, $3)",
+        )
+        .bind(purge_action)
+        .bind(mobile_scan_id)
+        .bind(json!({
+            "asset_id": asset_id,
+            "object_key": object_key,
+            "scan_status": scan_status,
+        }))
+        .execute(&mut **tx)
+        .await?;
+
+        let status_action = if scan_status == "completed" {
+            "mobile_scan.completed"
+        } else {
+            "mobile_scan.failed"
+        };
+        sqlx::query(
+            "INSERT INTO audit_logs (tenant_id, action, target_id, details)
+             VALUES (app_current_tenant_id(), $1, $2, $3)",
+        )
+        .bind(status_action)
+        .bind(mobile_scan_id)
+        .bind(json!({
+            "asset_id": asset_id,
+            "error": error_msg,
+        }))
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn persist_mobile_findings(
+        tx: &mut Transaction<'_, Postgres>,
+        asset_id: Uuid,
+        candidates: &[MobileFindingCandidate],
+    ) -> Result<(usize, usize), sqlx::Error> {
+        let env_raw: String =
+            sqlx::query_scalar("SELECT environment FROM assets WHERE id = $1 FOR SHARE")
+                .bind(asset_id)
+                .fetch_one(&mut **tx)
+                .await?;
+        let environment = Environment::from_database(&env_raw)
+            .ok_or_else(|| sqlx::Error::Protocol("Invalid asset environment".to_owned()))?;
+
+        let mut deduped: HashMap<&str, &MobileFindingCandidate> = HashMap::new();
+        for c in candidates {
+            deduped.entry(c.fingerprint.as_str()).or_insert(c);
+        }
+
+        let existing: Vec<(Uuid, String, String)> = sqlx::query_as(
+            "SELECT id, fingerprint, status FROM findings WHERE asset_id = $1 FOR UPDATE",
+        )
+        .bind(asset_id)
+        .fetch_all(&mut **tx)
+        .await?;
+        let existing_map: HashMap<String, (Uuid, String)> = existing
+            .into_iter()
+            .map(|(id, fp, st)| (fp, (id, st)))
+            .collect();
+
+        let mut created = 0usize;
+        let mut updated = 0usize;
+
+        for c in deduped.values() {
+            let safe_title = SecretRedactionService::redact(&c.title);
+            let exposure = Exposure::PublicExposed;
+            let Some((score, severity)) =
+                contextual_risk(c.base_cvss, c.source_severity, environment, exposure)
+            else {
+                continue;
+            };
+
+            match existing_map.get(&c.fingerprint) {
+                None => {
+                    let inserted = record(
+                        tx,
+                        asset_id,
+                        NewFinding {
+                            title: &safe_title,
+                            fingerprint: &c.fingerprint,
+                            base_cvss: c.base_cvss,
+                            source_severity: c.source_severity,
+                            exposure,
+                        },
+                    )
+                    .await?;
+                    if inserted.is_some() {
+                        created += 1;
+                    }
+                }
+                Some((fid, st)) if matches!(st.as_str(), "open" | "in_progress") => {
+                    sqlx::query(
+                        "UPDATE findings
+                         SET title = $2,
+                             base_cvss = $3::float8::numeric,
+                             source_severity = $4,
+                             exposure = $5,
+                             contextual_risk_score = $6::float8::numeric,
+                             severity = $7,
+                             last_seen_at = now(),
+                             updated_at = now()
+                         WHERE id = $1",
+                    )
+                    .bind(fid)
+                    .bind(&safe_title)
+                    .bind(c.base_cvss)
+                    .bind(c.source_severity.as_str())
+                    .bind(exposure.as_str())
+                    .bind(score)
+                    .bind(severity.as_str())
+                    .execute(&mut **tx)
+                    .await?;
+                    updated += 1;
+                }
+                Some((fid, st)) if st == "resolved" => {
+                    sqlx::query(
+                        "UPDATE findings
+                         SET status = 'open',
+                             reason = NULL,
+                             expires_at = NULL,
+                             title = $2,
+                             base_cvss = $3::float8::numeric,
+                             source_severity = $4,
+                             exposure = $5,
+                             contextual_risk_score = $6::float8::numeric,
+                             severity = $7,
+                             last_seen_at = now(),
+                             updated_at = now()
+                         WHERE id = $1",
+                    )
+                    .bind(fid)
+                    .bind(&safe_title)
+                    .bind(c.base_cvss)
+                    .bind(c.source_severity.as_str())
+                    .bind(exposure.as_str())
+                    .bind(score)
+                    .bind(severity.as_str())
+                    .execute(&mut **tx)
+                    .await?;
+                    updated += 1;
+                }
+                Some((fid, _)) => {
+                    sqlx::query("UPDATE findings SET last_seen_at = now() WHERE id = $1")
+                        .bind(fid)
+                        .execute(&mut **tx)
+                        .await?;
+                    updated += 1;
+                }
+            }
+        }
+
+        Ok((created, updated))
     }
 }
 

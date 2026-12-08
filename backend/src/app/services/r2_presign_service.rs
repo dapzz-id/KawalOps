@@ -1,3 +1,7 @@
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
@@ -5,6 +9,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 use uuid::Uuid;
+
+pub const MAX_MOBILE_UPLOAD_BYTES: u64 = 157_286_400; // 150 MiB
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 use crate::{
     app::http::requests::presign_request::{R2DownloadPresignRequest, R2UploadPresignRequest},
@@ -178,6 +186,106 @@ impl R2PresignService {
         })
     }
 
+    /// Issues a strict short-lived `PUT` Direct Presigned URL under
+    /// `<tenant_id>/mobile-scans/<scan_id>/<uuid>.<apk|ipa>` for zero-VPS-disk binary uploads.
+    pub fn presign_mobile_scan_upload(
+        &self,
+        tenant_id: Uuid,
+        scan_id: Uuid,
+        platform: &str,
+        file_name: &str,
+        content_type: &str,
+        content_length: u64,
+        ttl_seconds: Option<u64>,
+    ) -> Result<PresignedUrlOutput, R2PresignError> {
+        let ttl = self.resolve_and_validate_ttl(ttl_seconds)?;
+        Self::validate_clean_segment(file_name, "file_name")?;
+
+        let lower_name = file_name.trim().to_ascii_lowercase();
+        let expected_ext = match platform {
+            "android" if lower_name.ends_with(".apk") => "apk",
+            "ios" if lower_name.ends_with(".ipa") => "ipa",
+            _ => {
+                return Err(R2PresignError::UnsafeObjectKey(
+                    "mobile file extension must match platform (`.apk` for android, `.ipa` for ios)"
+                        .to_string(),
+                ));
+            }
+        };
+
+        let normalized_ct = content_type.trim().to_ascii_lowercase();
+        let allowed_ct = match platform {
+            "android" => {
+                matches!(
+                    normalized_ct.as_str(),
+                    "application/vnd.android.package-archive" | "application/octet-stream"
+                )
+            }
+            "ios" => normalized_ct == "application/octet-stream",
+            _ => false,
+        };
+        if !allowed_ct {
+            return Err(R2PresignError::UnsupportedContentType(
+                content_type.to_string(),
+            ));
+        }
+
+        if content_length == 0 || content_length > MAX_MOBILE_UPLOAD_BYTES {
+            return Err(R2PresignError::ContentLengthOutOfBounds {
+                size: content_length,
+                max_bytes: MAX_MOBILE_UPLOAD_BYTES,
+            });
+        }
+
+        let artifact_id = Uuid::new_v4();
+        let object_key = format!("{tenant_id}/mobile-scans/{scan_id}/{artifact_id}.{expected_ext}");
+        let mut action = self.bucket.put_object(Some(&self.credentials), &object_key);
+        let content_len_str = content_length.to_string();
+        action
+            .headers_mut()
+            .insert("content-type", normalized_ct.clone());
+        action
+            .headers_mut()
+            .insert("content-length", content_len_str.clone());
+
+        let signed_url = action.sign(Duration::from_secs(ttl));
+
+        Ok(PresignedUrlOutput {
+            url: signed_url.into(),
+            method: "PUT",
+            object_key,
+            expires_in_seconds: ttl,
+            required_headers: vec![
+                ("content-type".to_string(), normalized_ct),
+                ("content-length".to_string(), content_len_str),
+            ],
+        })
+    }
+
+    pub fn presign_head(
+        &self,
+        tenant_id: Uuid,
+        object_key: &str,
+        ttl_seconds: Option<u64>,
+    ) -> Result<String, R2PresignError> {
+        let ttl = self.resolve_and_validate_ttl(ttl_seconds)?;
+        Self::verify_existing_tenant_key(tenant_id, object_key)?;
+        let action = self.bucket.head_object(Some(&self.credentials), object_key);
+        Ok(action.sign(Duration::from_secs(ttl)).into())
+    }
+
+    pub fn presign_delete(
+        &self,
+        tenant_id: Uuid,
+        object_key: &str,
+        ttl_seconds: Option<u64>,
+    ) -> Result<String, R2PresignError> {
+        let ttl = self.resolve_and_validate_ttl(ttl_seconds)?;
+        Self::verify_existing_tenant_key(tenant_id, object_key)?;
+        let action = self.bucket.delete_object(Some(&self.credentials), object_key);
+        Ok(action.sign(Duration::from_secs(ttl)).into())
+    }
+
     fn resolve_and_validate_ttl(&self, override_ttl: Option<u64>) -> Result<u64, R2PresignError> {
         let ttl = override_ttl.unwrap_or(self.config.presign_ttl_seconds);
         if !(StorageR2Config::MIN_PRESIGN_TTL_SECONDS..=StorageR2Config::MAX_PRESIGN_TTL_SECONDS)
@@ -256,5 +364,267 @@ impl R2PresignService {
         }
 
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct R2ObjectMeta {
+    pub exists: bool,
+    pub content_length: Option<u64>,
+    pub content_type: Option<String>,
+}
+
+/// Abstract Cloudflare R2 object lifecycle client for `HEAD`, streaming bounded `GET`,
+/// and mandatory post-scan `DELETE` auto-purge without touching Control Plane VPS disk.
+pub trait R2ObjectClient: Send + Sync {
+    fn head_object<'a>(
+        &'a self,
+        tenant_id: Uuid,
+        object_key: &'a str,
+    ) -> BoxFuture<'a, Result<R2ObjectMeta, String>>;
+
+    fn download_bounded_bytes<'a>(
+        &'a self,
+        tenant_id: Uuid,
+        object_key: &'a str,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, Result<Vec<u8>, String>>;
+
+    fn delete_object<'a>(
+        &'a self,
+        tenant_id: Uuid,
+        object_key: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>>;
+}
+
+/// Production S3-signed HTTP R2 object client powered by `R2PresignService` & streaming `reqwest`.
+#[derive(Clone)]
+pub struct HttpR2ObjectClient {
+    presign: Arc<R2PresignService>,
+    http: reqwest::Client,
+}
+
+impl HttpR2ObjectClient {
+    pub fn new(presign: Arc<R2PresignService>) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self { presign, http }
+    }
+}
+
+impl R2ObjectClient for HttpR2ObjectClient {
+    fn head_object<'a>(
+        &'a self,
+        tenant_id: Uuid,
+        object_key: &'a str,
+    ) -> BoxFuture<'a, Result<R2ObjectMeta, String>> {
+        Box::pin(async move {
+            let signed_url = self
+                .presign
+                .presign_head(tenant_id, object_key, Some(300))
+                .map_err(|e| e.to_string())?;
+            let resp = self
+                .http
+                .head(signed_url)
+                .send()
+                .await
+                .map_err(|e| format!("R2 HEAD failed: {e}"))?;
+            if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok(R2ObjectMeta {
+                    exists: false,
+                    content_length: None,
+                    content_type: None,
+                });
+            }
+            if !resp.status().is_success() {
+                return Err(format!("R2 HEAD returned HTTP {}", resp.status()));
+            }
+            let content_length = resp.content_length();
+            let content_type = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+            Ok(R2ObjectMeta {
+                exists: true,
+                content_length,
+                content_type,
+            })
+        })
+    }
+
+    fn download_bounded_bytes<'a>(
+        &'a self,
+        tenant_id: Uuid,
+        object_key: &'a str,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, Result<Vec<u8>, String>> {
+        Box::pin(async move {
+            let signed = self
+                .presign
+                .presign_download(&R2DownloadPresignRequest {
+                    tenant_id,
+                    object_key: object_key.to_string(),
+                    ttl_seconds: Some(300),
+                })
+                .map_err(|e| e.to_string())?;
+
+            let mut resp = self
+                .http
+                .get(signed.url)
+                .send()
+                .await
+                .map_err(|e| format!("R2 GET failed: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("R2 GET returned HTTP {}", resp.status()));
+            }
+            if let Some(len) = resp.content_length() {
+                if len as usize > max_bytes {
+                    return Err(format!(
+                        "R2 object size {len} exceeds bounded scan limit {max_bytes}"
+                    ));
+                }
+            }
+
+            let mut out = Vec::new();
+            while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+                if out.len().saturating_add(chunk.len()) > max_bytes {
+                    return Err(format!(
+                        "R2 stream exceeded bounded scan limit {max_bytes} bytes"
+                    ));
+                }
+                out.extend_from_slice(&chunk);
+            }
+            Ok(out)
+        })
+    }
+
+    fn delete_object<'a>(
+        &'a self,
+        tenant_id: Uuid,
+        object_key: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let signed_url = self
+                .presign
+                .presign_delete(tenant_id, object_key, Some(300))
+                .map_err(|e| e.to_string())?;
+            let resp = self
+                .http
+                .delete(signed_url)
+                .send()
+                .await
+                .map_err(|e| format!("R2 DELETE failed: {e}"))?;
+            if resp.status().is_success() || resp.status() == reqwest::StatusCode::NOT_FOUND {
+                Ok(())
+            } else {
+                Err(format!("R2 DELETE returned HTTP {}", resp.status()))
+            }
+        })
+    }
+}
+
+/// Deterministic in-memory R2 object mock for unit and PG16 integration tests
+/// (tracks `HEAD`, bounded `GET`, and `DeleteObject` auto-purge verification).
+#[derive(Debug, Default, Clone)]
+pub struct MockR2ObjectClient {
+    objects: Arc<RwLock<HashMap<String, (Vec<u8>, String)>>>,
+    deleted_keys: Arc<RwLock<Vec<String>>>,
+    fail_delete: Arc<RwLock<bool>>,
+}
+
+impl MockR2ObjectClient {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn put_object(&self, key: &str, bytes: Vec<u8>, content_type: &str) {
+        self.objects
+            .write()
+            .expect("lock")
+            .insert(key.to_string(), (bytes, content_type.to_string()));
+    }
+
+    pub fn contains(&self, key: &str) -> bool {
+        self.objects.read().expect("lock").contains_key(key)
+    }
+
+    pub fn deleted_keys(&self) -> Vec<String> {
+        self.deleted_keys.read().expect("lock").clone()
+    }
+
+    pub fn set_fail_delete(&self, fail: bool) {
+        *self.fail_delete.write().expect("lock") = fail;
+    }
+}
+
+impl R2ObjectClient for MockR2ObjectClient {
+    fn head_object<'a>(
+        &'a self,
+        tenant_id: Uuid,
+        object_key: &'a str,
+    ) -> BoxFuture<'a, Result<R2ObjectMeta, String>> {
+        Box::pin(async move {
+            R2PresignService::verify_existing_tenant_key(tenant_id, object_key)
+                .map_err(|e| e.to_string())?;
+            let store = self.objects.read().expect("lock");
+            Ok(match store.get(object_key) {
+                Some((bytes, ct)) => R2ObjectMeta {
+                    exists: true,
+                    content_length: Some(bytes.len() as u64),
+                    content_type: Some(ct.clone()),
+                },
+                None => R2ObjectMeta {
+                    exists: false,
+                    content_length: None,
+                    content_type: None,
+                },
+            })
+        })
+    }
+
+    fn download_bounded_bytes<'a>(
+        &'a self,
+        tenant_id: Uuid,
+        object_key: &'a str,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, Result<Vec<u8>, String>> {
+        Box::pin(async move {
+            R2PresignService::verify_existing_tenant_key(tenant_id, object_key)
+                .map_err(|e| e.to_string())?;
+            let store = self.objects.read().expect("lock");
+            let Some((bytes, _)) = store.get(object_key) else {
+                return Err(format!("mock R2 object not found: `{object_key}`"));
+            };
+            if bytes.len() > max_bytes {
+                return Err(format!(
+                    "mock R2 object {} exceeds bounded limit {max_bytes}",
+                    bytes.len()
+                ));
+            }
+            Ok(bytes.clone())
+        })
+    }
+
+    fn delete_object<'a>(
+        &'a self,
+        tenant_id: Uuid,
+        object_key: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            R2PresignService::verify_existing_tenant_key(tenant_id, object_key)
+                .map_err(|e| e.to_string())?;
+            if *self.fail_delete.read().expect("lock") {
+                return Err("mock R2 DeleteObject simulated transient failure".to_string());
+            }
+            self.objects.write().expect("lock").remove(object_key);
+            self.deleted_keys
+                .write()
+                .expect("lock")
+                .push(object_key.to_string());
+            Ok(())
+        })
     }
 }

@@ -23,7 +23,7 @@ use crate::app::{
         fcm_service::FcmClient,
         mfa_service::MfaService,
         notification_service::NotificationService,
-        r2_presign_service::{R2PresignError, R2PresignService},
+        r2_presign_service::{HttpR2ObjectClient, R2ObjectClient, R2PresignError, R2PresignService},
         ssrf_guard_service::{DnsResolver, HttpScannerFetcher, SsrfProtectedHttpFetcher, SystemDnsResolver},
     },
 };
@@ -36,6 +36,7 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub db_pool: Option<PgPool>,
     pub r2_presign: Arc<R2PresignService>,
+    pub r2_object_client: Arc<dyn R2ObjectClient>,
     pub belibayar_client: Arc<dyn BeliBayarClient>,
     pub llm_client: Arc<dyn LlmClient>,
     pub fcm_client: Option<Arc<dyn FcmClient>>,
@@ -51,7 +52,9 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(config: Config, db_pool: Option<PgPool>) -> Result<Self, R2PresignError> {
-        let r2_presign = R2PresignService::new(config.storage_r2.clone())?;
+        let r2_presign = Arc::new(R2PresignService::new(config.storage_r2.clone())?);
+        let r2_object_client: Arc<dyn R2ObjectClient> =
+            Arc::new(HttpR2ObjectClient::new(r2_presign.clone()));
         let belibayar_client = BeliBayarHttpClient::new(config.belibayar.clone())
             .map_err(|err| R2PresignError::InvalidEndpoint(err.to_string()))?;
         let llm_client = GeminiFlashClient::new(config.ai.clone())
@@ -60,7 +63,8 @@ impl AppState {
             agent_auth: None,
             config: Arc::new(config),
             db_pool,
-            r2_presign: Arc::new(r2_presign),
+            r2_presign,
+            r2_object_client,
             belibayar_client: Arc::new(belibayar_client),
             llm_client: Arc::new(llm_client),
             fcm_client: None,
@@ -116,6 +120,11 @@ impl AppState {
         self
     }
 
+    pub fn with_r2_object_client(mut self, client: Arc<dyn R2ObjectClient>) -> Self {
+        self.r2_object_client = client;
+        self
+    }
+
     pub fn scanner_worker_deps(&self, pool: PgPool, worker_id: impl Into<String>) -> ScannerWorkerDeps {
         let default_timeout_seconds = std::env::var("SCANNER_TIMEOUT_SECONDS")
             .ok()
@@ -132,6 +141,7 @@ impl AppState {
             pool,
             worker_id: worker_id.into(),
             r2_presign: self.r2_presign.clone(),
+            r2_object_client: self.r2_object_client.clone(),
             r2_schema_fetcher: self.r2_schema_fetcher.clone(),
             dns_resolver: self.dns_resolver.clone(),
             http_fetcher: self.scanner_http_fetcher.clone(),

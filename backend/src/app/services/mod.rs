@@ -11,6 +11,8 @@ pub mod external_scanner_service;
 pub mod fcm_service;
 pub mod finding_risk;
 pub mod mfa_service;
+pub mod mobile_archive_guard;
+pub mod mobile_static_analyzer_service;
 pub mod notification_service;
 pub mod ownership_verification_service;
 pub mod r2_presign_service;

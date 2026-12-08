@@ -58,10 +58,10 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-pki-types = "1"
 webpki-roots = "0.26"
 x509-parser = "0.16"
+flate2 = "1"
 
 [dev-dependencies]
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-flate2 = "1"
 zstd = "0.14"
