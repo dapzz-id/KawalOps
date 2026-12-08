@@ -15,12 +15,12 @@
 
 ## 3. Mobile Companion App v1 (`mobile/` — Flutter Android-First)
 
-- [ ] 3.1 Inisialisasi proyek `mobile/` (Flutter, `Riverpod`, `Dio`, `Skeletonizer`, `flutter_secure_storage`, `firebase_messaging`) dengan konfigurasi minimum Android 8.0 (API 26)+ dan tema gelap/terang operasional
-- [ ] 3.2 Implementasikan autentikasi ber-MFA, penyimpanan token sesi terenkripsi di Android Keystore (`flutter_secure_storage` tanpa plaintext `SharedPreferences`), kunci biometrik lokal, dan penanganan *Offline/Reconnecting Banner*
-- [ ] 3.3 Implementasikan layar Executive Security Posture, daftar & metrik kesehatan server (CPU, RAM, Disk, status aktif/offline), detail temuan + panduan AI Copilot v1, dan aksi cepat triage dengan `Skeletonizer` shimmer, Pull-to-Refresh, Haptic Feedback halus, serta Optimistic Badge Clearing
-- [ ] 3.4 Integrasikan penanganan push notification FCM (foreground/background/deep-link ke insiden) dan audit seluruh layar/dependensi untuk memastikan nol modul scanner lokal serta nol alur/tautan checkout langganan web (patuh Google Play Billing & Dual-Use Policy)
+- [x] 3.1 Inisialisasi proyek `mobile/` (Flutter, `Riverpod`, `Dio`, `Skeletonizer`, `flutter_secure_storage`, `firebase_messaging`) dengan konfigurasi minimum Android 8.0 (API 26)+ dan tema gelap/terang operasional
+- [x] 3.2 Implementasikan autentikasi ber-MFA, penyimpanan token sesi terenkripsi di Android Keystore (`flutter_secure_storage` tanpa plaintext `SharedPreferences`), kunci biometrik lokal, dan penanganan *Offline/Reconnecting Banner*
+- [x] 3.3 Implementasikan layar Executive Security Posture, daftar & metrik kesehatan server (CPU, RAM, Disk, status aktif/offline), detail temuan + panduan AI Copilot v1, dan aksi cepat triage dengan `Skeletonizer` shimmer, Pull-to-Refresh, Haptic Feedback halus, serta Optimistic Badge Clearing
+- [x] 3.4 Integrasikan penanganan push notification FCM (foreground/background/deep-link ke insiden) dan audit seluruh layar/dependensi untuk memastikan nol modul scanner lokal serta nol alur/tautan checkout langganan web (patuh Google Play Billing & Dual-Use Policy)
 
 ## 4. Verifikasi Build, Kepatuhan UX/Play Store, & Dokumentasi Handoff
 
-- [ ] 4.1 Jalankan verifikasi `npm run build` (menghasilkan `frontend/dist` beserta pengujian unit/komponen rollback Optimistic UI) di `frontend/`, `flutter analyze` & `flutter test` (beserta verifikasi konfigurasi build `.aab` `--obfuscate --split-debug-info` < 25 MB) di `mobile/`, dan `cargo test` di `backend/`
-- [ ] 4.2 Perbarui Bagian 3 (AI Changelog) dan Bagian 4 (Next Steps) pada `docs/AI_HANDOFF.md`
+- [x] 4.1 Jalankan verifikasi `npm run build` (menghasilkan `frontend/dist` beserta pengujian unit/komponen rollback Optimistic UI) di `frontend/`, `flutter analyze` & `flutter test` (beserta verifikasi konfigurasi build `.aab` `--obfuscate --split-debug-info` < 25 MB) di `mobile/`, dan `cargo test` di `backend/`
+- [x] 4.2 Perbarui Bagian 3 (AI Changelog) dan Bagian 4 (Next Steps) pada `docs/AI_HANDOFF.md`

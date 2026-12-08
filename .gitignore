@@ -7,6 +7,14 @@
 /frontend/node_modules/
 /frontend/dist/
 
+# Flutter build & debug symbol artifacts
+/mobile/build/
+/mobile/.dart_tool/
+/mobile/.flutter-plugins*
+/mobile/debug-info/
+/mobile/android/.gradle/
+/mobile/android/local.properties
+
 # Local environment secrets (never commit credentials)
 .env
 .env.*
