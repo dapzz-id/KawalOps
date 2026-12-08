@@ -5,8 +5,8 @@ use axum::{
 
 use crate::{
     app::http::controllers::{
-        asset_controller, auth_controller, billing_controller, finding_controller,
-        health_controller, notification_controller, team_controller,
+        asset_controller, auth_controller, billing_controller, copilot_controller,
+        finding_controller, health_controller, notification_controller, team_controller,
     },
     bootstrap::app_state::AppState,
 };
@@ -97,6 +97,10 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/v1/findings/:id/status",
             axum::routing::patch(finding_controller::triage),
+        )
+        .route(
+            "/api/v1/findings/:id/copilot",
+            get(copilot_controller::get_saved).post(copilot_controller::generate),
         )
         .route("/api/v1/dashboard/kpi", get(finding_controller::dashboard))
         .route(

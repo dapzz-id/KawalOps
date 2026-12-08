@@ -15,6 +15,7 @@ use crate::app::{
     services::{
         auth_service::AuthService,
         belibayar_client::{BeliBayarClient, BeliBayarHttpClient},
+        copilot_service::{GeminiFlashClient, LlmClient},
         mfa_service::MfaService,
         notification_service::NotificationService,
         r2_presign_service::{R2PresignError, R2PresignService},
@@ -30,6 +31,7 @@ pub struct AppState {
     pub db_pool: Option<PgPool>,
     pub r2_presign: Arc<R2PresignService>,
     pub belibayar_client: Arc<dyn BeliBayarClient>,
+    pub llm_client: Arc<dyn LlmClient>,
     pub auth: Option<AuthService>,
     pub mfa: Option<MfaService>,
     pub auth_rate_limit: RateLimiter,
@@ -41,12 +43,15 @@ impl AppState {
         let r2_presign = R2PresignService::new(config.storage_r2.clone())?;
         let belibayar_client = BeliBayarHttpClient::new(config.belibayar.clone())
             .map_err(|err| R2PresignError::InvalidEndpoint(err.to_string()))?;
+        let llm_client = GeminiFlashClient::new(config.ai.clone())
+            .map_err(|err| R2PresignError::InvalidEndpoint(err.to_string()))?;
         Ok(Self {
             agent_auth: None,
             config: Arc::new(config),
             db_pool,
             r2_presign: Arc::new(r2_presign),
             belibayar_client: Arc::new(belibayar_client),
+            llm_client: Arc::new(llm_client),
             auth: None,
             mfa: None,
             auth_rate_limit: RateLimiter::default(),
@@ -62,6 +67,11 @@ impl AppState {
 
     pub fn with_belibayar_client(mut self, client: Arc<dyn BeliBayarClient>) -> Self {
         self.belibayar_client = client;
+        self
+    }
+
+    pub fn with_llm_client(mut self, client: Arc<dyn LlmClient>) -> Self {
+        self.llm_client = client;
         self
     }
 

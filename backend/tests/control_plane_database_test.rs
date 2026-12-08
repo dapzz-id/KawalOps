@@ -755,5 +755,47 @@ async fn billing_tables_enforce_tenant_rls_and_agent_enrollment_quota() {
             .await
             .unwrap();
     assert_eq!((inv_cnt, sub_cnt, wh_cnt, usage_cnt), (0, 0, 0, 0));
+
+    // Also confirm `tenant_ai_usage_logs` strictly isolates Copilot usage & guidance under RLS
     tx_b.rollback().await.unwrap();
+    let mut tx_a2 = begin_tenant_rls_transaction(&pool, tenant_a).await.unwrap();
+    let asset_a_id: Uuid = sqlx::query_scalar("SELECT id FROM assets LIMIT 1")
+        .fetch_one(&mut *tx_a2)
+        .await
+        .unwrap();
+    let finding_a_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO findings (tenant_id, asset_id, title, source_severity, exposure, contextual_risk_score, severity, fingerprint)
+         VALUES ($1, $2, 'RLS AI test', 'high', 'internal_only', 7.5, 'high', 'cis:ssh-permit-root-login') RETURNING id",
+    )
+    .bind(tenant_a)
+    .bind(asset_a_id)
+    .fetch_one(&mut *tx_a2)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO tenant_ai_usage_logs (
+            tenant_id, finding_id, requested_by_user_id, locale, cache_key,
+            cache_hit, quota_charged, period_month, provider, model_name, guidance
+         ) VALUES (
+            $1, $2, $3, 'id', 'rls-cache-key',
+            false, true, date_trunc('month', now())::date, 'gemini', 'gemini-2.5-flash', '{\"summary\":\"test\"}'::jsonb
+         )",
+    )
+    .bind(tenant_a)
+    .bind(finding_a_id)
+    .bind(user_a)
+    .execute(&mut *tx_a2)
+    .await
+    .unwrap();
+    tx_a2.commit().await.unwrap();
+
+    let mut tx_b2 = begin_tenant_rls_transaction(&pool, tenant_b).await.unwrap();
+    let leaked_ai_logs: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM tenant_ai_usage_logs WHERE finding_id = $1")
+            .bind(finding_a_id)
+            .fetch_one(&mut *tx_b2)
+            .await
+            .unwrap();
+    assert_eq!(leaked_ai_logs, 0);
+    tx_b2.rollback().await.unwrap();
 }
