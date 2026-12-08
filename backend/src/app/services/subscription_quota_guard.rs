@@ -359,6 +359,68 @@ impl SubscriptionQuotaGuard {
         Ok(())
     }
 
+    pub fn tier_priority_for_plan(effective_status: &str, plan_code: Option<&str>) -> i32 {
+        if effective_status == "trial" {
+            return 5;
+        }
+        match plan_code {
+            Some("ultra") => 100,
+            Some("pro") => 80,
+            Some("plus") => 60,
+            Some("standar") => 40,
+            Some("lite") => 20,
+            _ => 10,
+        }
+    }
+
+    /// Checks and reserves 1 external scan slot inside the tenant transaction,
+    /// enforcing the lifetime max of 2 external scans on Trial (lowest priority = 5)
+    /// and returning package-tier scanner queue priority.
+    pub async fn enforce_and_consume_external_scan_quota(
+        tx: &mut Transaction<'_, Postgres>,
+        tenant_id: Uuid,
+    ) -> Result<i32, ApiError> {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 42))")
+            .bind(tenant_id.to_string())
+            .execute(&mut **tx)
+            .await?;
+
+        let entitlement = Self::ensure_writable(tx, tenant_id).await?;
+        let period_month = current_utc_month_start();
+
+        if entitlement.effective_status == "trial" {
+            let total_used: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(SUM(external_scans_used), 0)::bigint FROM tenant_usage_counters",
+            )
+            .fetch_one(&mut **tx)
+            .await?;
+
+            if total_used >= 2 {
+                return Err(ApiError::payment_required(
+                    "quota_exceeded",
+                    "14-Day Free Trial allows at most 2 external scans total (used: 2). Upgrade plan to run continuous domain/API scans.",
+                ));
+            }
+        }
+
+        sqlx::query(
+            "INSERT INTO tenant_usage_counters (tenant_id, period_month, external_scans_used, updated_at)
+             VALUES ($1, $2, 1, now())
+             ON CONFLICT (tenant_id, period_month) DO UPDATE SET
+                 external_scans_used = tenant_usage_counters.external_scans_used + 1,
+                 updated_at = now()",
+        )
+        .bind(tenant_id)
+        .bind(period_month)
+        .execute(&mut **tx)
+        .await?;
+
+        Ok(Self::tier_priority_for_plan(
+            &entitlement.effective_status,
+            entitlement.plan_code.as_deref(),
+        ))
+    }
+
     /// Checks and atomically reserves 1 AI Copilot query slot for the tenant's active billing month
     /// (or lifetime trial cap of 5 queries). Ready for direct reuse by Change `05-ai-copilot-v1`.
     pub async fn enforce_and_consume_ai_query(

@@ -3,6 +3,7 @@ pub mod asset_controller;
 pub mod auth_controller;
 pub mod billing_controller;
 pub mod copilot_controller;
+pub mod external_scan_controller;
 pub mod finding_controller;
 pub mod health_controller;
 pub mod mobile_device_controller;

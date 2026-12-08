@@ -958,3 +958,272 @@ async fn mobile_devices_fcm_triggers_severity_grouping_and_auto_revoke() {
     assert!(stale_revoked);
     tx_chk.rollback().await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires migrated PostgreSQL and KAWALOPS_TEST_DATABASE_URL"]
+async fn external_scanner_rls_priority_concurrency_and_correlation_engine() {
+    use kawalops_backend::app::{
+        jobs::worker::JobQueueWorker,
+        models::job::JobQueueKind,
+        services::{
+            correlation_engine_service::CorrelationEngineService,
+            external_scanner_service::ExternalFindingCandidate,
+            finding_risk::Severity,
+        },
+    };
+    use serde_json::json;
+
+    let pool = app_pool().await;
+    let tenant_a = Uuid::new_v4();
+    let tenant_b = Uuid::new_v4();
+
+    let mut tx_b = begin_tenant_rls_transaction(&pool, tenant_b).await.unwrap();
+    insert_tenant(&mut tx_b, tenant_b).await;
+    tx_b.commit().await.unwrap();
+
+    let mut tx = begin_tenant_rls_transaction(&pool, tenant_a).await.unwrap();
+    insert_tenant(&mut tx, tenant_a).await;
+
+    let server_asset_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO assets (tenant_id, name, identifier, asset_type, environment, status)
+         VALUES ($1, 'Prod Edge Node', 'edge.example.id', 'server', 'Production', 'active')
+         RETURNING id",
+    )
+    .bind(tenant_a)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+
+    let agent_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO server_agents (tenant_id, asset_id) VALUES ($1, $2) RETURNING id",
+    )
+    .bind(tenant_a)
+    .bind(server_asset_id)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO sbom_snapshots (tenant_id, agent_id, inventory_hash, packages)
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(tenant_a)
+    .bind(agent_id)
+    .bind([7_u8; 32].as_slice())
+    .bind(json!([
+        { "key": { "ecosystem": "deb", "name": "nginx" }, "version": "1.24.0", "active": true },
+        { "key": { "ecosystem": "deb", "name": "redis-server" }, "version": "7.0.0", "active": false }
+    ]))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+
+    let domain_asset_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO assets (tenant_id, name, identifier, asset_type, environment, verification_status)
+         VALUES ($1, 'Edge Domain', 'https://edge.example.id', 'domain', 'Production', 'verified')
+         RETURNING id",
+    )
+    .bind(tenant_a)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO asset_verifications
+            (tenant_id, asset_id, method, challenge_token, dns_record_name, http_probe_path, status, expires_at, verified_at)
+         VALUES ($1, $2, 'dns_txt', 'tok-a', '_kawalops-verify.edge.example.id', 'https://edge.example.id/.well-known/kawalops-verify.txt', 'verified', now() + interval '1 day', now())",
+    )
+    .bind(tenant_a)
+    .bind(domain_asset_id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+
+    let schema_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO api_scan_schemas
+            (tenant_id, asset_id, schema_type, object_key, file_size_bytes, sha256_digest)
+         VALUES ($1, $2, 'openapi', $3, 128, $4)
+         RETURNING id",
+    )
+    .bind(tenant_a)
+    .bind(domain_asset_id)
+    .bind(format!("{tenant_a}/schemas/openapi.json"))
+    .bind("a".repeat(64))
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+
+    let run_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO external_scan_runs
+            (tenant_id, asset_id, schema_id, trigger_mode, scan_scope, stage, status, tier_priority)
+         VALUES ($1, $2, $3, 'on_demand', 'full', 'queued', 'pending', 80)
+         RETURNING id",
+    )
+    .bind(tenant_a)
+    .bind(domain_asset_id)
+    .bind(schema_id)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+
+    // Verify CorrelationEngineService boosts matched active SBOM service (`nginx`) to `public_and_active_confirmed`
+    // (`5.0 + 1.0 Prod + 1.5 = 7.5 High`) vs unmatched (`5.0 + 1.0 Prod + 0.5 = 6.5 Medium`)
+    let candidates = vec![
+        ExternalFindingCandidate {
+            title: "Missing HSTS on nginx edge".to_string(),
+            fingerprint: "ext:http:missing-hsts:edge.example.id".to_string(),
+            base_cvss: Some(5.0),
+            source_severity: Severity::Medium,
+            description: "HSTS missing".to_string(),
+            matched_service: Some("nginx".to_string()),
+            matched_port: Some(443),
+            evidence_summary: "Server: nginx/1.24.0".to_string(),
+        },
+        ExternalFindingCandidate {
+            title: "Missing SPF TXT".to_string(),
+            fingerprint: "ext:dns:missing-spf:edge.example.id".to_string(),
+            base_cvss: Some(5.0),
+            source_severity: Severity::Medium,
+            description: "SPF missing".to_string(),
+            matched_service: None,
+            matched_port: None,
+            evidence_summary: "No v=spf1".to_string(),
+        },
+    ];
+
+    let summary_first = CorrelationEngineService::correlate_and_persist(
+        &mut tx,
+        domain_asset_id,
+        "https://edge.example.id",
+        None,
+        &candidates,
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary_first.created_count, 2);
+    assert_eq!(summary_first.correlated_findings, 1);
+
+    let (nginx_exp, nginx_score, dns_exp, dns_score): (String, f64, String, f64) = sqlx::query_as(
+        "SELECT
+            (SELECT exposure FROM findings WHERE asset_id = $1 AND fingerprint = 'ext:http:missing-hsts:edge.example.id'),
+            (SELECT contextual_risk_score::float8 FROM findings WHERE asset_id = $1 AND fingerprint = 'ext:http:missing-hsts:edge.example.id'),
+            (SELECT exposure FROM findings WHERE asset_id = $1 AND fingerprint = 'ext:dns:missing-spf:edge.example.id'),
+            (SELECT contextual_risk_score::float8 FROM findings WHERE asset_id = $1 AND fingerprint = 'ext:dns:missing-spf:edge.example.id')",
+    )
+    .bind(domain_asset_id)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(nginx_exp, "public_and_active_confirmed");
+    assert!((nginx_score - 7.5).abs() < 1e-6);
+    assert_eq!(dns_exp, "public_exposed");
+    assert!((dns_score - 6.5).abs() < 1e-6);
+
+    // Repeat scan deduplicates without creating duplicate finding tickets
+    let summary_repeat = CorrelationEngineService::correlate_and_persist(
+        &mut tx,
+        domain_asset_id,
+        "https://edge.example.id",
+        None,
+        &candidates,
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary_repeat.created_count, 0);
+    assert_eq!(summary_repeat.updated_count, 2);
+
+    // Priority queue: Trial (priority 5) enqueued first, Pro (priority 80) second -> Pro peeked first
+    let trial_job_id = JobQueueWorker::enqueue_with_priority_in_tx(
+        &mut tx,
+        JobQueueKind::Scanner,
+        "external_scan",
+        Some(tenant_a),
+        json!({ "scan_run_id": Uuid::new_v4(), "asset_id": domain_asset_id }),
+        5,
+        1,
+    )
+    .await
+    .unwrap();
+    let pro_job_id = JobQueueWorker::enqueue_with_priority_in_tx(
+        &mut tx,
+        JobQueueKind::Scanner,
+        "external_scan",
+        Some(tenant_a),
+        json!({ "scan_run_id": run_id, "asset_id": domain_asset_id }),
+        80,
+        1,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    // RLS check from tenant B sees zero rows on all Change 07 tables
+    let mut tx_b_chk = begin_tenant_rls_transaction(&pool, tenant_b).await.unwrap();
+    let (v_cnt, s_cnt, r_cnt): (i64, i64, i64) = sqlx::query_as(
+        "SELECT
+            (SELECT count(*) FROM asset_verifications),
+            (SELECT count(*) FROM api_scan_schemas),
+            (SELECT count(*) FROM external_scan_runs)",
+    )
+    .fetch_one(&mut *tx_b_chk)
+    .await
+    .unwrap();
+    assert_eq!((v_cnt, s_cnt, r_cnt), (0, 0, 0));
+    tx_b_chk.rollback().await.unwrap();
+
+    let (peeked_job, _): (Uuid, Uuid) =
+        sqlx::query_as("SELECT job_id, tenant_id FROM peek_next_scanner_job()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(peeked_job, pro_job_id, "Pro tier job (80) must preempt Trial job (5)");
+
+    // Enforce `concurrency = 1`: locking Pro job prevents concurrent execution of Trial job
+    let mut tx_claim = begin_tenant_rls_transaction(&pool, tenant_a).await.unwrap();
+    sqlx::query(
+        "UPDATE jobs SET status = 'running', locked_at = now() - interval '20 minutes', locked_by = 'w1' WHERE id = $1",
+    )
+    .bind(pro_job_id)
+    .execute(&mut *tx_claim)
+    .await
+    .unwrap();
+    tx_claim.commit().await.unwrap();
+
+    let mut tx_race = begin_tenant_rls_transaction(&pool, tenant_a).await.unwrap();
+    let concurrent_err = sqlx::query("UPDATE jobs SET status = 'running' WHERE id = $1")
+        .bind(trial_job_id)
+        .execute(&mut *tx_race)
+        .await
+        .expect_err("idx_jobs_single_active_scanner must block second active scanner job");
+    assert_eq!(
+        concurrent_err.as_database_error().unwrap().code().as_deref(),
+        Some("23505")
+    );
+    tx_race.rollback().await.unwrap();
+
+    // Stale reaper cleans up timed-out Pro lock, freeing `peek_next_scanner_job()` for Trial job
+    let reaped: Vec<(Uuid, Option<Uuid>, Option<Uuid>)> =
+        sqlx::query_as("SELECT job_id, tenant_id, scan_run_id FROM reap_stale_scanner_jobs(660)")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(reaped.len(), 1);
+    assert_eq!(reaped[0].0, pro_job_id);
+    assert_eq!(reaped[0].2, Some(run_id));
+
+    let (next_after_reap, _): (Uuid, Uuid) =
+        sqlx::query_as("SELECT job_id, tenant_id FROM peek_next_scanner_job()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(next_after_reap, trial_job_id);
+
+    // Leave global scanner queue clean for subsequent test binaries
+    let mut tx_done = begin_tenant_rls_transaction(&pool, tenant_a).await.unwrap();
+    sqlx::query("UPDATE jobs SET status = 'completed' WHERE id = $1")
+        .bind(trial_job_id)
+        .execute(&mut *tx_done)
+        .await
+        .unwrap();
+    tx_done.commit().await.unwrap();
+}

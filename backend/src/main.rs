@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use kawalops_backend::app::jobs::scanner_worker::ScannerWorker;
 use kawalops_backend::app::services::notification_service::NotificationService;
 use kawalops_backend::bootstrap::{
     app_state::AppState,
@@ -11,10 +12,21 @@ use kawalops_backend::config::{app::control_plane_key, Config};
 use tokio::net::TcpListener;
 use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
+use uuid::Uuid;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = dotenvy::dotenv();
+
+    let args: Vec<String> = std::env::args().collect();
+    let cli_job_id = args
+        .windows(2)
+        .find(|w| w[0] == "--run-scanner-job")
+        .and_then(|w| Uuid::parse_str(&w[1]).ok());
+    let cli_tenant_id = args
+        .windows(2)
+        .find(|w| w[0] == "--tenant-id")
+        .and_then(|w| Uuid::parse_str(&w[1]).ok());
 
     let config = Config::from_env()?;
     let signing_key = control_plane_key("CONTROL_PLANE_JWT_KEY")?;
@@ -30,6 +42,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .with(tracing_subscriber::fmt::layer().compact())
         .init();
+
+    if let (Some(job_id), Some(tenant_id)) = (cli_job_id, cli_tenant_id) {
+        let db_pool = connect_lazy_pool(&config.database)?;
+        let state = AppState::new(config, Some(db_pool.clone()))?
+            .with_control_plane(&signing_key, &encryption_key);
+        let deps = state.scanner_worker_deps(db_pool, format!("systemd-scanner-{job_id}"));
+        ScannerWorker::execute_job_by_id(&deps, tenant_id, job_id).await?;
+        return Ok(());
+    }
 
     run_migrations_if_configured(&config.database).await?;
 

@@ -6,8 +6,8 @@ use axum::{
 use crate::{
     app::http::controllers::{
         asset_controller, auth_controller, billing_controller, copilot_controller,
-        finding_controller, health_controller, mobile_device_controller, notification_controller,
-        team_controller,
+        external_scan_controller, finding_controller, health_controller, mobile_device_controller,
+        notification_controller, team_controller,
     },
     bootstrap::app_state::AppState,
 };
@@ -105,6 +105,30 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/v1/assets/:id/telemetry",
             get(asset_controller::telemetry),
+        )
+        .route(
+            "/api/v1/assets/:id/verify/challenge",
+            post(external_scan_controller::verify_challenge),
+        )
+        .route(
+            "/api/v1/assets/:id/verify/confirm",
+            post(external_scan_controller::verify_confirm),
+        )
+        .route(
+            "/api/v1/external-scans/schemas/presign",
+            post(external_scan_controller::presign_schema_upload),
+        )
+        .route(
+            "/api/v1/external-scans/schemas",
+            post(external_scan_controller::register_schema),
+        )
+        .route(
+            "/api/v1/external-scans",
+            get(external_scan_controller::list_scans).post(external_scan_controller::create_scan),
+        )
+        .route(
+            "/api/v1/external-scans/:id",
+            get(external_scan_controller::get_scan),
         )
         .route("/api/v1/findings", get(finding_controller::list))
         .route("/api/v1/findings/:id", get(finding_controller::detail))

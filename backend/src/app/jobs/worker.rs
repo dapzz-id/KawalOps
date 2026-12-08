@@ -23,7 +23,7 @@ WITH next_job AS (
                 AND active_scan.status = 'running'
           )
       )
-    ORDER BY j.available_at ASC, j.created_at ASC
+    ORDER BY j.priority DESC, j.available_at ASC, j.created_at ASC
     LIMIT 1
     FOR UPDATE SKIP LOCKED
 )
@@ -42,6 +42,7 @@ RETURNING
     target.tenant_id,
     target.payload,
     target.status,
+    target.priority,
     target.attempts,
     target.max_attempts,
     target.available_at,
@@ -67,6 +68,34 @@ impl JobQueueWorker {
         }
     }
 
+    pub async fn enqueue_with_priority_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        queue: JobQueueKind,
+        job_type: &str,
+        tenant_id: Option<Uuid>,
+        payload: serde_json::Value,
+        priority: i32,
+        max_attempts: i32,
+    ) -> Result<Uuid, sqlx::Error> {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            r#"
+            INSERT INTO jobs (id, queue_name, job_type, tenant_id, payload, status, priority, attempts, max_attempts)
+            VALUES ($1, $2, $3, $4, $5, 'pending', $6, 0, $7)
+            "#,
+        )
+        .bind(id)
+        .bind(queue.as_str())
+        .bind(job_type)
+        .bind(tenant_id)
+        .bind(payload)
+        .bind(priority)
+        .bind(max_attempts.max(1))
+        .execute(&mut **tx)
+        .await?;
+        Ok(id)
+    }
+
     /// Enqueues a new background job inside PostgreSQL without requiring Redis or RabbitMQ.
     pub async fn enqueue(
         pool: &PgPool,
@@ -76,24 +105,19 @@ impl JobQueueWorker {
         payload: serde_json::Value,
         max_attempts: i32,
     ) -> Result<Uuid, sqlx::Error> {
-        let id = Uuid::new_v4();
         let mut tx = match tenant_id {
             Some(tenant_id) => begin_tenant_rls_transaction(pool, tenant_id).await?,
             None => pool.begin().await?,
         };
-        sqlx::query(
-            r#"
-            INSERT INTO jobs (id, queue_name, job_type, tenant_id, payload, status, attempts, max_attempts)
-            VALUES ($1, $2, $3, $4, $5, 'pending', 0, $6)
-            "#,
+        let id = Self::enqueue_with_priority_in_tx(
+            &mut tx,
+            queue,
+            job_type,
+            tenant_id,
+            payload,
+            10,
+            max_attempts,
         )
-        .bind(id)
-        .bind(queue.as_str())
-        .bind(job_type)
-        .bind(tenant_id)
-        .bind(payload)
-        .bind(max_attempts.max(1))
-        .execute(&mut *tx)
         .await?;
         tx.commit().await?;
 

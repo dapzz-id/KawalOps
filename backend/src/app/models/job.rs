@@ -31,6 +31,7 @@ pub struct JobRecord {
     pub tenant_id: Option<Uuid>,
     pub payload: serde_json::Value,
     pub status: String,
+    pub priority: i32,
     pub attempts: i32,
     pub max_attempts: i32,
     pub available_at: DateTime<Utc>,

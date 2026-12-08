@@ -2598,3 +2598,410 @@ async fn mobile_devices_auth_me_and_server_telemetry_endpoints() {
     assert!(revoked);
     tx_chk.rollback().await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires migrated PostgreSQL and KAWALOPS_TEST_DATABASE_URL"]
+async fn external_scanner_verification_ssrf_r2_dast_and_trial_quota() {
+    use chrono::Utc;
+    use kawalops_backend::app::{
+        http::middleware::tenant_rls::begin_tenant_rls_transaction,
+        jobs::scanner_worker::ScannerWorker,
+        services::{
+            api_dast_service::MockR2SchemaFetcher,
+            external_scanner_service::{
+                MockNetworkTlsProbe, PortBannerResult, TlsInspectionResult,
+            },
+            ssrf_guard_service::{
+                HttpProbeResponse, MockDnsResolver, MockHttpScannerFetcher,
+            },
+        },
+    };
+    use kawalops_backend::bootstrap::database::connect_lazy_pool;
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+    use std::{net::IpAddr, sync::Arc};
+
+    async fn authed(
+        app: &axum::Router,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder()
+            .uri(path)
+            .method(method)
+            .header("content-type", "application/json");
+        if let Some(t) = token {
+            builder = builder.header("authorization", format!("Bearer {t}"));
+        }
+        let raw = body.map(|v| v.to_string()).unwrap_or_default();
+        let resp = app
+            .clone()
+            .oneshot(builder.body(Body::from(raw)).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    async fn register_and_mfa(app: &axum::Router, email: &str, org: &str, slug: &str) -> String {
+        let (_, reg) = authed(
+            app,
+            "POST",
+            "/api/v1/auth/register",
+            None,
+            Some(json!({
+                "email": email,
+                "password": "scanner test password 123",
+                "organization_name": org,
+                "organization_slug": slug
+            })),
+        )
+        .await;
+        let challenge = reg["data"]["token"].as_str().unwrap().to_string();
+        let (_, setup) = authed(app, "POST", "/api/v1/auth/mfa/setup", Some(&challenge), None).await;
+        let secret = data_encoding::BASE32_NOPAD
+            .decode(setup["data"]["totp_secret"].as_str().unwrap().as_bytes())
+            .unwrap();
+        let totp = {
+            use hmac::{Hmac, Mac};
+            let mut mac = Hmac::<sha1::Sha1>::new_from_slice(&secret).unwrap();
+            mac.update(&(Utc::now().timestamp() as u64 / 30).to_be_bytes());
+            let d = mac.finalize().into_bytes();
+            let i = (d[19] & 15) as usize;
+            let v = u32::from_be_bytes(d[i..i + 4].try_into().unwrap()) & 0x7fff_ffff;
+            format!("{:06}", v % 1_000_000)
+        };
+        let (_, ver) = authed(
+            app,
+            "POST",
+            "/api/v1/auth/mfa/verify",
+            Some(&challenge),
+            Some(json!({ "code": totp })),
+        )
+        .await;
+        ver["data"]["token"].as_str().unwrap().to_string()
+    }
+
+    let mut config = sample_test_config();
+    config.database.url = std::env::var("KAWALOPS_TEST_DATABASE_URL").unwrap();
+    let pool = connect_lazy_pool(&config.database).unwrap();
+
+    let dns = Arc::new(MockDnsResolver::new());
+    dns.set_ips("portal.example.id", vec!["93.184.216.34".parse::<IpAddr>().unwrap()]);
+    dns.set_txt("portal.example.id", vec![]);
+    dns.set_txt("_dmarc.portal.example.id", vec![]);
+    dns.set_ips("rebind.example.id", vec!["93.184.216.34".parse::<IpAddr>().unwrap()]);
+
+    let net = Arc::new(MockNetworkTlsProbe::new());
+    net.set_open_ports(
+        "93.184.216.34",
+        vec![PortBannerResult {
+            port: 443,
+            service_hint: Some("nginx".to_string()),
+            banner: Some("nginx/1.24.0".to_string()),
+        }],
+    );
+    net.set_tls(
+        "portal.example.id",
+        TlsInspectionResult {
+            protocol_version: "TLSv1_2".to_string(),
+            chain_trusted: true,
+            subject: Some("CN=portal.example.id".to_string()),
+            not_after_unix: Some(1_600_000_000),
+            expired: true,
+            days_remaining: Some(-10),
+        },
+    );
+
+    let http = Arc::new(MockHttpScannerFetcher::new());
+    http.set_url_response(
+        "https://portal.example.id/",
+        HttpProbeResponse {
+            status_code: 200,
+            final_url: "https://portal.example.id/".to_string(),
+            headers: vec![("server".to_string(), "nginx/1.24.0".to_string())],
+            body: "<html><body>OK</body></html>".to_string(),
+        },
+    );
+    http.set_url_response(
+        "https://portal.example.id/.env",
+        HttpProbeResponse {
+            status_code: 200,
+            final_url: "https://portal.example.id/.env".to_string(),
+            headers: vec![],
+            body: "APP_KEY=base64:secretkey123456\nDB_PASSWORD=topSecretPass999".to_string(),
+        },
+    );
+    http.set_url_response(
+        "https://portal.example.id/api/v1/users",
+        HttpProbeResponse {
+            status_code: 200,
+            final_url: "https://portal.example.id/api/v1/users".to_string(),
+            headers: vec![],
+            body: r#"[{"id":1,"email":"admin@portal.example.id"}]"#.to_string(),
+        },
+    );
+
+    let r2_mock = Arc::new(MockR2SchemaFetcher::new());
+
+    let state = AppState::new(config, Some(pool.clone()))
+        .unwrap()
+        .with_control_plane(&[11; 32], &[12; 32])
+        .with_dns_resolver(dns.clone())
+        .with_scanner_http_fetcher(http.clone())
+        .with_network_tls_probe(net.clone())
+        .with_r2_schema_fetcher(r2_mock.clone());
+    let auth = state.auth.clone().unwrap();
+    let deps = state.scanner_worker_deps(pool.clone(), "test-scanner-1");
+    let app = build_router(state);
+
+    let suffix = Uuid::new_v4();
+    let token = register_and_mfa(
+        &app,
+        &format!("scan-{suffix}@kawalops.test"),
+        "PT Uji Scan",
+        &format!("uji-scan-{}", &suffix.to_string()[..8]),
+    )
+    .await;
+    let claims = auth.verify(&token).unwrap();
+
+    // Create 2 Trial-compliant external assets (`1 domain` + `1 api_endpoint`)
+    let (st_p, portal_res) = authed(
+        &app,
+        "POST",
+        "/api/v1/assets",
+        Some(&token),
+        Some(json!({
+            "asset_type": "domain",
+            "name": "Portal Prod",
+            "identifier": "https://portal.example.id",
+            "environment": "Production"
+        })),
+    )
+    .await;
+    assert_eq!(st_p, StatusCode::OK, "{portal_res}");
+    let portal_id: Uuid = portal_res["data"]["id"].as_str().unwrap().parse().unwrap();
+
+    let (st_r, rebind_res) = authed(
+        &app,
+        "POST",
+        "/api/v1/assets",
+        Some(&token),
+        Some(json!({
+            "asset_type": "api_endpoint",
+            "name": "SSRF Rebind API",
+            "identifier": "https://rebind.example.id",
+            "environment": "Production"
+        })),
+    )
+    .await;
+    assert_eq!(st_r, StatusCode::OK, "{rebind_res}");
+    let rebind_id: Uuid = rebind_res["data"]["id"].as_str().unwrap().parse().unwrap();
+
+    // 1. Unverified scan rejected with 403 and persisted to audit_logs
+    let (st_unv, err_unv) = authed(
+        &app,
+        "POST",
+        "/api/v1/external-scans",
+        Some(&token),
+        Some(json!({ "asset_id": portal_id, "scan_scope": "network_tls_http" })),
+    )
+    .await;
+    assert_eq!(st_unv, StatusCode::FORBIDDEN, "{err_unv}");
+
+    // 2. Verify `portal.example.id` via DNS TXT challenge -> confirm
+    let (st_ch, ch_res) = authed(
+        &app,
+        "POST",
+        &format!("/api/v1/assets/{portal_id}/verify/challenge"),
+        Some(&token),
+        Some(json!({ "method": "dns_txt" })),
+    )
+    .await;
+    assert_eq!(st_ch, StatusCode::OK, "{ch_res}");
+    let dns_name = ch_res["data"]["dns_record_name"].as_str().unwrap().to_string();
+    let challenge_tok = ch_res["data"]["challenge_token"].as_str().unwrap().to_string();
+    let verif_id: Uuid = ch_res["data"]["id"].as_str().unwrap().parse().unwrap();
+    dns.set_txt(&dns_name, vec![challenge_tok]);
+
+    let (st_conf, conf_res) = authed(
+        &app,
+        "POST",
+        &format!("/api/v1/assets/{portal_id}/verify/confirm"),
+        Some(&token),
+        Some(json!({ "verification_id": verif_id })),
+    )
+    .await;
+    assert_eq!(st_conf, StatusCode::OK, "{conf_res}");
+    assert_eq!(conf_res["data"]["status"], "verified");
+
+    // 3. Verify `rebind.example.id` via HTTP file probe, then simulate DNS rebinding to metadata IP
+    let (st_hch, hch_res) = authed(
+        &app,
+        "POST",
+        &format!("/api/v1/assets/{rebind_id}/verify/challenge"),
+        Some(&token),
+        Some(json!({ "method": "http_file" })),
+    )
+    .await;
+    assert_eq!(st_hch, StatusCode::OK, "{hch_res}");
+    let http_probe_url = hch_res["data"]["http_probe_path"].as_str().unwrap().to_string();
+    let http_tok = hch_res["data"]["challenge_token"].as_str().unwrap().to_string();
+    let http_verif_id: Uuid = hch_res["data"]["id"].as_str().unwrap().parse().unwrap();
+    http.set_url_response(
+        &http_probe_url,
+        HttpProbeResponse {
+            status_code: 200,
+            final_url: http_probe_url.clone(),
+            headers: vec![],
+            body: http_tok,
+        },
+    );
+    let (st_hconf, hconf_res) = authed(
+        &app,
+        "POST",
+        &format!("/api/v1/assets/{rebind_id}/verify/confirm"),
+        Some(&token),
+        Some(json!({ "verification_id": http_verif_id })),
+    )
+    .await;
+    assert_eq!(st_hconf, StatusCode::OK, "{hconf_res}");
+    assert_eq!(hconf_res["data"]["status"], "verified");
+
+    // Attacker now rebinds DNS to include cloud metadata IP 169.254.169.254
+    dns.set_ips(
+        "rebind.example.id",
+        vec!["93.184.216.34".parse::<IpAddr>().unwrap(), "169.254.169.254".parse::<IpAddr>().unwrap()],
+    );
+    let (st_ssrf, ssrf_res) = authed(
+        &app,
+        "POST",
+        "/api/v1/external-scans",
+        Some(&token),
+        Some(json!({ "asset_id": rebind_id })),
+    )
+    .await;
+    assert_eq!(st_ssrf, StatusCode::BAD_REQUEST, "{ssrf_res}");
+
+    // 4. R2 OpenAPI YAML presign + schema registration + MockR2 upload
+    let yaml_bytes = b"openapi: 3.0.3\nservers:\n  - url: https://portal.example.id\npaths:\n  /api/v1/users:\n    get:\n      summary: Users\n";
+    let sha = {
+        let d = Sha256::digest(yaml_bytes);
+        d.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    let (st_pre, pre_res) = authed(
+        &app,
+        "POST",
+        "/api/v1/external-scans/schemas/presign",
+        Some(&token),
+        Some(json!({
+            "asset_id": portal_id,
+            "schema_type": "openapi",
+            "file_name": "portal-api.yaml",
+            "content_type": "application/yaml",
+            "content_length": yaml_bytes.len()
+        })),
+    )
+    .await;
+    assert_eq!(st_pre, StatusCode::OK, "{pre_res}");
+    let obj_key = pre_res["data"]["object_key"].as_str().unwrap().to_string();
+    r2_mock.insert(&obj_key, yaml_bytes.to_vec());
+
+    let (st_reg, reg_schema) = authed(
+        &app,
+        "POST",
+        "/api/v1/external-scans/schemas",
+        Some(&token),
+        Some(json!({
+            "asset_id": portal_id,
+            "schema_type": "openapi",
+            "object_key": obj_key,
+            "file_size_bytes": yaml_bytes.len(),
+            "sha256_digest": sha,
+            "auth_headers": [["X-Internal-Probe", "1"]]
+        })),
+    )
+    .await;
+    assert_eq!(st_reg, StatusCode::OK, "{reg_schema}");
+    let schema_id: Uuid = reg_schema["data"]["id"].as_str().unwrap().parse().unwrap();
+
+    // 5. Enqueue Scan #1 (`full` + `schema_id`), execute via ScannerWorker, inspect result & findings
+    let (st_s1, s1_res) = authed(
+        &app,
+        "POST",
+        "/api/v1/external-scans",
+        Some(&token),
+        Some(json!({
+            "asset_id": portal_id,
+            "schema_id": schema_id,
+            "scan_scope": "full"
+        })),
+    )
+    .await;
+    assert_eq!(st_s1, StatusCode::OK, "{s1_res}");
+    let run1_id: Uuid = s1_res["data"]["id"].as_str().unwrap().parse().unwrap();
+
+    // Run worker tick twice just in case an earlier queued job exists, verifying run1 completes
+    for _ in 0..5 {
+        let processed = ScannerWorker::tick(&deps).await.unwrap();
+        if processed.is_none() {
+            break;
+        }
+    }
+
+    let (st_get1, get1_res) = authed(
+        &app,
+        "GET",
+        &format!("/api/v1/external-scans/{run1_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st_get1, StatusCode::OK, "{get1_res}");
+    assert_eq!(get1_res["data"]["status"], "completed");
+    assert_eq!(get1_res["data"]["stage"], "completed");
+    assert_eq!(get1_res["data"]["progress_percent"], 100);
+    assert!(get1_res["data"]["findings_created"].as_i64().unwrap() >= 4);
+
+    // 6. Enqueue Scan #2 (Trial max = 2) -> OK, then Scan #3 -> 402 Payment Required (`quota_exceeded`)
+    let (st_s2, s2_res) = authed(
+        &app,
+        "POST",
+        "/api/v1/external-scans",
+        Some(&token),
+        Some(json!({ "asset_id": portal_id, "scan_scope": "network_tls_http" })),
+    )
+    .await;
+    assert_eq!(st_s2, StatusCode::OK, "{s2_res}");
+
+    let (st_s3, s3_res) = authed(
+        &app,
+        "POST",
+        "/api/v1/external-scans",
+        Some(&token),
+        Some(json!({ "asset_id": portal_id, "scan_scope": "network_tls_http" })),
+    )
+    .await;
+    assert_eq!(st_s3, StatusCode::PAYMENT_REQUIRED, "{s3_res}");
+    assert_eq!(s3_res["error"]["code"], "quota_exceeded");
+
+    // Verify `audit_logs` permanently captured blocked unverified + SSRF rejections
+    let mut tx_aud = begin_tenant_rls_transaction(&pool, claims.active_tenant_id)
+        .await
+        .unwrap();
+    let (rej_unv, rej_ssrf): (i64, i64) = sqlx::query_as(
+        "SELECT
+            count(*) FILTER (WHERE action = 'external_scan.rejected_unverified'),
+            count(*) FILTER (WHERE action = 'external_scan.rejected_ssrf')
+         FROM audit_logs",
+    )
+    .fetch_one(&mut *tx_aud)
+    .await
+    .unwrap();
+    assert_eq!(rej_unv, 1);
+    assert_eq!(rej_ssrf, 1);
+    tx_aud.rollback().await.unwrap();
+}

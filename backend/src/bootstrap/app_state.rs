@@ -9,17 +9,22 @@ use crate::app::{
     http::middleware::rate_limiter::RateLimiter,
     jobs::{
         agent_heartbeat_job, belibayar_channel_sync_job, cve_sync_job,
-        metrics_partition_job::MetricsPartitionJob, notification_worker::NotificationWorker,
+        metrics_partition_job::MetricsPartitionJob,
+        notification_worker::NotificationWorker,
+        scanner_worker::{ScannerWorker, ScannerWorkerDeps},
         worker::JobQueueWorker,
     },
     services::{
+        api_dast_service::{HttpR2SchemaFetcher, R2SchemaFetcher},
         auth_service::AuthService,
         belibayar_client::{BeliBayarClient, BeliBayarHttpClient},
         copilot_service::{GeminiFlashClient, LlmClient},
+        external_scanner_service::{NetworkTlsProbe, RustlsNetworkProbe},
         fcm_service::FcmClient,
         mfa_service::MfaService,
         notification_service::NotificationService,
         r2_presign_service::{R2PresignError, R2PresignService},
+        ssrf_guard_service::{DnsResolver, HttpScannerFetcher, SsrfProtectedHttpFetcher, SystemDnsResolver},
     },
 };
 use crate::config::Config;
@@ -34,6 +39,10 @@ pub struct AppState {
     pub belibayar_client: Arc<dyn BeliBayarClient>,
     pub llm_client: Arc<dyn LlmClient>,
     pub fcm_client: Option<Arc<dyn FcmClient>>,
+    pub dns_resolver: Arc<dyn DnsResolver>,
+    pub scanner_http_fetcher: Arc<dyn HttpScannerFetcher>,
+    pub network_tls_probe: Arc<dyn NetworkTlsProbe>,
+    pub r2_schema_fetcher: Arc<dyn R2SchemaFetcher>,
     pub auth: Option<AuthService>,
     pub mfa: Option<MfaService>,
     pub auth_rate_limit: RateLimiter,
@@ -55,6 +64,10 @@ impl AppState {
             belibayar_client: Arc::new(belibayar_client),
             llm_client: Arc::new(llm_client),
             fcm_client: None,
+            dns_resolver: Arc::new(SystemDnsResolver::from_env()),
+            scanner_http_fetcher: Arc::new(SsrfProtectedHttpFetcher),
+            network_tls_probe: Arc::new(RustlsNetworkProbe),
+            r2_schema_fetcher: Arc::new(HttpR2SchemaFetcher::default()),
             auth: None,
             mfa: None,
             auth_rate_limit: RateLimiter::default(),
@@ -83,6 +96,53 @@ impl AppState {
         self
     }
 
+    pub fn with_dns_resolver(mut self, resolver: Arc<dyn DnsResolver>) -> Self {
+        self.dns_resolver = resolver;
+        self
+    }
+
+    pub fn with_scanner_http_fetcher(mut self, fetcher: Arc<dyn HttpScannerFetcher>) -> Self {
+        self.scanner_http_fetcher = fetcher;
+        self
+    }
+
+    pub fn with_network_tls_probe(mut self, probe: Arc<dyn NetworkTlsProbe>) -> Self {
+        self.network_tls_probe = probe;
+        self
+    }
+
+    pub fn with_r2_schema_fetcher(mut self, fetcher: Arc<dyn R2SchemaFetcher>) -> Self {
+        self.r2_schema_fetcher = fetcher;
+        self
+    }
+
+    pub fn scanner_worker_deps(&self, pool: PgPool, worker_id: impl Into<String>) -> ScannerWorkerDeps {
+        let default_timeout_seconds = std::env::var("SCANNER_TIMEOUT_SECONDS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(600)
+            .clamp(30, 1800);
+        let use_systemd_run = std::env::var("SCANNER_USE_SYSTEMD_RUN")
+            .ok()
+            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+        let systemd_run_script = std::env::var("SCANNER_SYSTEMD_RUN_SCRIPT")
+            .unwrap_or_else(|_| "/opt/kawalops/infra/systemd/run-scanner-worker.sh".to_string());
+
+        ScannerWorkerDeps {
+            pool,
+            worker_id: worker_id.into(),
+            r2_presign: self.r2_presign.clone(),
+            r2_schema_fetcher: self.r2_schema_fetcher.clone(),
+            dns_resolver: self.dns_resolver.clone(),
+            http_fetcher: self.scanner_http_fetcher.clone(),
+            network_probe: self.network_tls_probe.clone(),
+            mfa: self.mfa.clone(),
+            default_timeout_seconds,
+            use_systemd_run,
+            systemd_run_script,
+        }
+    }
+
     /// Spawns the lightweight background loop for PostgreSQL `FOR UPDATE SKIP LOCKED` jobs,
     /// daily `server_metrics` partition maintenance, and periodic BeliBayar channel sync.
     pub fn spawn_background_workers(&self, poll_interval: Duration) -> JoinHandle<()> {
@@ -92,6 +152,7 @@ impl AppState {
         let retention_days = self.config.app.metrics_raw_retention_days;
         let belibayar_client = self.belibayar_client.clone();
         let sync_belibayar_enabled = self.config.belibayar.is_live_api_configured();
+        let state_snapshot = self.clone();
 
         tokio::spawn(async move {
             let Some(pool) = maybe_pool else {
@@ -100,6 +161,7 @@ impl AppState {
             };
 
             let worker = JobQueueWorker::new(pool.clone(), "bootstrap-worker-1");
+            let scanner_deps = state_snapshot.scanner_worker_deps(pool.clone(), "bootstrap-scanner-1");
             let mut notification_worker = notification_config.map(|(mfa, sender)| {
                 let mut nw = NotificationWorker::new(pool.clone(), mfa, sender);
                 if let Some(fcm) = fcm_client.clone() {
@@ -135,6 +197,9 @@ impl AppState {
                     }
                     _ = job_ticker.tick() => {
                         worker.tick_once().await;
+                        if let Err(err) = ScannerWorker::tick(&scanner_deps).await {
+                            warn!(error = %err, "External scanner queue tick failed");
+                        }
                         if let Err(err) = cve_sync_job::tick_tenant_cve_jobs(&pool).await {
                             warn!(error = %err, "Tenant CVE matching queue failed");
                         }

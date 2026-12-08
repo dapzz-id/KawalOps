@@ -214,7 +214,7 @@ impl R2PresignService {
         Ok(())
     }
 
-    fn verify_existing_tenant_key(tenant_id: Uuid, key: &str) -> Result<(), R2PresignError> {
+    pub fn verify_existing_tenant_key(tenant_id: Uuid, key: &str) -> Result<(), R2PresignError> {
         let expected_prefix = format!("{tenant_id}/");
         if !key.starts_with(&expected_prefix)
             || key.len() <= expected_prefix.len()
