@@ -488,6 +488,81 @@ impl SubscriptionQuotaGuard {
         Ok(priority)
     }
 
+    /// Validates remediation eligibility (`Standar+`, rejecting `Trial` & `Lite`) without consuming quota.
+    pub async fn check_remediation_quota(
+        tx: &mut Transaction<'_, Postgres>,
+        tenant_id: Uuid,
+    ) -> Result<(), ApiError> {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 44))")
+            .bind(tenant_id.to_string())
+            .execute(&mut **tx)
+            .await?;
+
+        let entitlement = Self::ensure_writable(tx, tenant_id).await?;
+        if entitlement.effective_status == "trial"
+            || entitlement.quotas.max_remediations_per_month == Some(0)
+        {
+            return Err(ApiError::payment_required(
+                "quota_exceeded",
+                format!(
+                    "Active plan '{}' does not include Allowlisted Safe Remediation. Upgrade to Standar or higher.",
+                    entitlement.plan_name
+                ),
+            ));
+        }
+
+        let period_month = current_utc_month_start();
+        if let Some(limit) = entitlement.quotas.max_remediations_per_month {
+            let used: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(remediations_used, 0)::bigint FROM tenant_usage_counters WHERE period_month = $1",
+            )
+            .bind(period_month)
+            .fetch_optional(&mut **tx)
+            .await?
+            .unwrap_or(0);
+
+            if used >= limit {
+                return Err(ApiError::payment_required(
+                    "quota_exceeded",
+                    format!(
+                        "Active plan '{}' allows at most {limit} safe remediation action(s) per month (used: {used})",
+                        entitlement.plan_name
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn consume_remediation_quota(
+        tx: &mut Transaction<'_, Postgres>,
+        tenant_id: Uuid,
+    ) -> Result<(), ApiError> {
+        let period_month = current_utc_month_start();
+        sqlx::query(
+            "INSERT INTO tenant_usage_counters (tenant_id, period_month, remediations_used, updated_at)
+             VALUES ($1, $2, 1, now())
+             ON CONFLICT (tenant_id, period_month) DO UPDATE SET
+                 remediations_used = tenant_usage_counters.remediations_used + 1,
+                 updated_at = now()",
+        )
+        .bind(tenant_id)
+        .bind(period_month)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    /// Checks and atomically reserves 1 allowlisted remediation slot for paid tiers (`Standar+`).
+    /// Strictly rejects `Trial` and `Lite` (`max_remediations_per_month == Some(0)`).
+    pub async fn enforce_and_consume_remediation_quota(
+        tx: &mut Transaction<'_, Postgres>,
+        tenant_id: Uuid,
+    ) -> Result<(), ApiError> {
+        Self::check_remediation_quota(tx, tenant_id).await?;
+        Self::consume_remediation_quota(tx, tenant_id).await
+    }
+
     /// Checks and atomically reserves 1 AI Copilot query slot for the tenant's active billing month
     /// (or lifetime trial cap of 5 queries). Ready for direct reuse by Change `05-ai-copilot-v1`.
     pub async fn enforce_and_consume_ai_query(

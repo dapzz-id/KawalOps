@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use kawalops_backend::app::jobs::scanner_worker::ScannerWorker;
 use kawalops_backend::app::services::notification_service::NotificationService;
+use kawalops_backend::app::services::remediation_catalog_service::RemediationSigner;
 use kawalops_backend::bootstrap::{
     app_state::AppState,
     database::{connect_lazy_pool, run_migrations_if_configured},
@@ -60,6 +61,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     state.notification = Some(NotificationService::from_env()?);
     if let Some(fcm) = kawalops_backend::app::services::fcm_service::FcmHttpV1Client::from_env()? {
         state = state.with_fcm_client(std::sync::Arc::new(fcm));
+    }
+    if let Some(rem_signer) = RemediationSigner::from_env()? {
+        state = state.with_remediation_signer(rem_signer);
     }
     if let Ok(proxy_token) = std::env::var("AGENT_PROXY_TOKEN") {
         use kawalops_backend::app::{

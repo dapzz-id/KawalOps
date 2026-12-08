@@ -16,6 +16,7 @@ pub mod mobile_static_analyzer_service;
 pub mod notification_service;
 pub mod ownership_verification_service;
 pub mod r2_presign_service;
+pub mod remediation_catalog_service;
 pub mod secret_redaction_service;
 pub mod ssrf_guard_service;
 pub mod subscription_quota_guard;

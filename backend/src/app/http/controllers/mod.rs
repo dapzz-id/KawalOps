@@ -9,4 +9,5 @@ pub mod health_controller;
 pub mod mobile_device_controller;
 pub mod mobile_scan_controller;
 pub mod notification_controller;
+pub mod remediation_controller;
 pub mod team_controller;

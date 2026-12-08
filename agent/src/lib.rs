@@ -1,32 +1,58 @@
 pub mod platform;
+pub mod remediation;
 pub mod safe_fs_reader;
 pub mod sbom_diff;
 
-pub fn validate_readonly_args<I>(args: I) -> Result<(), &'static str>
+pub use remediation::AgentRunMode;
+
+/// Parses local CLI runtime mode flags.
+/// Default installation and empty args ALWAYS run in strict `--mode=readonly`.
+/// `--mode=remediate-allowlisted` is strictly local CLI opt-in (never remote/env-driven).
+pub fn parse_agent_mode_args<I>(args: I) -> Result<AgentRunMode, &'static str>
 where
     I: IntoIterator,
     I::Item: AsRef<str>,
 {
-    let mut saw_flag = false;
+    let mut selected: Option<AgentRunMode> = None;
     for arg in args {
-        if arg.as_ref() != "--mode=readonly" || saw_flag {
-            return Err("only --mode=readonly is supported");
+        let mode = match arg.as_ref() {
+            "--mode=readonly" => AgentRunMode::ReadOnly,
+            "--mode=remediate-allowlisted" => AgentRunMode::RemediateAllowlisted,
+            _ => {
+                return Err(
+                    "only --mode=readonly (default) or local opt-in --mode=remediate-allowlisted are permitted",
+                )
+            }
+        };
+        if selected.is_some() {
+            return Err("duplicate --mode flag is not permitted");
         }
-        saw_flag = true;
+        selected = Some(mode);
     }
-    Ok(())
+    Ok(selected.unwrap_or(AgentRunMode::ReadOnly))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::validate_readonly_args;
+    use super::{parse_agent_mode_args, AgentRunMode};
 
     #[test]
-    fn rejects_non_readonly_or_remediation_flags() {
-        assert!(validate_readonly_args::<[&str; 0]>([]).is_ok());
-        assert!(validate_readonly_args(["--mode=readonly"]).is_ok());
-        assert!(validate_readonly_args(["--mode=remediate-allowlisted"]).is_err());
-        assert!(validate_readonly_args(["--mode=readonly", "--shell"]).is_err());
+    fn parses_readonly_default_and_local_remediate_opt_in_while_rejecting_shell_flags() {
+        assert_eq!(
+            parse_agent_mode_args::<[&str; 0]>([]),
+            Ok(AgentRunMode::ReadOnly)
+        );
+        assert_eq!(
+            parse_agent_mode_args(["--mode=readonly"]),
+            Ok(AgentRunMode::ReadOnly)
+        );
+        assert_eq!(
+            parse_agent_mode_args(["--mode=remediate-allowlisted"]),
+            Ok(AgentRunMode::RemediateAllowlisted)
+        );
+        assert!(parse_agent_mode_args(["--mode=readonly", "--shell"]).is_err());
+        assert!(parse_agent_mode_args(["--mode=readonly", "--mode=remediate-allowlisted"]).is_err());
+        assert!(parse_agent_mode_args(["--mode=remote-shell"]).is_err());
     }
 
     #[test]

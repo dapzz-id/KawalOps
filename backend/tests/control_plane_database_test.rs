@@ -1348,3 +1348,117 @@ async fn mobile_static_scans_enforce_tenant_rls_quota_and_reaper() {
     assert!(purge_pending);
     tx_chk.rollback().await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires migrated PostgreSQL and KAWALOPS_TEST_DATABASE_URL"]
+async fn remediation_jobs_enforce_tenant_rls_and_quota_by_plan() {
+    use chrono::Utc;
+    use kawalops_backend::app::{
+        http::middleware::rbac_guard,
+        http::resources::control_plane::ApiError,
+        services::subscription_quota_guard::SubscriptionQuotaGuard,
+    };
+    use serde_json::json;
+
+    // Verify RBAC permissions match specification (`owner`, `admin`, `devops` execute; `security_analyst` & `read_only_auditor` cannot)
+    assert!(rbac_guard::allows("owner", "remediation.execute"));
+    assert!(rbac_guard::allows("admin", "remediation.execute"));
+    assert!(rbac_guard::allows("devops", "remediation.execute"));
+    assert!(!rbac_guard::allows("security_analyst", "remediation.execute"));
+    assert!(!rbac_guard::allows("read_only_auditor", "remediation.execute"));
+    assert!(rbac_guard::allows("security_analyst", "remediation.read"));
+    assert!(rbac_guard::allows("read_only_auditor", "remediation.read"));
+
+    let pool = app_pool().await;
+    let tenant_a = Uuid::new_v4();
+    let tenant_b = Uuid::new_v4();
+
+    let mut tx_b = begin_tenant_rls_transaction(&pool, tenant_b).await.unwrap();
+    insert_tenant(&mut tx_b, tenant_b).await;
+    tx_b.commit().await.unwrap();
+
+    let mut tx = begin_tenant_rls_transaction(&pool, tenant_a).await.unwrap();
+    insert_tenant(&mut tx, tenant_a).await;
+
+    // 1. Seed `lite` (`max_remediations_per_month = 0`) -> MUST be denied by SubscriptionQuotaGuard
+    sqlx::query(
+        "INSERT INTO tenant_subscriptions
+            (tenant_id, plan_code, status, billing_cycle, current_period_start, current_period_end)
+         VALUES ($1, 'lite', 'active', 'monthly', now() - interval '1 day', now() + interval '29 days')",
+    )
+    .bind(tenant_a)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+
+    let lite_err = SubscriptionQuotaGuard::enforce_and_consume_remediation_quota(&mut tx, tenant_a)
+        .await
+        .expect_err("Lite tier must be denied remediation");
+    assert!(matches!(lite_err, ApiError(_, "quota_exceeded", _)));
+
+    // 2. Switch to `standar` (`max_remediations_per_month = 10`) -> 1..=10 succeed, 11th denied
+    sqlx::query("UPDATE tenant_subscriptions SET plan_code = 'standar' WHERE tenant_id = $1")
+        .bind(tenant_a)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+    for _ in 0..10 {
+        SubscriptionQuotaGuard::enforce_and_consume_remediation_quota(&mut tx, tenant_a)
+            .await
+            .expect("Standar tier allows up to 10 remediations/month");
+    }
+    let standar_err = SubscriptionQuotaGuard::enforce_and_consume_remediation_quota(&mut tx, tenant_a)
+        .await
+        .expect_err("11th remediation on Standar must exceed monthly cap");
+    assert!(matches!(standar_err, ApiError(_, "quota_exceeded", _)));
+
+    // 3. Insert `remediation_jobs` row under tenant_a and assert tenant_b isolation
+    let asset_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO assets (tenant_id, name, identifier, asset_type, environment, status)
+         VALUES ($1, 'RemSrv', '10.1.2.3', 'server', 'Production', 'active')
+         RETURNING id",
+    )
+    .bind(tenant_a)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+
+    let agent_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO server_agents (tenant_id, asset_id, remediation_mode)
+         VALUES ($1, $2, 'remediate_allowlisted')
+         RETURNING id",
+    )
+    .bind(tenant_a)
+    .bind(asset_id)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+
+    let rem_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO remediation_jobs
+            (tenant_id, id, asset_id, agent_id, playbook_id, params_json, nonce, signature_ed25519, expires_at, approved_by_user_id, status)
+         VALUES ($1, $2, $3, $4, 'service.restart', $5, 'rls-nonce-1', $6, $7, $8, 'pending')",
+    )
+    .bind(tenant_a)
+    .bind(rem_id)
+    .bind(asset_id)
+    .bind(agent_id)
+    .bind(json!({ "service_name": "nginx" }))
+    .bind("a".repeat(128))
+    .bind(Utc::now() + chrono::Duration::minutes(15))
+    .bind(Uuid::new_v4())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let mut tx_b_chk = begin_tenant_rls_transaction(&pool, tenant_b).await.unwrap();
+    let cnt_b: i64 = sqlx::query_scalar("SELECT count(*) FROM remediation_jobs")
+        .fetch_one(&mut *tx_b_chk)
+        .await
+        .unwrap();
+    assert_eq!(cnt_b, 0);
+    tx_b_chk.rollback().await.unwrap();
+}

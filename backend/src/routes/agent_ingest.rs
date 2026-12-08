@@ -25,5 +25,9 @@ pub fn router() -> Router<AppState> {
             post(agent_controller::sbom),
         )
         .route("/agent/v1/:tenant/:agent/cis", post(agent_controller::cis))
+        .route(
+            "/agent/v1/:tenant/:agent/remediations/:job_id/report",
+            post(agent_controller::report_remediation),
+        )
         .layer(RequestDecompressionLayer::new())
 }

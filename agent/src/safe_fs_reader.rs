@@ -1,4 +1,3 @@
-#[cfg(any(test, target_os = "linux"))]
 use std::path::{Component, Path};
 #[cfg(target_os = "linux")]
 use std::{
@@ -8,7 +7,6 @@ use std::{
 
 pub struct SafeFsReader;
 
-#[cfg(any(test, target_os = "linux"))]
 pub fn denied(path: &Path) -> bool {
     const PREFIXES: &[&str] = &[
         "/etc/shadow",

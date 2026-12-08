@@ -7,9 +7,13 @@ use std::{
 };
 
 use kawalops_agent::{
+    parse_agent_mode_args,
     platform::{linux::LinuxPlatformCollector, CisAuditReport, PlatformCollector},
+    remediation::{
+        snapshot::SystemHostOps, verify_and_execute_job, AgentRunMode, NonceReplayStore,
+        RemediationExecutionReport, SignedRemediationJob,
+    },
     sbom_diff::{build_inventory_submission, InventorySubmission, SbomState},
-    validate_readonly_args,
 };
 use reqwest::{tls::Version, Client, Identity, StatusCode, Url};
 use serde::{Deserialize, Serialize};
@@ -190,7 +194,11 @@ fn configured_interval_seconds(var: &str, default: i32, min: i32, max: i32) -> i
 }
 
 pub async fn run() -> Result<()> {
-    validate_readonly_args(env::args().skip(1))?;
+    let mode = parse_agent_mode_args(env::args().skip(1))?;
+    let remediation_pubkey_hex = env::var("KAWALOPS_AGENT_REMEDIATION_PUBKEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     let origin = Url::parse(&env::var("KAWALOPS_AGENT_ORIGIN")?)?;
     if origin.scheme() != "https"
@@ -217,6 +225,7 @@ pub async fn run() -> Result<()> {
     let path = directory.join("identity.json");
     let pending_path = directory.join("rotation.json");
     let sbom_state_path = directory.join("sbom-state.json");
+    let nonces_path = directory.join("remediation-nonces.json");
 
     let mut credential = match load::<Credential>(&path, 32_768)? {
         Some(credential) => credential,
@@ -249,6 +258,10 @@ pub async fn run() -> Result<()> {
     let mut transport = client(Some(&credential))?;
     let mut collector = LinuxPlatformCollector::new();
     let mut sbom_state = load::<SbomState>(&sbom_state_path, 4 * 1024 * 1024).unwrap_or(None);
+    let mut nonce_store = load::<NonceReplayStore>(&nonces_path, 1024 * 1024)
+        .unwrap_or(None)
+        .unwrap_or_default();
+    let mut host_ops = SystemHostOps;
     let mut last_cis_report: Option<CisAuditReport> = None;
     let mut last_audit_at: Option<std::time::Instant> = None;
 
@@ -299,17 +312,85 @@ pub async fn run() -> Result<()> {
             Err(error) => return Err(error.into()),
         }
 
-        // 1. Collect and ship host health telemetry every 30-60 seconds
+        // 1. Collect and ship host health telemetry every 30-60 seconds (+ outbound polling for signed jobs)
         match collector.collect_metrics(heartbeat_interval_secs) {
             Ok(metrics) => {
-                if let Err(err) = post::<serde_json::Value>(
+                let mut hb_payload = serde_json::to_value(&metrics)?;
+                if let Some(obj) = hb_payload.as_object_mut() {
+                    obj.insert("remediation_mode".to_string(), json!(mode.as_str()));
+                }
+                match post::<serde_json::Value>(
                     &transport,
                     origin.join(&format!("{endpoint}/heartbeat"))?,
-                    &metrics,
+                    &hb_payload,
                 )
                 .await
                 {
-                    eprintln!("kawalops-agent: heartbeat upload failed: {err}");
+                    Ok(reply) => {
+                        let now_unix = reply
+                            .get("server_time_unix")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or_else(|| {
+                                std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_secs() as i64)
+                                    .unwrap_or(0)
+                            });
+
+                        if let Some(jobs) = reply.get("pending_remediations").and_then(|v| v.as_array()) {
+                            for raw_job in jobs {
+                                let Ok(job) = serde_json::from_value::<SignedRemediationJob>(raw_job.clone()) else {
+                                    continue;
+                                };
+                                let report = if mode != AgentRunMode::RemediateAllowlisted {
+                                    RemediationExecutionReport {
+                                        job_id: job.job_id,
+                                        status: "rejected".to_string(),
+                                        before_state: None,
+                                        after_state: None,
+                                        rollback_performed: false,
+                                        error_message: Some("agent_readonly_mode".to_string()),
+                                    }
+                                } else if let Some(ref pubkey) = remediation_pubkey_hex {
+                                    let rep = verify_and_execute_job(
+                                        mode,
+                                        credential.tenant_id,
+                                        credential.agent_id,
+                                        pubkey,
+                                        &job,
+                                        now_unix,
+                                        &mut nonce_store,
+                                        &mut host_ops,
+                                    );
+                                    if let Err(err) = save(&nonces_path, &nonce_store) {
+                                        eprintln!("kawalops-agent: failed persisting nonce cache: {err}");
+                                    }
+                                    rep
+                                } else {
+                                    RemediationExecutionReport {
+                                        job_id: job.job_id,
+                                        status: "rejected".to_string(),
+                                        before_state: None,
+                                        after_state: None,
+                                        rollback_performed: false,
+                                        error_message: Some("remediation_public_key_unconfigured".to_string()),
+                                    }
+                                };
+
+                                if let Ok(report_url) = origin.join(&format!(
+                                    "{endpoint}/remediations/{}/report",
+                                    job.job_id
+                                )) {
+                                    if let Err(err) = post::<serde_json::Value>(&transport, report_url, &report).await {
+                                        eprintln!("kawalops-agent: remediation report failed: {err}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("kawalops-agent: heartbeat upload failed: {err}");
+                    }
                 }
             }
             Err(err) => {

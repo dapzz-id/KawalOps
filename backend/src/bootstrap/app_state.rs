@@ -24,6 +24,7 @@ use crate::app::{
         mfa_service::MfaService,
         notification_service::NotificationService,
         r2_presign_service::{HttpR2ObjectClient, R2ObjectClient, R2PresignError, R2PresignService},
+        remediation_catalog_service::RemediationSigner,
         ssrf_guard_service::{DnsResolver, HttpScannerFetcher, SsrfProtectedHttpFetcher, SystemDnsResolver},
     },
 };
@@ -46,6 +47,7 @@ pub struct AppState {
     pub r2_schema_fetcher: Arc<dyn R2SchemaFetcher>,
     pub auth: Option<AuthService>,
     pub mfa: Option<MfaService>,
+    pub remediation_signer: Option<RemediationSigner>,
     pub auth_rate_limit: RateLimiter,
     pub notification: Option<NotificationService>,
 }
@@ -74,6 +76,7 @@ impl AppState {
             r2_schema_fetcher: Arc::new(HttpR2SchemaFetcher::default()),
             auth: None,
             mfa: None,
+            remediation_signer: None,
             auth_rate_limit: RateLimiter::default(),
             notification: None,
         })
@@ -122,6 +125,11 @@ impl AppState {
 
     pub fn with_r2_object_client(mut self, client: Arc<dyn R2ObjectClient>) -> Self {
         self.r2_object_client = client;
+        self
+    }
+
+    pub fn with_remediation_signer(mut self, signer: RemediationSigner) -> Self {
+        self.remediation_signer = Some(signer);
         self
     }
 

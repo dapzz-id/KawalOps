@@ -351,6 +351,8 @@ pub struct Heartbeat {
     disk_write_bps: i64,
     load_avg_1m: f32,
     services_healthy: bool,
+    #[serde(default)]
+    remediation_mode: Option<String>,
 }
 
 pub async fn heartbeat(
@@ -360,6 +362,14 @@ pub async fn heartbeat(
     Json(input): Json<Heartbeat>,
 ) -> ApiResult<Value> {
     let (mut tx, _) = authenticated(&state, &headers, tenant, agent).await?;
+    let reported_mode = input
+        .remediation_mode
+        .as_deref()
+        .unwrap_or("readonly")
+        .trim();
+    if !matches!(reported_mode, "readonly" | "remediate_allowlisted") {
+        return Err(ApiError::invalid("Invalid agent remediation_mode"));
+    }
     if !(30..=60).contains(&input.interval_seconds)
         || [
             input.cpu_usage_pct,
@@ -376,8 +386,18 @@ pub async fn heartbeat(
         return Err(ApiError::invalid("Invalid agent heartbeat"));
     }
     let asset: Uuid = sqlx::query_scalar(
-        "UPDATE server_agents SET last_heartbeat_at = now(), heartbeat_interval_seconds = $2 WHERE id = $1 RETURNING asset_id",
-    ).bind(agent).bind(input.interval_seconds).fetch_one(&mut *tx).await?;
+        "UPDATE server_agents
+         SET last_heartbeat_at = now(),
+             heartbeat_interval_seconds = $2,
+             remediation_mode = $3
+         WHERE id = $1
+         RETURNING asset_id",
+    )
+    .bind(agent)
+    .bind(input.interval_seconds)
+    .bind(reported_mode)
+    .fetch_one(&mut *tx)
+    .await?;
     sqlx::query("UPDATE assets SET status = 'active', updated_at = now() WHERE id = $1 AND status = 'offline'")
         .bind(asset).execute(&mut *tx).await?;
     sqlx::query(
@@ -387,8 +407,162 @@ pub async fn heartbeat(
     ).bind(tenant).bind(asset).bind(input.cpu_usage_pct).bind(input.ram_usage_pct).bind(input.disk_usage_pct)
        .bind(input.disk_read_bps).bind(input.disk_write_bps).bind(input.load_avg_1m).bind(input.services_healthy)
        .execute(&mut *tx).await?;
+
+    // Outbound-only mTLS polling: dispatch pending signed allowlisted jobs only when host runs
+    // `--mode=remediate-allowlisted` locally.
+    sqlx::query(
+        "UPDATE remediation_jobs
+         SET status = 'expired', updated_at = now()
+         WHERE agent_id = $1 AND status IN ('pending', 'dispatched') AND expires_at <= now()",
+    )
+    .bind(agent)
+    .execute(&mut *tx)
+    .await?;
+
+    let mut pending_remediations: Vec<Value> = Vec::new();
+    if reported_mode == "remediate_allowlisted" {
+        let jobs: Vec<(Uuid, Uuid, Uuid, String, Value, String, String, i64)> = sqlx::query_as(
+            "WITH next_jobs AS (
+                SELECT id
+                FROM remediation_jobs
+                WHERE agent_id = $1
+                  AND status = 'pending'
+                  AND expires_at > now()
+                ORDER BY created_at ASC
+                LIMIT 2
+                FOR UPDATE SKIP LOCKED
+             )
+             UPDATE remediation_jobs rj
+             SET status = 'dispatched',
+                 dispatched_at = now(),
+                 updated_at = now()
+             FROM next_jobs
+             WHERE rj.id = next_jobs.id
+             RETURNING
+                 rj.id,
+                 rj.tenant_id,
+                 rj.agent_id,
+                 rj.playbook_id,
+                 rj.params_json,
+                 rj.nonce,
+                 rj.signature_ed25519,
+                 EXTRACT(EPOCH FROM rj.expires_at)::bigint",
+        )
+        .bind(agent)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        for (id, tid, aid, playbook_id, params_json, nonce, sig, expires_at_unix) in jobs {
+            pending_remediations.push(json!({
+                "job_id": id,
+                "tenant_id": tid,
+                "agent_id": aid,
+                "playbook_id": playbook_id,
+                "params": params_json,
+                "nonce": nonce,
+                "signature_ed25519": sig,
+                "expires_at_unix": expires_at_unix,
+            }));
+        }
+    }
+
     tx.commit().await?;
-    success(json!({"accepted": true}))
+    success(json!({
+        "accepted": true,
+        "server_time_unix": chrono::Utc::now().timestamp(),
+        "pending_remediations": pending_remediations,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemediationReportInput {
+    status: String,
+    before_state: Option<String>,
+    after_state: Option<String>,
+    rollback_performed: bool,
+    error_message: Option<String>,
+}
+
+pub async fn report_remediation(
+    State(state): State<AppState>,
+    Path((tenant, agent, job_id)): Path<(Uuid, Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(input): Json<RemediationReportInput>,
+) -> ApiResult<Value> {
+    use crate::app::services::secret_redaction_service::SecretRedactionService;
+    if !matches!(
+        input.status.as_str(),
+        "completed" | "failed" | "rolled_back" | "rejected"
+    ) {
+        return Err(ApiError::invalid("Invalid remediation report status"));
+    }
+
+    let (mut tx, _) = authenticated(&state, &headers, tenant, agent).await?;
+    let safe_before = input
+        .before_state
+        .as_deref()
+        .map(|s| SecretRedactionService::redact(&s.chars().take(4096).collect::<String>()));
+    let safe_after = input
+        .after_state
+        .as_deref()
+        .map(|s| SecretRedactionService::redact(&s.chars().take(4096).collect::<String>()));
+    let safe_err = input
+        .error_message
+        .as_deref()
+        .map(|s| SecretRedactionService::redact(&s.chars().take(1024).collect::<String>()));
+
+    let updated: Option<(Uuid, String, Uuid)> = sqlx::query_as(
+        "UPDATE remediation_jobs
+         SET status = $3,
+             before_state = $4,
+             after_state = $5,
+             rollback_performed = $6,
+             error_message = $7,
+             completed_at = now(),
+             updated_at = now()
+         WHERE id = $1
+           AND agent_id = $2
+           AND status IN ('pending', 'dispatched', 'running')
+         RETURNING approved_by_user_id, playbook_id, asset_id",
+    )
+    .bind(job_id)
+    .bind(agent)
+    .bind(&input.status)
+    .bind(&safe_before)
+    .bind(&safe_after)
+    .bind(input.rollback_performed)
+    .bind(&safe_err)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some((actor_id, playbook_id, asset_id)) = updated else {
+        return Err(ApiError::NOT_FOUND);
+    };
+
+    sqlx::query(
+        "INSERT INTO audit_logs (tenant_id, actor_user_id, action, target_id, details)
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(tenant)
+    .bind(actor_id)
+    .bind(format!("remediation.{}", input.status))
+    .bind(job_id)
+    .bind(json!({
+        "agent_id": agent,
+        "asset_id": asset_id,
+        "playbook_id": playbook_id,
+        "actor_id": actor_id,
+        "before_state": safe_before,
+        "after_state": safe_after,
+        "rollback_performed": input.rollback_performed,
+        "error_message": safe_err,
+    }))
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    success(json!({ "recorded": true, "job_id": job_id, "status": input.status }))
 }
 
 pub async fn confirm(

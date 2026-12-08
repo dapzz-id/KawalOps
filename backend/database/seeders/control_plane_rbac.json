@@ -1,22 +1,22 @@
 {
   "owner": {
-    "permissions": ["organization.read", "organization.update", "organization.delete", "organization.transfer", "organization.mfa_sso", "billing.manage", "team.read", "team.reset_mfa", "asset.read", "asset.write", "asset.verify", "asset.delete", "agent.read", "agent.enroll", "agent.revoke", "finding.read", "finding.triage", "finding.disposition", "notification.read", "notification.manage", "report.generate", "report.read", "audit.read"],
+    "permissions": ["organization.read", "organization.update", "organization.delete", "organization.transfer", "organization.mfa_sso", "billing.manage", "team.read", "team.reset_mfa", "asset.read", "asset.write", "asset.verify", "asset.delete", "agent.read", "agent.enroll", "agent.revoke", "finding.read", "finding.triage", "finding.disposition", "remediation.read", "remediation.execute", "notification.read", "notification.manage", "report.generate", "report.read", "audit.read"],
     "managed_roles": ["owner", "admin", "security_analyst", "devops", "read_only_auditor"]
   },
   "admin": {
-    "permissions": ["organization.read", "organization.update", "billing.manage", "team.read", "asset.read", "asset.write", "asset.verify", "asset.delete", "agent.read", "agent.enroll", "agent.revoke", "finding.read", "finding.triage", "finding.disposition", "notification.read", "notification.manage", "report.generate", "report.read", "audit.read"],
+    "permissions": ["organization.read", "organization.update", "billing.manage", "team.read", "asset.read", "asset.write", "asset.verify", "asset.delete", "agent.read", "agent.enroll", "agent.revoke", "finding.read", "finding.triage", "finding.disposition", "remediation.read", "remediation.execute", "notification.read", "notification.manage", "report.generate", "report.read", "audit.read"],
     "managed_roles": ["security_analyst", "devops", "read_only_auditor"]
   },
   "security_analyst": {
-    "permissions": ["organization.read", "team.read", "asset.read", "asset.write", "asset.verify", "agent.read", "finding.read", "finding.triage", "finding.disposition", "notification.read", "notification.mute_self", "report.generate", "report.read", "audit.read"],
+    "permissions": ["organization.read", "team.read", "asset.read", "asset.write", "asset.verify", "agent.read", "finding.read", "finding.triage", "finding.disposition", "remediation.read", "notification.read", "notification.mute_self", "report.generate", "report.read", "audit.read"],
     "managed_roles": []
   },
   "devops": {
-    "permissions": ["organization.read", "team.read", "asset.read", "asset.write", "asset.verify", "agent.read", "agent.enroll", "finding.read", "finding.triage", "notification.read", "notification.mute_self", "report.read_technical"],
+    "permissions": ["organization.read", "team.read", "asset.read", "asset.write", "asset.verify", "agent.read", "agent.enroll", "finding.read", "finding.triage", "remediation.read", "remediation.execute", "notification.read", "notification.mute_self", "report.read_technical"],
     "managed_roles": []
   },
   "read_only_auditor": {
-    "permissions": ["organization.read", "team.read", "asset.read", "agent.read", "finding.read", "notification.read", "report.read", "audit.read"],
+    "permissions": ["organization.read", "team.read", "asset.read", "agent.read", "finding.read", "remediation.read", "notification.read", "report.read", "audit.read"],
     "managed_roles": []
   }
 }

@@ -7,7 +7,7 @@ use crate::{
     app::http::controllers::{
         asset_controller, auth_controller, billing_controller, copilot_controller,
         external_scan_controller, finding_controller, health_controller, mobile_device_controller,
-        mobile_scan_controller, notification_controller, team_controller,
+        mobile_scan_controller, notification_controller, remediation_controller, team_controller,
     },
     bootstrap::app_state::AppState,
 };
@@ -145,6 +145,14 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/v1/mobile-scans/:id",
             get(mobile_scan_controller::get_scan),
+        )
+        .route(
+            "/api/v1/remediations",
+            get(remediation_controller::list).post(remediation_controller::create),
+        )
+        .route(
+            "/api/v1/remediations/:id",
+            get(remediation_controller::detail),
         )
         .route("/api/v1/findings", get(finding_controller::list))
         .route("/api/v1/findings/:id", get(finding_controller::detail))

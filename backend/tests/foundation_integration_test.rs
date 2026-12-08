@@ -3425,3 +3425,452 @@ async fn mobile_static_scan_locks_trial_enforces_lite_quota_masks_secrets_and_pu
     assert_eq!(purged_cnt, 3); // 1 APK + 1 IPA + 1 failed spoofed APK
     tx_aud.rollback().await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires migrated PostgreSQL and KAWALOPS_TEST_DATABASE_URL"]
+async fn remediation_allowlisted_mfa_rbac_quota_mtls_dispatch_and_rollback_audit() {
+    use chrono::Utc;
+    use kawalops_backend::app::{
+        http::controllers::agent_controller::AgentAuth,
+        http::middleware::tenant_rls::begin_tenant_rls_transaction,
+        services::{
+            agent_mtls_service::CertificateAuthority,
+            remediation_catalog_service::{RemediationCatalogService, RemediationSigner},
+        },
+    };
+    use kawalops_backend::bootstrap::database::connect_lazy_pool;
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+
+    fn totp_for_unix(secret: &[u8], unix_secs: u64) -> String {
+        use hmac::{Hmac, Mac};
+        let mut mac = Hmac::<sha1::Sha1>::new_from_slice(secret).unwrap();
+        mac.update(&(unix_secs / 30).to_be_bytes());
+        let d = mac.finalize().into_bytes();
+        let i = (d[19] & 15) as usize;
+        let v = u32::from_be_bytes(d[i..i + 4].try_into().unwrap()) & 0x7fff_ffff;
+        format!("{:06}", v % 1_000_000)
+    }
+
+    async fn authed(
+        app: &axum::Router,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder()
+            .uri(path)
+            .method(method)
+            .header("content-type", "application/json");
+        if let Some(t) = token {
+            builder = builder.header("authorization", format!("Bearer {t}"));
+        }
+        let raw = body.map(|v| v.to_string()).unwrap_or_default();
+        let resp = app
+            .clone()
+            .oneshot(builder.body(Body::from(raw)).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    async fn agent_call(
+        app: &axum::Router,
+        path: &str,
+        proxy_secret: &str,
+        cert_pem: Option<&str>,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder()
+            .uri(path)
+            .method("POST")
+            .header("content-type", "application/json")
+            .header("x-kawalops-agent-proxy", proxy_secret);
+        if let Some(pem) = cert_pem {
+            let encoded: String = url::form_urlencoded::byte_serialize(pem.as_bytes())
+                .collect::<String>()
+                .replace('+', "%20");
+            builder = builder.header("x-kawalops-client-certificate", encoded);
+        }
+        let resp = app
+            .clone()
+            .oneshot(builder.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    let mut config = sample_test_config();
+    config.database.url = std::env::var("KAWALOPS_TEST_DATABASE_URL").unwrap();
+    let pool = connect_lazy_pool(&config.database).unwrap();
+
+    // Generate ephemeral test CA + AgentAuth & Ed25519 remediation signer
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().unwrap();
+    let ca = ca_params.self_signed(&ca_key).unwrap();
+    let proxy_secret = "b".repeat(64);
+    let signer = RemediationSigner::from_seed(&[77_u8; 32]).unwrap();
+    let pub_hex = signer.public_key_hex();
+
+    let mut state = AppState::new(config, Some(pool.clone()))
+        .unwrap()
+        .with_control_plane(&[17; 32], &[18; 32])
+        .with_remediation_signer(signer.clone());
+    state.agent_auth = Some(Arc::new(
+        AgentAuth::new(
+            CertificateAuthority::from_pem(&ca.pem(), &ca_key.serialize_pem()).unwrap(),
+            proxy_secret.clone(),
+        )
+        .unwrap(),
+    ));
+    let auth = state.auth.clone().unwrap();
+    let app = build_router(state);
+
+    // Register Tenant + Owner with TOTP secret preserved for HITL confirmations
+    let suffix = Uuid::new_v4();
+    let (_, reg) = authed(
+        &app,
+        "POST",
+        "/api/v1/auth/register",
+        None,
+        Some(json!({
+            "email": format!("rem-{suffix}@kawalops.test"),
+            "password": "remediation test pass 123",
+            "organization_name": "PT Aman Ops",
+            "organization_slug": format!("aman-ops-{}", &suffix.to_string()[..8])
+        })),
+    )
+    .await;
+    let challenge = reg["data"]["token"].as_str().unwrap().to_string();
+    let (_, setup) = authed(&app, "POST", "/api/v1/auth/mfa/setup", Some(&challenge), None).await;
+    let totp_secret = data_encoding::BASE32_NOPAD
+        .decode(setup["data"]["totp_secret"].as_str().unwrap().as_bytes())
+        .unwrap();
+    let login_now = Utc::now().timestamp() as u64;
+    let login_totp = totp_for_unix(&totp_secret, login_now);
+    let (_, ver) = authed(
+        &app,
+        "POST",
+        "/api/v1/auth/mfa/verify",
+        Some(&challenge),
+        Some(json!({ "code": login_totp })),
+    )
+    .await;
+    let owner_token = ver["data"]["token"].as_str().unwrap().to_string();
+    let claims = auth.verify(&owner_token).unwrap();
+
+    // Enroll one real Server Agent via mTLS endpoint
+    let (_, srv_res) = authed(
+        &app,
+        "POST",
+        "/api/v1/assets",
+        Some(&owner_token),
+        Some(json!({
+            "asset_type": "server",
+            "name": "Prod App Host",
+            "identifier": "10.0.20.10",
+            "environment": "Production"
+        })),
+    )
+    .await;
+    let server_asset_id: Uuid = srv_res["data"]["id"].as_str().unwrap().parse().unwrap();
+
+    let (_, tok_res) = authed(
+        &app,
+        "POST",
+        &format!("/api/v1/assets/{server_asset_id}/agent/enrollment-token"),
+        Some(&owner_token),
+        None,
+    )
+    .await;
+    let enroll_token = tok_res["data"]["token"].as_str().unwrap().to_string();
+    let client_key = KeyPair::generate().unwrap();
+    let client_csr = CertificateParams::default()
+        .serialize_request(&client_key)
+        .unwrap()
+        .pem()
+        .unwrap();
+    let (st_enr, enr_res) = agent_call(
+        &app,
+        "/agent/v1/enroll",
+        &proxy_secret,
+        None,
+        json!({ "tenant_id": claims.active_tenant_id, "token": enroll_token, "csr": client_csr }),
+    )
+    .await;
+    assert_eq!(st_enr, StatusCode::OK, "{enr_res}");
+    let agent_id: Uuid = enr_res["data"]["agent_id"].as_str().unwrap().parse().unwrap();
+    let client_cert_pem = enr_res["data"]["certificate"].as_str().unwrap().to_string();
+
+    let hb_path = format!("/agent/v1/{}/{agent_id}/heartbeat", claims.active_tenant_id);
+
+    // Step A: Default agent heartbeat (`remediation_mode: "readonly"`) -> `POST /api/v1/remediations` returns 409 `agent_readonly_mode`
+    let (st_hb0, hb0_res) = agent_call(
+        &app,
+        &hb_path,
+        &proxy_secret,
+        Some(&client_cert_pem),
+        json!({
+            "interval_seconds": 30,
+            "cpu_usage_pct": 12.0,
+            "ram_usage_pct": 40.0,
+            "disk_usage_pct": 35.0,
+            "disk_read_bps": 100,
+            "disk_write_bps": 200,
+            "load_avg_1m": 0.25,
+            "services_healthy": true
+        }),
+    )
+    .await;
+    assert_eq!(st_hb0, StatusCode::OK, "{hb0_res}");
+    assert_eq!(hb0_res["data"]["pending_remediations"], json!([]));
+
+    let next_totp = totp_for_unix(&totp_secret, login_now + 30);
+    let (st_ro, ro_res) = authed(
+        &app,
+        "POST",
+        "/api/v1/remediations",
+        Some(&owner_token),
+        Some(json!({
+            "agent_id": agent_id,
+            "playbook_id": "pkg.upgrade",
+            "params": { "packages": ["openssl"] },
+            "mfa_code": next_totp,
+            "confirm_pessimistic": true
+        })),
+    )
+    .await;
+    assert_eq!(st_ro, StatusCode::CONFLICT, "{ro_res}");
+    assert_eq!(ro_res["error"]["code"], "agent_readonly_mode");
+
+    // Step B: Agent restarts locally with `--mode=remediate-allowlisted` -> heartbeat notifies control plane
+    let (st_hb1, _) = agent_call(
+        &app,
+        &hb_path,
+        &proxy_secret,
+        Some(&client_cert_pem),
+        json!({
+            "interval_seconds": 30,
+            "cpu_usage_pct": 14.0,
+            "ram_usage_pct": 42.0,
+            "disk_usage_pct": 35.0,
+            "disk_read_bps": 100,
+            "disk_write_bps": 200,
+            "load_avg_1m": 0.25,
+            "services_healthy": true,
+            "remediation_mode": "remediate_allowlisted"
+        }),
+    )
+    .await;
+    assert_eq!(st_hb1, StatusCode::OK);
+
+    // Step C: Reject illegal playbook (`shell.exec`), shell injection, and port 22 deny anti-lockout
+    for (bad_pb, bad_params) in [
+        ("shell.exec", json!({ "cmd": "id" })),
+        ("pkg.upgrade", json!({ "packages": ["openssl; rm -rf /"] })),
+        ("firewall.rule", json!({ "action": "deny", "port": 22, "protocol": "tcp" })),
+    ] {
+        let (st_bad, _) = authed(
+            &app,
+            "POST",
+            "/api/v1/remediations",
+            Some(&owner_token),
+            Some(json!({
+                "agent_id": agent_id,
+                "playbook_id": bad_pb,
+                "params": bad_params,
+                "mfa_code": next_totp,
+                "confirm_pessimistic": true
+            })),
+        )
+        .await;
+        assert_eq!(st_bad, StatusCode::BAD_REQUEST);
+    }
+
+    // Step D: Trial MUST reject (`402 quota_exceeded`) before creating any signed job
+    let (st_trial, trial_res) = authed(
+        &app,
+        "POST",
+        "/api/v1/remediations",
+        Some(&owner_token),
+        Some(json!({
+            "agent_id": agent_id,
+            "playbook_id": "nginx.headers",
+            "params": {
+                "enable_hsts": true,
+                "x_frame_options": "DENY",
+                "x_content_type_options": true,
+                "referrer_policy": "no-referrer"
+            },
+            "mfa_code": next_totp,
+            "confirm_pessimistic": true
+        })),
+    )
+    .await;
+    assert_eq!(st_trial, StatusCode::PAYMENT_REQUIRED, "{trial_res}");
+
+    // Step E: Activate `standar` (`max_remediations_per_month = 10`) -> test invalid MFA rejected (`401`) then valid HITL approval
+    {
+        let mut tx = begin_tenant_rls_transaction(&pool, claims.active_tenant_id)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE tenant_subscriptions
+             SET plan_code = 'standar', status = 'active', billing_cycle = 'monthly',
+                 current_period_start = now() - interval '1 day',
+                 current_period_end = now() + interval '29 days'
+             WHERE tenant_id = $1",
+        )
+        .bind(claims.active_tenant_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    let (st_bad_mfa, _) = authed(
+        &app,
+        "POST",
+        "/api/v1/remediations",
+        Some(&owner_token),
+        Some(json!({
+            "agent_id": agent_id,
+            "playbook_id": "nginx.headers",
+            "params": {
+                "enable_hsts": true,
+                "x_frame_options": "DENY",
+                "x_content_type_options": true,
+                "referrer_policy": "no-referrer"
+            },
+            "mfa_code": "000000",
+            "confirm_pessimistic": true
+        })),
+    )
+    .await;
+    assert_eq!(st_bad_mfa, StatusCode::UNAUTHORIZED);
+
+    let (st_ok, ok_res) = authed(
+        &app,
+        "POST",
+        "/api/v1/remediations",
+        Some(&owner_token),
+        Some(json!({
+            "agent_id": agent_id,
+            "playbook_id": "nginx.headers",
+            "params": {
+                "enable_hsts": true,
+                "x_frame_options": "DENY",
+                "x_content_type_options": true,
+                "referrer_policy": "no-referrer"
+            },
+            "mfa_code": next_totp,
+            "confirm_pessimistic": true
+        })),
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::OK, "{ok_res}");
+    let job_id: Uuid = ok_res["data"]["id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(ok_res["data"]["status"], "pending");
+
+    // Step F: Agent polls outbound mTLS heartbeat -> receives signed job -> verifies Ed25519 signature -> reports `rolled_back` with DLP masking
+    let (st_hb2, hb2_res) = agent_call(
+        &app,
+        &hb_path,
+        &proxy_secret,
+        Some(&client_cert_pem),
+        json!({
+            "interval_seconds": 30,
+            "cpu_usage_pct": 15.0,
+            "ram_usage_pct": 43.0,
+            "disk_usage_pct": 35.0,
+            "disk_read_bps": 100,
+            "disk_write_bps": 200,
+            "load_avg_1m": 0.25,
+            "services_healthy": true,
+            "remediation_mode": "remediate_allowlisted"
+        }),
+    )
+    .await;
+    assert_eq!(st_hb2, StatusCode::OK, "{hb2_res}");
+    let pending = hb2_res["data"]["pending_remediations"].as_array().unwrap();
+    assert_eq!(pending.len(), 1);
+    let dispatched = &pending[0];
+    assert_eq!(dispatched["job_id"], job_id.to_string());
+    let canon_params = RemediationCatalogService::parse_and_validate(
+        dispatched["playbook_id"].as_str().unwrap(),
+        &dispatched["params"],
+    )
+    .unwrap()
+    .canonical_params_json();
+    assert!(RemediationSigner::verify_hex(
+        &pub_hex,
+        job_id,
+        claims.active_tenant_id,
+        agent_id,
+        dispatched["playbook_id"].as_str().unwrap(),
+        &canon_params,
+        dispatched["nonce"].as_str().unwrap(),
+        dispatched["expires_at_unix"].as_i64().unwrap(),
+        dispatched["signature_ed25519"].as_str().unwrap(),
+    ));
+
+    let report_path = format!(
+        "/agent/v1/{}/{agent_id}/remediations/{job_id}/report",
+        claims.active_tenant_id
+    );
+    let (st_rep, rep_res) = agent_call(
+        &app,
+        &report_path,
+        &proxy_secret,
+        Some(&client_cert_pem),
+        json!({
+            "status": "rolled_back",
+            "before_state": "# prev config\napi_key=sk_live_SensitiveTokenMustMask123",
+            "after_state": "# prev config\napi_key=sk_live_SensitiveTokenMustMask123",
+            "rollback_performed": true,
+            "error_message": "nginx -t syntax dry-run failed"
+        }),
+    )
+    .await;
+    assert_eq!(st_rep, StatusCode::OK, "{rep_res}");
+
+    let (st_det, det_res) = authed(
+        &app,
+        "GET",
+        &format!("/api/v1/remediations/{job_id}"),
+        Some(&owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(st_det, StatusCode::OK, "{det_res}");
+    assert_eq!(det_res["data"]["status"], "rolled_back");
+    assert_eq!(det_res["data"]["rollback_performed"], true);
+    let stored_before = det_res["data"]["before_state"].as_str().unwrap();
+    assert!(!stored_before.contains("SensitiveTokenMustMask123"));
+    assert!(stored_before.contains("[REDACTED_SECRET]"));
+
+    let mut tx_aud = begin_tenant_rls_transaction(&pool, claims.active_tenant_id)
+        .await
+        .unwrap();
+    let (illegal_cnt, mfa_rej_cnt, rb_cnt): (i64, i64, i64) = sqlx::query_as(
+        "SELECT
+            count(*) FILTER (WHERE action = 'remediation.rejected_illegal_payload'),
+            count(*) FILTER (WHERE action = 'remediation.rejected_invalid_mfa'),
+            count(*) FILTER (WHERE action = 'remediation.rolled_back')
+         FROM audit_logs",
+    )
+    .fetch_one(&mut *tx_aud)
+    .await
+    .unwrap();
+    assert_eq!(illegal_cnt, 3);
+    assert_eq!(mfa_rej_cnt, 1);
+    assert_eq!(rb_cnt, 1);
+    tx_aud.rollback().await.unwrap();
+}
