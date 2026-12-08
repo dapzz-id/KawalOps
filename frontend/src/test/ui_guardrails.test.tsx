@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
-import { AuthProvider } from '../context/AuthContext';
+import { AuthProvider, useAuth } from '../context/AuthContext';
 import { ToastProvider } from '../context/ToastContext';
 import { AuthPage } from '../pages/AuthPage';
 import { AgentOnboardingModal } from '../components/AgentOnboardingModal';
@@ -17,6 +17,7 @@ import { ComplianceReportsPage } from '../pages/ComplianceReportsPage';
 import {
   DEFAULT_PRODUCTION_API_BASE_URL,
   buildApiUrl,
+  isJwtExpired,
   startDirectR2Upload,
 } from '../lib/api';
 import { buildQrSvgPath, buildTotpOtpAuthUri, encodeQrMatrix } from '../lib/qr';
@@ -976,5 +977,142 @@ describe('KawalOps Web SPA UX & Security Guardrails', () => {
     await waitFor(() => {
       expect(writeText).toHaveBeenCalledWith(longCommand);
     });
+  });
+
+  it('shows QueryErrorState on FindingsPage error and logs out cleanly on non-MFA HTTP 401', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+      const url = extractUrl(input);
+      if (url.endsWith('/api/v1/auth/me')) {
+        return Promise.resolve(jsonResponse(envelope(createMe())));
+      }
+      if (url.startsWith('/api/v1/findings')) {
+        return Promise.resolve(
+          jsonResponse({ success: false, error: { code: 'internal_error', message: 'DB timeout' } }, 500),
+        );
+      }
+      return Promise.resolve(jsonResponse(envelope({})));
+    });
+
+    renderWithProviders(<FindingsPage />);
+
+    expect(await screen.findByText('Unable to load findings')).toBeInTheDocument();
+    expect(screen.getByText('DB timeout')).toBeInTheDocument();
+    expect(screen.queryByText('No findings match current filter')).not.toBeInTheDocument();
+    expect(screen.queryByText('0 findings shown')).not.toBeInTheDocument();
+  });
+
+  it('clears expired JWT session on API 401 while keeping wrong remediation MFA 401 logged in', async () => {
+    function b64Url(obj: object) {
+      return btoa(JSON.stringify(obj)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    }
+    const pastJwt = `${b64Url({ alg: 'HS256', typ: 'JWT' })}.${b64Url({
+      exp: Math.floor(Date.now() / 1000) - 60,
+    })}.sig`;
+    const futureJwt = `${b64Url({ alg: 'HS256', typ: 'JWT' })}.${b64Url({
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    })}.sig`;
+
+    expect(isJwtExpired(pastJwt)).toBe(true);
+    expect(isJwtExpired(futureJwt)).toBe(false);
+    expect(isJwtExpired('opaque-test-token')).toBe(false);
+
+    function SessionProbe({ triggerPath, method = 'GET' }: { triggerPath: string; method?: string }) {
+      const { token } = useAuth();
+      return (
+        <div>
+          <span data-testid="session-state">{token ? 'AUTHENTICATED' : 'LOGGED_OUT'}</span>
+          <FindingsPage />
+          <button
+            type="button"
+            onClick={() => {
+              void import('../lib/api').then(({ apiRequest }) =>
+                apiRequest(triggerPath, { method, body: method === 'POST' ? {} : undefined }).catch(
+                  () => {},
+                ),
+              );
+            }}
+          >
+            Trigger Call
+          </button>
+        </div>
+      );
+    }
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const url = extractUrl(input);
+      if (url.endsWith('/api/v1/auth/me')) {
+        return Promise.resolve(jsonResponse(envelope(createMe())));
+      }
+      if (url.startsWith('/api/v1/findings')) {
+        return Promise.resolve(jsonResponse(envelope([sampleFinding])));
+      }
+      if (url.endsWith('/api/v1/remediations') && init?.method === 'POST') {
+        return Promise.resolve(
+          jsonResponse(
+            { success: false, error: { code: 'unauthorized', message: 'Invalid MFA code' } },
+            401,
+          ),
+        );
+      }
+      if (url.endsWith('/api/v1/assets')) {
+        return Promise.resolve(
+          jsonResponse(
+            { success: false, error: { code: 'unauthorized', message: 'Session expired' } },
+            401,
+          ),
+        );
+      }
+      return Promise.resolve(jsonResponse(envelope({})));
+    });
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    // 1. Valid future JWT stays authenticated if POST /api/v1/remediations returns 401 (wrong MFA code)
+    window.localStorage.setItem('kawalops_web_token', futureJwt);
+    const { unmount } = render(
+      <QueryClientProvider client={qc}>
+        <ToastProvider>
+          <AuthProvider>
+            <MemoryRouter>
+              <SessionProbe triggerPath="/api/v1/remediations" method="POST" />
+            </MemoryRouter>
+          </AuthProvider>
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText(sampleFinding.title)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Trigger Call' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('session-state')).toHaveTextContent('AUTHENTICATED');
+    });
+    expect(window.localStorage.getItem('kawalops_web_token')).toBe(futureJwt);
+    unmount();
+
+    // 2. Any general endpoint returning 401 automatically logs out expired session & toasts
+    window.localStorage.setItem('kawalops_web_token', futureJwt);
+    render(
+      <QueryClientProvider
+        client={new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })}
+      >
+        <ToastProvider>
+          <AuthProvider>
+            <MemoryRouter>
+              <SessionProbe triggerPath="/api/v1/assets" method="GET" />
+            </MemoryRouter>
+          </AuthProvider>
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText(sampleFinding.title)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Trigger Call' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('session-state')).toHaveTextContent('LOGGED_OUT');
+    });
+    expect(window.localStorage.getItem('kawalops_web_token')).toBeNull();
+    expect(await screen.findByText('Session expired')).toBeInTheDocument();
   });
 });

@@ -8,6 +8,7 @@ import { useAuth } from '../context/AuthContext';
 import {
   ConfirmActionDialog,
   KpiStripSkeleton,
+  QueryErrorState,
   SectionErrorBoundary,
   StatusBadge,
   TableRowsSkeleton,
@@ -71,6 +72,12 @@ export function ServerDetailPage() {
       <SectionErrorBoundary sectionName="Host Metrics Summary">
         {telemetryQuery.isLoading ? (
           <KpiStripSkeleton />
+        ) : telemetryQuery.isError ? (
+          <QueryErrorState
+            title="Unable to load host telemetry"
+            error={telemetryQuery.error}
+            onRetry={() => void telemetryQuery.refetch()}
+          />
         ) : data ? (
           <div className="grid grid-cols-1 gap-px overflow-hidden rounded-lg border border-line bg-line md:grid-cols-4">
             <div className="h-28 bg-surface p-4">
@@ -128,6 +135,12 @@ export function ServerDetailPage() {
           <h2 className="text-sm font-semibold text-ink">Recent Heartbeat Samples</h2>
           {telemetryQuery.isLoading ? (
             <TableRowsSkeleton rows={5} columns={5} />
+          ) : telemetryQuery.isError ? (
+            <QueryErrorState
+              title="Unable to load heartbeat samples"
+              error={telemetryQuery.error}
+              onRetry={() => void telemetryQuery.refetch()}
+            />
           ) : !data || data.series.length === 0 ? (
             <div className="rounded-lg border border-dashed border-line bg-surface p-6 text-center text-xs text-muted">
               No partitioned server metrics ingested yet for this host.

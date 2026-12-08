@@ -7,6 +7,7 @@ import { useAuth } from '../context/AuthContext';
 import {
   ActionableEmptyState,
   KpiStripSkeleton,
+  QueryErrorState,
   SectionErrorBoundary,
   SeverityBadge,
   StatusBadge,
@@ -93,6 +94,12 @@ export function DashboardPage() {
       <SectionErrorBoundary sectionName="KPI Telemetry Strip">
         {kpiQuery.isLoading ? (
           <KpiStripSkeleton />
+        ) : kpiQuery.isError ? (
+          <QueryErrorState
+            title="Unable to load security posture KPIs"
+            error={kpiQuery.error}
+            onRetry={() => void kpiQuery.refetch()}
+          />
         ) : kpi ? (
           <div className="grid grid-cols-1 gap-px overflow-hidden rounded-lg border border-line bg-line md:grid-cols-4">
             <div className="h-28 bg-surface p-4">
@@ -176,6 +183,12 @@ export function DashboardPage() {
 
           {findingsQuery.isLoading ? (
             <TableRowsSkeleton rows={5} columns={5} />
+          ) : findingsQuery.isError ? (
+            <QueryErrorState
+              title="Unable to load active findings"
+              error={findingsQuery.error}
+              onRetry={() => void findingsQuery.refetch()}
+            />
           ) : openFindings.length === 0 ? (
             <ActionableEmptyState
               title="No active open findings yet"

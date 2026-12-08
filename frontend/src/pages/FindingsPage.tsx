@@ -6,6 +6,7 @@ import { useOptimisticFindingTriage } from '../lib/mutations';
 import { useAuth } from '../context/AuthContext';
 import {
   ActionableEmptyState,
+  QueryErrorState,
   SectionErrorBoundary,
   SeverityBadge,
   StatusBadge,
@@ -117,13 +118,21 @@ export function FindingsPage() {
 
         <div className="ml-auto flex items-center gap-1.5 text-[11px] text-muted">
           <ShieldAlert className="h-3.5 w-3.5 text-signal" />
-          <span>{findings.length} findings shown</span>
+          <span>
+            {findingsQuery.isError ? 'Failed to load findings' : `${findings.length} findings shown`}
+          </span>
         </div>
       </div>
 
       <SectionErrorBoundary sectionName="Findings Triage Table">
         {findingsQuery.isLoading ? (
           <TableRowsSkeleton rows={6} columns={6} />
+        ) : findingsQuery.isError ? (
+          <QueryErrorState
+            title="Unable to load findings"
+            error={findingsQuery.error}
+            onRetry={() => void findingsQuery.refetch()}
+          />
         ) : findings.length === 0 ? (
           <ActionableEmptyState
             title="No findings match current filter"

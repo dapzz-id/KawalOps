@@ -15,6 +15,7 @@ import { useToast } from '../context/ToastContext';
 import {
   ActionableEmptyState,
   ConfirmActionDialog,
+  QueryErrorState,
   SectionErrorBoundary,
   StatusBadge,
   TableRowsSkeleton,
@@ -204,6 +205,12 @@ export function ComplianceReportsPage() {
 
       {profileQuery.isLoading ? (
         <TableRowsSkeleton rows={3} columns={3} />
+      ) : profileQuery.isError ? (
+        <QueryErrorState
+          title="Unable to verify compliance subscription tier"
+          error={profileQuery.error}
+          onRetry={() => void profileQuery.refetch()}
+        />
       ) : isTrialLocked ? (
         <div className="rounded-lg border border-amber-500/40 bg-surface p-5">
           <div className="flex flex-wrap items-center justify-between gap-4">
@@ -297,6 +304,12 @@ export function ComplianceReportsPage() {
           <h2 className="text-sm font-semibold text-ink">Generated Compliance PDF Archive</h2>
           {reportsQuery.isLoading ? (
             <TableRowsSkeleton rows={3} columns={4} />
+          ) : reportsQuery.isError ? (
+            <QueryErrorState
+              title="Unable to load compliance reports"
+              error={reportsQuery.error}
+              onRetry={() => void reportsQuery.refetch()}
+            />
           ) : reports.length === 0 ? (
             <ActionableEmptyState
               title="No compliance PDFs generated yet"

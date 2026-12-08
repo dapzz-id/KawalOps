@@ -7,6 +7,7 @@ import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import {
   ConfirmActionDialog,
+  QueryErrorState,
   SectionErrorBoundary,
   StatusBadge,
   TableRowsSkeleton,
@@ -216,6 +217,12 @@ export function GovernancePage() {
 
           {membersQuery.isLoading ? (
             <TableRowsSkeleton rows={4} columns={4} />
+          ) : membersQuery.isError ? (
+            <QueryErrorState
+              title="Unable to load workspace members"
+              error={membersQuery.error}
+              onRetry={() => void membersQuery.refetch()}
+            />
           ) : (
             <div className="overflow-x-auto rounded-lg border border-line bg-surface">
               <table className="w-full border-collapse text-left text-xs">
@@ -326,6 +333,12 @@ export function GovernancePage() {
             </div>
             {auditLogsQuery.isLoading ? (
               <TableRowsSkeleton rows={5} columns={4} />
+            ) : auditLogsQuery.isError ? (
+              <QueryErrorState
+                title="Unable to load audit trail"
+                error={auditLogsQuery.error}
+                onRetry={() => void auditLogsQuery.refetch()}
+              />
             ) : (
               <div className="overflow-x-auto rounded-lg border border-line bg-surface">
                 <table className="w-full border-collapse text-left text-xs">

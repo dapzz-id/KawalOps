@@ -57,6 +57,35 @@ export function setStoredToken(token: string | null): void {
   }
 }
 
+export function isJwtExpired(token: string, clockSkewSeconds = 0): boolean {
+  const parts = token.split('.');
+  if (parts.length !== 3) return false;
+  try {
+    const normalized = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '=');
+    const payload = JSON.parse(atob(padded)) as { exp?: unknown };
+    return typeof payload.exp === 'number' && payload.exp <= Date.now() / 1000 + clockSkewSeconds;
+  } catch {
+    return false;
+  }
+}
+
+type UnauthorizedListener = () => void;
+const unauthorizedListeners = new Set<UnauthorizedListener>();
+
+export function subscribeUnauthorizedSession(listener: UnauthorizedListener): () => void {
+  unauthorizedListeners.add(listener);
+  return () => {
+    unauthorizedListeners.delete(listener);
+  };
+}
+
+function notifyUnauthorizedSession(): void {
+  for (const listener of unauthorizedListeners) {
+    listener();
+  }
+}
+
 export type ThemeMode = 'dark' | 'light';
 
 export function getStoredTheme(): ThemeMode {
@@ -105,7 +134,9 @@ export async function apiRequest<T>(
     headers?: Record<string, string>;
   } = {},
 ): Promise<T> {
-  const token = options.token !== undefined ? options.token : getStoredToken();
+  const usedStoredSession = options.token === undefined;
+  const token = usedStoredSession ? getStoredToken() : options.token;
+  const method = (options.method ?? 'GET').toUpperCase();
   const headers: Record<string, string> = {
     'X-KawalOps-Client': 'web',
     ...options.headers,
@@ -119,7 +150,7 @@ export async function apiRequest<T>(
   }
 
   const response = await fetch(buildApiUrl(path), {
-    method: options.method ?? 'GET',
+    method,
     headers,
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
   });
@@ -127,6 +158,15 @@ export async function apiRequest<T>(
   const json = (await response.json().catch(() => null)) as ApiEnvelope<T> | null;
 
   if (!response.ok || !json || !json.success) {
+    if (response.status === 401 && usedStoredSession && token) {
+      const cleanPath = path.split('?')[0];
+      const normalizedPath = cleanPath.startsWith('/') ? cleanPath : `/${cleanPath}`;
+      // `POST /api/v1/remediations` returns HTTP 401 when the entered 6-digit MFA code is wrong.
+      const isMfaChallengeOnly = method === 'POST' && normalizedPath === '/api/v1/remediations';
+      if (!isMfaChallengeOnly || isJwtExpired(token)) {
+        notifyUnauthorizedSession();
+      }
+    }
     const code = json?.error?.code ?? `http_${response.status}`;
     const message = json?.error?.message ?? `Request failed (${response.status})`;
     throw new ApiClientError(response.status, code, message);

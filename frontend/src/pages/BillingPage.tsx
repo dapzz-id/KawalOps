@@ -12,6 +12,7 @@ import {
   ActionableEmptyState,
   ConfirmActionDialog,
   KpiStripSkeleton,
+  QueryErrorState,
   SectionErrorBoundary,
   StatusBadge,
   TableRowsSkeleton,
@@ -164,6 +165,12 @@ export function BillingPage() {
       <SectionErrorBoundary sectionName="Active Subscription Status">
         {profileQuery.isLoading ? (
           <KpiStripSkeleton />
+        ) : profileQuery.isError ? (
+          <QueryErrorState
+            title="Unable to load subscription profile"
+            error={profileQuery.error}
+            onRetry={() => void profileQuery.refetch()}
+          />
         ) : profile ? (
           <div className="grid grid-cols-1 gap-px overflow-hidden rounded-lg border border-line bg-line md:grid-cols-4">
             <div className="h-28 bg-surface p-4">
@@ -376,6 +383,12 @@ export function BillingPage() {
 
           {invoicesQuery.isLoading ? (
             <TableRowsSkeleton rows={3} columns={6} />
+          ) : invoicesQuery.isError ? (
+            <QueryErrorState
+              title="Unable to load billing invoices"
+              error={invoicesQuery.error}
+              onRetry={() => void invoicesQuery.refetch()}
+            />
           ) : invoices.length === 0 ? (
             <ActionableEmptyState
               title="No billing invoices yet"

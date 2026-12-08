@@ -145,6 +145,42 @@ export function ActionableEmptyState({
   );
 }
 
+export function QueryErrorState({
+  title = 'Unable to load section data',
+  error,
+  onRetry,
+}: {
+  title?: string;
+  error: unknown;
+  onRetry?: () => void;
+}) {
+  const message =
+    error instanceof Error && error.message
+      ? error.message
+      : 'Request failed or your session needs re-authentication.';
+  return (
+    <div
+      role="alert"
+      className="rounded-lg border border-rose-500/40 bg-rose-500/5 px-6 py-6 text-center"
+    >
+      <div className="mx-auto flex max-w-md flex-col items-center gap-2">
+        <AlertTriangle className="h-5 w-5 text-rose-400" />
+        <h3 className="text-sm font-semibold text-ink">{title}</h3>
+        <p className="text-xs text-muted">{message}</p>
+        {onRetry && (
+          <button
+            type="button"
+            onClick={onRetry}
+            className="mt-2 rounded border border-line bg-elevated px-3 py-1.5 text-xs font-medium text-ink hover:border-signal"
+          >
+            Retry
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function SeverityBadge({ severity }: { severity: FindingSeverity }) {
   const tone: Record<FindingSeverity, string> = {
     critical: 'border-rose-500/40 bg-rose-500/10 text-rose-400',

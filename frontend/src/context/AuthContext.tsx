@@ -1,13 +1,16 @@
-import React, { createContext, useCallback, useContext, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   apiRequest,
   applyTheme,
   getStoredTheme,
   getStoredToken,
+  isJwtExpired,
   setStoredToken,
+  subscribeUnauthorizedSession,
   type ThemeMode,
 } from '../lib/api';
+import { useOptionalToast } from './ToastContext';
 import type { AuthMeResponse } from '../types/api';
 
 interface AuthContextValue {
@@ -26,7 +29,17 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const queryClient = useQueryClient();
-  const [token, setTokenState] = useState<string | null>(() => getStoredToken());
+  const toast = useOptionalToast();
+  const [token, setTokenState] = useState<string | null>(() => {
+    const stored = getStoredToken();
+    if (stored && isJwtExpired(stored)) {
+      setStoredToken(null);
+      return null;
+    }
+    return stored;
+  });
+  const tokenRef = useRef<string | null>(token);
+  tokenRef.current = token;
   const [theme, setTheme] = useState<ThemeMode>(() => {
     const initial = getStoredTheme();
     applyTheme(initial);
@@ -35,6 +48,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const setSessionToken = useCallback(
     (next: string | null) => {
+      tokenRef.current = next;
       setStoredToken(next);
       setTokenState(next);
       if (!next) {
@@ -45,6 +59,44 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     },
     [queryClient],
   );
+
+  const expireSession = useCallback(() => {
+    if (!tokenRef.current) return;
+    setSessionToken(null);
+    toast?.pushToast({
+      variant: 'info',
+      title: 'Session expired',
+      message: 'Please sign in again to continue.',
+    });
+  }, [setSessionToken, toast]);
+
+  useEffect(() => subscribeUnauthorizedSession(expireSession), [expireSession]);
+
+  useEffect(() => {
+    if (!token) return;
+    if (isJwtExpired(token)) {
+      expireSession();
+      return;
+    }
+
+    function handleResume() {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      const current = tokenRef.current;
+      if (!current) return;
+      if (isJwtExpired(current)) {
+        expireSession();
+      } else {
+        void queryClient.refetchQueries({ queryKey: ['auth', 'me'], stale: true });
+      }
+    }
+
+    document.addEventListener('visibilitychange', handleResume);
+    window.addEventListener('focus', handleResume);
+    return () => {
+      document.removeEventListener('visibilitychange', handleResume);
+      window.removeEventListener('focus', handleResume);
+    };
+  }, [token, expireSession, queryClient]);
 
   const toggleTheme = useCallback(() => {
     setTheme((prev) => {
@@ -63,7 +115,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return await apiRequest<AuthMeResponse>('/api/v1/auth/me', { token });
       } catch (err) {
         if ((err as { status?: number })?.status === 401) {
-          setSessionToken(null);
+          expireSession();
         }
         throw err;
       }

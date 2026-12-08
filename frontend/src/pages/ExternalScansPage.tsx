@@ -26,6 +26,7 @@ import { MultiStageQueueStepper } from '../components/MultiStageQueueStepper';
 import {
   ActionableEmptyState,
   ConfirmActionDialog,
+  QueryErrorState,
   SectionErrorBoundary,
   StatusBadge,
   TableRowsSkeleton,
@@ -309,6 +310,12 @@ export function ExternalScansPage() {
 
           {assetsQuery.isLoading ? (
             <TableRowsSkeleton rows={2} columns={2} />
+          ) : assetsQuery.isError ? (
+            <QueryErrorState
+              title="Unable to load external assets"
+              error={assetsQuery.error}
+              onRetry={() => void assetsQuery.refetch()}
+            />
           ) : externalAssets.length > 0 ? (
             <div className="space-y-3 text-xs">
               <div>
@@ -577,6 +584,12 @@ export function ExternalScansPage() {
           </h2>
           {scansQuery.isLoading ? (
             <TableRowsSkeleton rows={3} columns={4} />
+          ) : scansQuery.isError ? (
+            <QueryErrorState
+              title="Unable to load external scan runs"
+              error={scansQuery.error}
+              onRetry={() => void scansQuery.refetch()}
+            />
           ) : scans.length === 0 ? (
             <ActionableEmptyState
               title="No external scans launched yet"

@@ -7,6 +7,7 @@ import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import {
   ActionableEmptyState,
+  QueryErrorState,
   SectionErrorBoundary,
   TableRowsSkeleton,
 } from '../components/UiPrimitives';
@@ -212,6 +213,12 @@ export function NotificationsPage() {
 
           {channelsQuery.isLoading ? (
             <TableRowsSkeleton rows={3} columns={4} />
+          ) : channelsQuery.isError ? (
+            <QueryErrorState
+              title="Unable to load notification channels"
+              error={channelsQuery.error}
+              onRetry={() => void channelsQuery.refetch()}
+            />
           ) : channels.length === 0 ? (
             <ActionableEmptyState
               title="No external notification channels configured"
@@ -306,6 +313,12 @@ export function NotificationsPage() {
 
           {mobileDevicesQuery.isLoading ? (
             <TableRowsSkeleton rows={2} columns={4} />
+          ) : mobileDevicesQuery.isError ? (
+            <QueryErrorState
+              title="Unable to load mobile companion devices"
+              error={mobileDevicesQuery.error}
+              onRetry={() => void mobileDevicesQuery.refetch()}
+            />
           ) : devices.length === 0 ? (
             <div className="rounded-lg border border-dashed border-line bg-surface p-5 text-xs text-muted">
               No Android companion devices linked to your user yet. Signing in from the KawalOps

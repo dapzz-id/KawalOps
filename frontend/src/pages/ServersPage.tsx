@@ -12,6 +12,7 @@ import { useToast } from '../context/ToastContext';
 import {
   ActionableEmptyState,
   ConfirmActionDialog,
+  QueryErrorState,
   SectionErrorBoundary,
   StatusBadge,
   TableRowsSkeleton,
@@ -134,6 +135,12 @@ export function ServersPage() {
       <SectionErrorBoundary sectionName="Assets Inventory">
         {assetsQuery.isLoading ? (
           <TableRowsSkeleton rows={5} columns={6} />
+        ) : assetsQuery.isError ? (
+          <QueryErrorState
+            title="Unable to load monitored assets"
+            error={assetsQuery.error}
+            onRetry={() => void assetsQuery.refetch()}
+          />
         ) : assets.length === 0 ? (
           <ActionableEmptyState
             title="No monitored assets in this filter"

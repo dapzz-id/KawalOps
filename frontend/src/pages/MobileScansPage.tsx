@@ -22,6 +22,7 @@ import {
 import {
   ActionableEmptyState,
   ConfirmActionDialog,
+  QueryErrorState,
   SectionErrorBoundary,
   StatusBadge,
   TableRowsSkeleton,
@@ -224,6 +225,12 @@ export function MobileScansPage() {
 
       {profileQuery.isLoading ? (
         <TableRowsSkeleton rows={3} columns={3} />
+      ) : profileQuery.isError ? (
+        <QueryErrorState
+          title="Unable to verify mobile scan quota"
+          error={profileQuery.error}
+          onRetry={() => void profileQuery.refetch()}
+        />
       ) : isTrialLocked ? (
         <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-5">
           <div className="flex flex-wrap items-center justify-between gap-4">
@@ -400,6 +407,12 @@ export function MobileScansPage() {
           </h2>
           {scansQuery.isLoading ? (
             <TableRowsSkeleton rows={3} columns={4} />
+          ) : scansQuery.isError ? (
+            <QueryErrorState
+              title="Unable to load mobile static scans"
+              error={scansQuery.error}
+              onRetry={() => void scansQuery.refetch()}
+            />
           ) : scans.length === 0 ? (
             <ActionableEmptyState
               title="No mobile static scans recorded"
