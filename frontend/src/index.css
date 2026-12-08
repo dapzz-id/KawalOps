@@ -4,27 +4,203 @@
 
 :root,
 :root[data-theme='dark'] {
-  --bg-canvas: #090d12;
-  --bg-surface: #0f1620;
-  --bg-elevated: #151f2c;
-  --border-hairline: rgba(148, 163, 184, 0.16);
-  --text-primary: #e6edf5;
-  --text-muted: #8a99ad;
-  --accent: #38bdf8;
+  color-scheme: dark;
+  --bg-canvas: #0e1828;
+  --bg-surface: #162235;
+  --bg-elevated: #202e44;
+  --border-hairline: #354862;
+  --text-primary: #f1f6fd;
+  --text-muted: #bac9dd;
+  --accent: #8bd0ff;
+  --accent-ink: #10273a;
+  --rail: #13243a;
+  --rail-text: #eaf3ff;
+  --rail-muted: #c0d0e4;
   --shimmer-base: rgba(30, 41, 59, 0.72);
   --shimmer-highlight: rgba(71, 85, 105, 0.35);
 }
 
 :root[data-theme='light'] {
-  --bg-canvas: #f5f7fa;
+  color-scheme: light;
+  --bg-canvas: #f3f6fa;
   --bg-surface: #ffffff;
   --bg-elevated: #eef2f7;
   --border-hairline: #d7e0ea;
-  --text-primary: #0f172a;
+  --text-primary: #13243a;
   --text-muted: #475569;
-  --accent: #0369a1;
+  --accent: #07599d;
+  --accent-ink: #ffffff;
   --shimmer-base: #e2e8f0;
   --shimmer-highlight: #f8fafc;
+}
+
+@layer base {
+  body {
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    line-height: 1.55;
+  }
+
+  :where(button, a[href], input, select, textarea, [tabindex]):focus-visible {
+    outline: 3px solid var(--accent);
+    outline-offset: 2px;
+  }
+}
+
+/* Existing screens share the same reading scale and interactive controls. */
+.workspace-content, .auth-shell {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+:is(.workspace-content, .auth-shell) :is(.text-xs, .text-sm, form, label) {
+  font-size: 1rem;
+  line-height: 1.5;
+}
+
+:is(.workspace-content, .auth-shell) :is([class~="text-[10px]"], [class~="text-[11px]"]) {
+  font-size: .875rem;
+  line-height: 1.45;
+  letter-spacing: normal;
+}
+
+:is(.workspace-content, .auth-shell) h1 {
+  font-size: clamp(1.65rem, 1.25rem + 1.4vw, 2.3rem);
+  line-height: 1.16;
+  letter-spacing: -.035em;
+}
+
+.workspace-content :is(h2, h3) {
+  font-size: 1.125rem;
+  line-height: 1.35;
+}
+
+:is(.workspace-content, .auth-shell) :is(button, a[class*="border"], input:not([type="checkbox"]):not([type="radio"]), select, textarea),
+.workspace-header button, .workspace-rail :is(button, select, a) {
+  min-height: 44px;
+  min-width: 44px;
+  max-width: 100%;
+}
+
+:is(.workspace-content, .auth-shell) :is(button, a[class*="border"]) {
+  white-space: normal;
+}
+
+:is(.workspace-content, .auth-shell, .workspace-header, .workspace-rail) :focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.workspace-rail {
+  color-scheme: dark;
+  --bg-surface: var(--rail);
+  --bg-elevated: #213853;
+  --border-hairline: #415975;
+  --text-primary: var(--rail-text);
+  --text-muted: var(--rail-muted);
+  --accent: #8bd0ff;
+}
+
+.workspace-content .overflow-x-auto:has(table) {
+  max-width: 100%;
+  overscroll-behavior-inline: contain;
+}
+
+.workspace-content table {
+  min-width: 38rem;
+}
+
+.workspace-content th,
+.workspace-content td > span.inline-flex {
+  white-space: nowrap;
+}
+
+.workspace-content :where(.grid, .flex) > * {
+  min-width: 0;
+}
+
+.workspace-content pre {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.workspace-content [role="dialog"] > :is(.bg-surface, .bg-canvas):not(.finding-panel) {
+  max-height: calc(100dvh - 2rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.workspace-content .dialog-actions {
+  position: sticky;
+  bottom: 0;
+  flex-wrap: wrap;
+  background: var(--bg-surface);
+}
+
+.bg-signal.text-slate-950 {
+  color: var(--accent-ink);
+}
+
+:root[data-theme="light"] :is(.text-rose-200, .text-rose-300, .text-rose-400) { color: #9c2442; }
+:root[data-theme="light"] .text-rose-500 { color: #9c2442; }
+:root[data-theme="light"] :is(.text-orange-200, .text-orange-300, .text-orange-400) { color: #8d3b0e; }
+:root[data-theme="light"] :is(.text-amber-200, .text-amber-300, .text-amber-400) { color: #754707; }
+:root[data-theme="light"] :is(.text-emerald-200, .text-emerald-300, .text-emerald-400) { color: #126747; }
+:root[data-theme="light"] :is(.text-sky-200, .text-sky-300, .text-sky-400) { color: #125e91; }
+:root[data-theme="light"] :is(.text-violet-200, .text-violet-300, .text-violet-400) { color: #60419e; }
+:root[data-theme="light"] .workspace-rail .text-emerald-400 { color: #6ee7b7; }
+:root[data-theme="light"] .workspace-rail .text-amber-400 { color: #fcd34d; }
+
+.auth-shell {
+  background: linear-gradient(165deg, var(--bg-elevated), var(--bg-canvas) 60%);
+}
+
+.workspace-nav-dialog::backdrop {
+  background: rgb(5 13 24 / .65);
+}
+
+.workspace-rail {
+  overflow-y: auto;
+}
+
+.workspace-rail nav {
+  min-height: 4rem;
+}
+
+.workspace-rail a[aria-current="page"] {
+  border-color: #52749b;
+  background: #213853;
+}
+
+.workspace-content h1 + p, .auth-shell h1 + p {
+  margin-top: .45rem;
+}
+
+.workspace-content h1 + p {
+  max-width: 65ch;
+}
+
+.workspace-content .finding-panel > :first-child {
+  max-height: 45dvh;
+  overflow-y: auto;
+}
+
+.dashboard-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  gap: .75rem;
+}
+
+.dashboard-metric {
+  min-height: 8.25rem;
+  border: 1px solid var(--border-hairline);
+  border-top: 3px solid var(--border-hairline);
+  border-radius: .75rem;
+  background: var(--bg-surface);
+  padding: 1rem;
+}
+
+.dashboard-metric--priority {
+  border-top-color: var(--accent);
 }
 
 @layer utilities {
@@ -56,5 +232,9 @@
 @media (prefers-reduced-motion: reduce) {
   .skeleton-shimmer {
     animation: none;
+  }
+
+  :is(.workspace-content, .workspace-rail, .auth-shell) .transition-colors {
+    transition: none;
   }
 }

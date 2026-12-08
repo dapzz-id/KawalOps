@@ -58,7 +58,7 @@ export function MultiStageQueueStepper({
         </div>
       </div>
 
-      <ol className="grid grid-cols-1 gap-2 sm:grid-cols-5">
+      <ol className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-5">
         {stages.map((st, idx) => {
           const isDone = completedAll || idx < activeIdx;
           const isCurrent = !completedAll && !failed && idx === activeIdx;

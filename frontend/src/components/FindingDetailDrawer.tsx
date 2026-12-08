@@ -8,7 +8,7 @@ import {
 } from '../lib/mutations';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
-import { ConfirmActionDialog, SeverityBadge, StatusBadge } from './UiPrimitives';
+import { ConfirmActionDialog, SeverityBadge, StatusBadge, useDialogFocus } from './UiPrimitives';
 import { RemediationApprovalModal } from './RemediationApprovalModal';
 import type {
   AssetTelemetryResponse,
@@ -54,6 +54,7 @@ export function FindingDetailDrawer({
   });
 
   const activeFinding = detailQuery.data ?? finding;
+  const closeButton = useDialogFocus(Boolean(activeFinding));
 
   const copilotSavedQuery = useQuery({
     queryKey: ['finding', activeFinding?.id, 'copilot', locale],
@@ -99,20 +100,15 @@ export function FindingDetailDrawer({
     },
   });
 
-  if (!activeFinding) return null;
-
-  const canTriage = hasPermission('finding.triage');
-  const canAcceptRisk = hasPermission('finding.disposition');
-  const copilotData = copilotSavedQuery.data ?? null;
-
+  const assetId = activeFinding?.asset_id;
   const telemetryQuery = useQuery({
-    queryKey: ['asset', activeFinding.asset_id, 'telemetry'],
-    enabled: Boolean(activeFinding.asset_id),
+    queryKey: ['asset', assetId, 'telemetry'],
+    enabled: Boolean(assetId),
     retry: false,
     queryFn: async () => {
       try {
         return await apiRequest<AssetTelemetryResponse>(
-          `/api/v1/assets/${activeFinding.asset_id}/telemetry`,
+          `/api/v1/assets/${assetId}/telemetry`,
         );
       } catch {
         return null;
@@ -138,6 +134,11 @@ export function FindingDetailDrawer({
       ),
   });
 
+  if (!activeFinding) return null;
+
+  const canTriage = hasPermission('finding.triage');
+  const canAcceptRisk = hasPermission('finding.disposition');
+  const copilotData = copilotSavedQuery.data ?? null;
   const agentRemediations = (remediationsQuery.data ?? []).slice(0, 5);
 
   async function copySnippet(snippet: string) {
@@ -179,9 +180,9 @@ export function FindingDetailDrawer({
       aria-label={`Finding details for ${activeFinding.title}`}
       className="fixed inset-0 z-40 flex justify-end bg-black/60 backdrop-blur-sm"
     >
-      <div className="flex h-full w-full max-w-2xl flex-col border-l border-line bg-surface shadow-2xl">
+      <div className="finding-panel flex h-full w-full max-w-2xl flex-col border-l border-line bg-surface shadow-2xl">
         {/* Drawer Header */}
-        <div className="flex items-start justify-between gap-4 border-b border-line px-5 py-4">
+        <div className="flex items-start justify-between gap-2 border-b border-line px-3 py-3 sm:gap-4 sm:px-5">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <SeverityBadge severity={activeFinding.severity} />
@@ -197,15 +198,16 @@ export function FindingDetailDrawer({
           </div>
           <button
             type="button"
+            ref={closeButton}
             onClick={onClose}
-            className="rounded p-1 text-muted hover:text-ink"
-            aria-label="Close finding drawer"
+            className="grid shrink-0 place-items-center rounded-lg text-muted hover:bg-elevated hover:text-ink"
+            aria-label="Tutup detail temuan"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="flex-1 space-y-6 overflow-y-auto p-5">
+        <div className="min-h-0 flex-1 space-y-6 overflow-y-auto p-3 sm:p-5">
           {/* Metadata Grid */}
           <dl className="grid grid-cols-2 gap-3 rounded-lg border border-line bg-elevated p-3.5 text-xs sm:grid-cols-4">
             <div>

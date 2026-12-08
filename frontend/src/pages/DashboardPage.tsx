@@ -61,15 +61,15 @@ export function DashboardPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-line bg-surface p-5 sm:p-7">
         <div>
-          <h1 className="text-lg font-bold tracking-tight text-ink">Security Posture Overview</h1>
+          <h1 className="text-lg font-bold tracking-tight text-ink">Ringkasan keamanan</h1>
           <p className="text-xs text-muted">
-            Aggregated telemetry, server readiness, and prioritized risk queue
+            Pantau kesehatan server dan temuan yang perlu ditangani.
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {hasPermission('agent.enroll') && pendingServers[0] && (
             <button
               type="button"
@@ -77,7 +77,7 @@ export function DashboardPage() {
               className="inline-flex items-center gap-1.5 rounded-md border border-signal/40 bg-signal/15 px-3 py-1.5 text-xs font-semibold text-signal hover:bg-signal/25"
             >
               <Plus className="h-3.5 w-3.5" />
-              Install Pending Agent
+              Pasang agen
             </button>
           )}
           <Link
@@ -85,7 +85,7 @@ export function DashboardPage() {
             className="inline-flex items-center gap-1.5 rounded-md border border-line bg-elevated px-3 py-1.5 text-xs font-medium text-ink hover:border-signal/50"
           >
             <Server className="h-3.5 w-3.5 text-signal" />
-            Manage Assets
+            Kelola server
           </Link>
         </div>
       </div>
@@ -96,58 +96,58 @@ export function DashboardPage() {
           <KpiStripSkeleton />
         ) : kpiQuery.isError ? (
           <QueryErrorState
-            title="Unable to load security posture KPIs"
+            title="Ringkasan keamanan gagal dimuat"
             error={kpiQuery.error}
             onRetry={() => void kpiQuery.refetch()}
           />
         ) : kpi ? (
-          <div className="grid grid-cols-1 gap-px overflow-hidden rounded-lg border border-line bg-line md:grid-cols-4">
-            <div className="h-28 bg-surface p-4">
-              <p className="text-[11px] font-medium uppercase tracking-wider text-muted">
-                Security Posture
+          <div className="dashboard-metrics">
+            <div className="dashboard-metric dashboard-metric--priority">
+              <p className="text-base font-semibold text-ink">
+                Kesehatan server
               </p>
-              <p className="mt-2 font-mono text-3xl font-bold tabular-nums text-ink">
+              <div className="mt-2 flex flex-wrap items-baseline gap-x-2 gap-y-1 tabular-nums">
+                <span className="text-3xl font-bold text-emerald-400">{kpi.servers.active}</span>
+                <span className="text-xs text-muted">Aktif</span>
+                <span className="text-lg font-semibold text-rose-400">{kpi.servers.offline}</span>
+                <span className="text-xs text-muted">Offline</span>
+              </div>
+              <p className="mt-1.5 text-[11px] text-muted">Status koneksi agen melalui mTLS</p>
+            </div>
+
+            <div className="dashboard-metric dashboard-metric--priority">
+              <p className="text-base font-semibold text-ink">
+                Temuan terbuka
+              </p>
+              <div className="mt-2 flex flex-wrap items-baseline gap-x-2 gap-y-1 tabular-nums">
+                <span className="text-3xl font-bold text-rose-400">{kpi.findings.critical}</span>
+                <span className="text-xs text-muted">Kritis</span>
+                <span className="text-2xl font-bold text-orange-400">{kpi.findings.high}</span>
+                <span className="text-xs text-muted">Tinggi</span>
+              </div>
+              <p className="mt-1.5 text-[11px] text-muted">
+                {kpi.findings.medium} sedang, {kpi.findings.low} rendah
+              </p>
+            </div>
+
+            <div className="dashboard-metric">
+              <p className="text-base font-semibold text-ink">
+                Skor keamanan
+              </p>
+              <p className="mt-2 text-3xl font-bold tabular-nums text-ink">
                 {kpi.has_data ? `${kpi.security_posture_score}` : '—'}
                 {kpi.has_data && <span className="ml-1 text-sm font-normal text-muted">/ 100</span>}
               </p>
               <p className="mt-1.5 text-[11px] text-muted">
-                {kpi.counted_assets} assets evaluated
+                {kpi.counted_assets} aset telah dinilai
               </p>
             </div>
 
-            <div className="h-28 bg-surface p-4">
-              <p className="text-[11px] font-medium uppercase tracking-wider text-muted">
-                Fleet Servers
+            <div className="dashboard-metric">
+              <p className="text-base font-semibold text-ink">
+                Kuota AI Copilot
               </p>
-              <div className="mt-2 flex items-baseline gap-3 font-mono tabular-nums">
-                <span className="text-3xl font-bold text-emerald-400">{kpi.servers.active}</span>
-                <span className="text-xs text-muted">online</span>
-                <span className="text-lg font-semibold text-rose-400">{kpi.servers.offline}</span>
-                <span className="text-xs text-muted">offline</span>
-              </div>
-              <p className="mt-1.5 text-[11px] text-muted">Read-only mTLS heartbeat status</p>
-            </div>
-
-            <div className="h-28 bg-surface p-4">
-              <p className="text-[11px] font-medium uppercase tracking-wider text-muted">
-                Critical & High Open
-              </p>
-              <div className="mt-2 flex items-baseline gap-3 font-mono tabular-nums">
-                <span className="text-3xl font-bold text-rose-400">{kpi.findings.critical}</span>
-                <span className="text-xs text-muted">crit</span>
-                <span className="text-2xl font-bold text-orange-400">{kpi.findings.high}</span>
-                <span className="text-xs text-muted">high</span>
-              </div>
-              <p className="mt-1.5 text-[11px] text-muted">
-                {kpi.findings.medium} medium • {kpi.findings.low} low
-              </p>
-            </div>
-
-            <div className="h-28 bg-surface p-4">
-              <p className="text-[11px] font-medium uppercase tracking-wider text-muted">
-                AI Copilot Quota
-              </p>
-              <p className="mt-2 font-mono text-2xl font-bold tabular-nums text-ink">
+              <p className="mt-2 text-2xl font-bold tabular-nums text-ink">
                 {profileQuery.data
                   ? `${profileQuery.data.quotas.ai_queries_monthly.used} / ${
                       profileQuery.data.quotas.ai_queries_monthly.limit ?? '∞'
@@ -155,9 +155,9 @@ export function DashboardPage() {
                   : '—'}
               </p>
               <p className="mt-1.5 text-[11px] text-muted">
-                Plan: {profileQuery.data?.subscription.plan_name ?? 'Trial'} (
+                Paket {profileQuery.data?.subscription.plan_name ?? 'Trial'} (
                 {profileQuery.data?.quotas.server_agents.used ?? 0}/
-                {profileQuery.data?.quotas.server_agents.limit ?? '∞'} agents)
+                {profileQuery.data?.quotas.server_agents.limit ?? '∞'} agen)
               </p>
             </div>
           </div>
@@ -167,16 +167,16 @@ export function DashboardPage() {
       {/* Priority Findings Table */}
       <SectionErrorBoundary sectionName="Priority Risk Queue">
         <div className="space-y-3">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
               <ShieldAlert className="h-4 w-4 text-signal" />
-              <h2 className="text-sm font-semibold text-ink">Top Active Findings</h2>
+              <h2 className="text-sm font-semibold text-ink">Temuan yang perlu ditinjau</h2>
             </div>
             <Link
               to="/findings"
               className="inline-flex items-center gap-1 text-xs font-medium text-signal hover:underline"
             >
-              View full triage board
+              Lihat semua temuan
               <ArrowRight className="h-3 w-3" />
             </Link>
           </div>
@@ -185,29 +185,29 @@ export function DashboardPage() {
             <TableRowsSkeleton rows={5} columns={5} />
           ) : findingsQuery.isError ? (
             <QueryErrorState
-              title="Unable to load active findings"
+              title="Temuan aktif gagal dimuat"
               error={findingsQuery.error}
               onRetry={() => void findingsQuery.refetch()}
             />
           ) : openFindings.length === 0 ? (
             <ActionableEmptyState
-              title="No active open findings yet"
-              description="Enroll a Linux server agent or verify a production domain to start ingesting telemetry and CVE matches."
-              actionLabel={hasPermission('asset.write') ? 'Register First Server' : undefined}
+              title="Belum ada temuan terbuka"
+              description="Daftarkan agen Linux atau verifikasi domain untuk mulai memantau data keamanan dan temuan CVE."
+              actionLabel={hasPermission('asset.write') ? 'Daftarkan server' : undefined}
               onAction={
                 hasPermission('asset.write') ? () => navigate('/servers') : undefined
               }
             />
           ) : (
-            <div className="overflow-x-auto rounded-lg border border-line bg-surface">
+            <div role="region" aria-label="Temuan yang perlu ditinjau" tabIndex={0} className="overflow-x-auto rounded-lg border border-line bg-surface">
               <table className="w-full border-collapse text-left text-xs">
                 <thead className="border-b border-line bg-elevated text-[11px] uppercase tracking-wider text-muted">
                   <tr>
-                    <th className="px-4 py-2.5">Severity</th>
-                    <th className="px-4 py-2.5">Finding</th>
-                    <th className="px-4 py-2.5">Risk</th>
+                    <th className="px-4 py-2.5">Keparahan</th>
+                    <th className="px-4 py-2.5">Temuan</th>
+                    <th className="px-4 py-2.5">Risiko</th>
                     <th className="px-4 py-2.5">Status</th>
-                    <th className="px-4 py-2.5">Last Seen</th>
+                    <th className="px-4 py-2.5">Terakhir terlihat</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-line">
@@ -220,8 +220,10 @@ export function DashboardPage() {
                       <td className="px-4 py-2">
                         <SeverityBadge severity={finding.severity} />
                       </td>
-                      <td className="max-w-md truncate px-4 py-2 font-medium text-ink">
-                        {finding.title}
+                      <td className="max-w-md px-4 py-2">
+                        <button type="button" className="text-left font-semibold text-ink hover:text-signal">
+                          {finding.title}
+                        </button>
                       </td>
                       <td className="px-4 py-2 font-mono tabular-nums text-ink">
                         {finding.contextual_risk_score.toFixed(1)}

@@ -71,9 +71,9 @@ export function FindingsPage() {
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-lg font-bold tracking-tight text-ink">Findings & Triage Queue</h1>
+          <h1 className="text-lg font-bold tracking-tight text-ink">Temuan keamanan</h1>
           <p className="text-xs text-muted">
-            Prioritized by contextual risk score; quick triage runs optimistically with rollback on error
+            Tinjau temuan berdasarkan skor risiko dan perbarui status tindak lanjut.
           </p>
         </div>
       </div>
@@ -146,7 +146,7 @@ export function FindingsPage() {
             }}
           />
         ) : (
-          <div className="overflow-x-auto rounded-lg border border-line bg-surface">
+          <div role="region" aria-label="Daftar temuan keamanan" tabIndex={0} className="overflow-x-auto rounded-lg border border-line bg-surface">
             <table className="w-full border-collapse text-left text-xs">
               <thead className="border-b border-line bg-elevated text-[11px] uppercase tracking-wider text-muted">
                 <tr>
@@ -168,7 +168,7 @@ export function FindingsPage() {
                       <button
                         type="button"
                         onClick={() => setSelectedFinding(finding)}
-                        className="truncate text-left font-semibold text-ink hover:text-signal"
+                        className="text-left font-semibold text-ink hover:text-signal"
                       >
                         {finding.title}
                       </button>

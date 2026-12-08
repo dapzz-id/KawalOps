@@ -145,6 +145,30 @@ afterEach(() => {
 });
 
 describe('KawalOps Web SPA UX & Security Guardrails', () => {
+  it('opens a finding from the list and restores focus after the panel closes', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = extractUrl(input);
+      if (url.endsWith('/api/v1/auth/me')) return jsonResponse(envelope(createMe()));
+      if (url.endsWith('/api/v1/findings')) return jsonResponse(envelope([sampleFinding]));
+      if (url.endsWith(`/api/v1/findings/${sampleFinding.id}`)) {
+        return jsonResponse(envelope(sampleFinding));
+      }
+      if (url.includes('/copilot?')) return new Response(null, { status: 404 });
+      return jsonResponse(envelope({}));
+    });
+    renderWithProviders(<FindingsPage />);
+
+    const opener = await screen.findByRole('button', { name: sampleFinding.title });
+    opener.focus();
+    fireEvent.click(opener);
+    const close = await screen.findByRole('button', { name: 'Tutup detail temuan' });
+    expect(close).toHaveFocus();
+
+    fireEvent.click(close);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(opener).toHaveFocus();
+  });
+
   it('optimistically updates finding triage immediately and rolls back with Retry toast on server error', async () => {
     let resolvePatchResponse: ((res: Response) => void) | null = null;
 
@@ -439,7 +463,7 @@ describe('KawalOps Web SPA UX & Security Guardrails', () => {
     );
 
     expect(await screen.findByText('Billing Access Restricted')).toBeInTheDocument();
-    expect(screen.queryByRole('link', { name: /Billing & Plans/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Paket dan tagihan' })).not.toBeInTheDocument();
   });
 
   it('tracks 0-100% direct-to-R2 progress via XMLHttpRequest with cancel abort and renders MultiStageQueueStepper Concurrency = 1', async () => {
@@ -818,7 +842,7 @@ describe('KawalOps Web SPA UX & Security Guardrails', () => {
     );
   });
 
-  it('auto-generates and renders local TOTP QR code immediately after Register Workspace', async () => {
+  it('auto-generates and renders local TOTP QR code immediately after Daftar organisasi', async () => {
     const calledUrls: string[] = [];
 
     vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
@@ -864,21 +888,21 @@ describe('KawalOps Web SPA UX & Security Guardrails', () => {
       </QueryClientProvider>,
     );
 
-    fireEvent.click(screen.getByRole('button', { name: 'Register Workspace' }));
-    fireEvent.change(screen.getByLabelText('Organization Name'), {
+    fireEvent.click(screen.getByRole('button', { name: 'Daftar organisasi' }));
+    fireEvent.change(screen.getByLabelText('Nama organisasi'), {
       target: { value: 'PT Neura Cakrawira' },
     });
-    fireEvent.change(screen.getByLabelText('Workspace Slug'), {
+    fireEvent.change(screen.getByLabelText('ID organisasi'), {
       target: { value: 'neuracakrawira' },
     });
-    fireEvent.change(screen.getByLabelText('Work Email'), {
+    fireEvent.change(screen.getByLabelText('Email kerja'), {
       target: { value: 'owner@neuracakrawira.asia' },
     });
-    fireEvent.change(screen.getByLabelText('Password (min. 12 characters)'), {
+    fireEvent.change(screen.getByLabelText('Kata sandi (minimal 12 karakter)'), {
       target: { value: 'VeryStrongPass#2026' },
     });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Create Tenant & Continue' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Buat organisasi dan lanjutkan' }));
 
     // Immediately displays QR Code SVG + fallback manual secret without an extra Generate click
     const qrImg = await screen.findByRole('img', { name: 'TOTP Authenticator QR Code' });
@@ -901,10 +925,10 @@ describe('KawalOps Web SPA UX & Security Guardrails', () => {
     expect(mat.modules[mat.size - 1][0]).toBe(true);
     expect(buildQrSvgPath(mat).pathData.length).toBeGreaterThan(50);
 
-    fireEvent.change(screen.getByLabelText('6-digit TOTP or recovery code'), {
+    fireEvent.change(screen.getByLabelText('Kode 6 digit atau kode pemulihan'), {
       target: { value: '654321' },
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Verify & Enter' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Verifikasi dan masuk' }));
 
     expect(await screen.findByText('REC-1111-2222')).toBeInTheDocument();
   });

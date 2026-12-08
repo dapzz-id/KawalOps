@@ -43,7 +43,7 @@ export function ServerDetailPage() {
           <div>
             <div className="flex items-center gap-2">
               <h1 className="text-lg font-bold tracking-tight text-ink">
-                {data?.name ?? 'Server Telemetry'}
+                {data?.name ?? 'Metrik server'}
               </h1>
               {data?.status && <StatusBadge status={data.status} />}
             </div>
@@ -132,7 +132,7 @@ export function ServerDetailPage() {
 
       <SectionErrorBoundary sectionName="Recent Partitioned Telemetry Samples">
         <div className="space-y-3">
-          <h2 className="text-sm font-semibold text-ink">Recent Heartbeat Samples</h2>
+          <h2 className="text-sm font-semibold text-ink">Status koneksi terbaru</h2>
           {telemetryQuery.isLoading ? (
             <TableRowsSkeleton rows={5} columns={5} />
           ) : telemetryQuery.isError ? (
@@ -146,7 +146,7 @@ export function ServerDetailPage() {
               No partitioned server metrics ingested yet for this host.
             </div>
           ) : (
-            <div className="overflow-x-auto rounded-lg border border-line bg-surface">
+            <div role="region" aria-label="Riwayat koneksi server" tabIndex={0} className="overflow-x-auto rounded-lg border border-line bg-surface">
               <table className="w-full border-collapse text-left text-xs">
                 <thead className="border-b border-line bg-elevated text-[11px] uppercase tracking-wider text-muted">
                   <tr>

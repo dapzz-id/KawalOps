@@ -85,9 +85,9 @@ export function SkeletonBox({ className }: { className: string }) {
  */
 export function KpiStripSkeleton() {
   return (
-    <div className="grid grid-cols-1 gap-px overflow-hidden rounded-lg border border-line bg-line md:grid-cols-4">
+    <div className="dashboard-metrics">
       {[0, 1, 2, 3].map((idx) => (
-        <div key={idx} className="h-28 bg-surface p-4">
+        <div key={idx} className="dashboard-metric">
           <SkeletonBox className="h-3.5 w-28" />
           <SkeletonBox className="mt-3 h-7 w-20" />
           <SkeletonBox className="mt-3 h-3 w-36" />
@@ -232,6 +232,21 @@ export function StatusBadge({ status }: { status: FindingStatus | string }) {
   );
 }
 
+export function useDialogFocus(open: boolean) {
+  const initialFocus = React.useRef<HTMLButtonElement>(null);
+
+  React.useEffect(() => {
+    if (!open) return;
+    const opener = document.activeElement;
+    initialFocus.current?.focus();
+    return () => {
+      if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
+    };
+  }, [open]);
+
+  return initialFocus;
+}
+
 /**
  * Authoritative Pessimistic Confirmation Modal.
  * Disables interaction and displays explicit loading spinner until Backend Rust confirms.
@@ -259,6 +274,7 @@ export function ConfirmActionDialog({
   children?: React.ReactNode;
   confirmDisabled?: boolean;
 }) {
+  const initialFocus = useDialogFocus(open);
   if (!open) return null;
 
   return (
@@ -274,9 +290,10 @@ export function ConfirmActionDialog({
         </h3>
         <p className="mt-1.5 text-xs leading-relaxed text-muted">{description}</p>
         {children && <div className="mt-4">{children}</div>}
-        <div className="mt-5 flex justify-end gap-2.5">
+        <div className="dialog-actions mt-5 flex justify-end gap-2.5 py-2">
           <button
             type="button"
+            ref={initialFocus}
             disabled={isPending}
             onClick={onCancel}
             className="rounded-md border border-line bg-elevated px-3.5 py-2 text-xs font-medium text-ink hover:border-muted disabled:opacity-50"
@@ -289,7 +306,7 @@ export function ConfirmActionDialog({
             onClick={onConfirm}
             className={`inline-flex items-center gap-2 rounded-md px-3.5 py-2 text-xs font-semibold disabled:opacity-50 ${
               danger
-                ? 'bg-rose-600 text-white hover:bg-rose-500'
+                ? 'bg-rose-700 text-white hover:bg-rose-800'
                 : 'bg-signal text-slate-950 hover:opacity-90'
             }`}
           >

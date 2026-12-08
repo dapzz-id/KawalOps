@@ -96,9 +96,9 @@ export function ServersPage() {
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-lg font-bold tracking-tight text-ink">Servers & Monitored Assets</h1>
+          <h1 className="text-lg font-bold tracking-tight text-ink">Server dan aset terpantau</h1>
           <p className="text-xs text-muted">
-            Enroll read-only Linux agents, inspect host telemetry, or revoke mTLS credentials
+            Daftarkan agen Linux, periksa metrik server, dan kelola kredensial mTLS.
           </p>
         </div>
 
@@ -149,7 +149,7 @@ export function ServersPage() {
             onAction={hasPermission('asset.write') ? () => setCreateOpen(true) : undefined}
           />
         ) : (
-          <div className="overflow-x-auto rounded-lg border border-line bg-surface">
+          <div role="region" aria-label="Daftar server dan aset" tabIndex={0} className="overflow-x-auto rounded-lg border border-line bg-surface">
             <table className="w-full border-collapse text-left text-xs">
               <thead className="border-b border-line bg-elevated text-[11px] uppercase tracking-wider text-muted">
                 <tr>

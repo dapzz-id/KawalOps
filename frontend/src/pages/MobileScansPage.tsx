@@ -209,10 +209,10 @@ export function MobileScansPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-lg font-bold tracking-tight text-ink">
-            Mobile Static Analyzer (.apk / .ipa via Cloudflare R2)
+            Pemindaian aplikasi seluler
           </h1>
           <p className="text-xs text-muted">
-            Zero-VPS-disk direct R2 upload • Anti-zip-bomb guard • DLP secret masking • Auto-purge
+            Unggah APK atau IPA untuk analisis statis dan pantau hasilnya di halaman ini.
           </p>
         </div>
         {profile && (

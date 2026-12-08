@@ -284,10 +284,10 @@ export function ExternalScansPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-lg font-bold tracking-tight text-ink">
-            External Web, Network, &amp; API DAST Scanner
+            Pemindaian web, jaringan, dan API
           </h1>
           <p className="text-xs text-muted">
-            Pure-Rust SSRF-guarded scanner • Strict DNS/HTTP ownership verification • Serial VPS queue
+            Verifikasi kepemilikan aset melalui DNS atau HTTP, lalu pantau antrean pemindaian.
           </p>
         </div>
         <span className="rounded border border-signal/40 bg-signal/10 px-2.5 py-1 font-mono text-xs font-semibold text-signal">

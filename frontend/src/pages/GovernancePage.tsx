@@ -144,9 +144,9 @@ export function GovernancePage() {
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-lg font-bold tracking-tight text-ink">Team RBAC & Audit Logs</h1>
+        <h1 className="text-lg font-bold tracking-tight text-ink">Tim dan audit</h1>
         <p className="text-xs text-muted">
-          Role modifications, MFA resets, member removals, and ownership transfers require pessimistic confirmation
+          Kelola akses anggota, verifikasi dua langkah (MFA), dan riwayat perubahan.
         </p>
       </div>
 
@@ -224,7 +224,7 @@ export function GovernancePage() {
               onRetry={() => void membersQuery.refetch()}
             />
           ) : (
-            <div className="overflow-x-auto rounded-lg border border-line bg-surface">
+            <div role="region" aria-label="Daftar anggota" tabIndex={0} className="overflow-x-auto rounded-lg border border-line bg-surface">
               <table className="w-full border-collapse text-left text-xs">
                 <thead className="border-b border-line bg-elevated text-[11px] uppercase tracking-wider text-muted">
                   <tr>
@@ -340,7 +340,7 @@ export function GovernancePage() {
                 onRetry={() => void auditLogsQuery.refetch()}
               />
             ) : (
-              <div className="overflow-x-auto rounded-lg border border-line bg-surface">
+              <div role="region" aria-label="Riwayat audit" tabIndex={0} className="overflow-x-auto rounded-lg border border-line bg-surface">
                 <table className="w-full border-collapse text-left text-xs">
                   <thead className="border-b border-line bg-elevated text-[11px] uppercase tracking-wider text-muted">
                     <tr>

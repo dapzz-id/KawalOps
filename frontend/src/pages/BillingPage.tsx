@@ -155,9 +155,9 @@ export function BillingPage() {
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-lg font-bold tracking-tight text-ink">Billing & Subscription Plans</h1>
+        <h1 className="text-lg font-bold tracking-tight text-ink">Paket dan tagihan</h1>
         <p className="text-xs text-muted">
-          Web Checkout powered by BeliBayar Direct API with server-calculated transparent payment channel fees
+          Pilih paket dan periksa biaya pembayaran sebelum melanjutkan ke BeliBayar.
         </p>
       </div>
 
@@ -395,7 +395,7 @@ export function BillingPage() {
               description="Invoices created via BeliBayar Web Checkout will appear here with itemized admin fees and webhook settlement status."
             />
           ) : (
-            <div className="overflow-x-auto rounded-lg border border-line bg-surface">
+            <div role="region" aria-label="Riwayat tagihan" tabIndex={0} className="overflow-x-auto rounded-lg border border-line bg-surface">
               <table className="w-full border-collapse text-left text-xs">
                 <thead className="border-b border-line bg-elevated text-[11px] uppercase tracking-wider text-muted">
                   <tr>

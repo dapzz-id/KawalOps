@@ -39,7 +39,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
       {children}
       <div
         aria-live="polite"
-        className="pointer-events-none fixed bottom-5 right-5 z-50 flex w-full max-w-sm flex-col gap-2.5"
+        className="pointer-events-none fixed inset-x-3 top-3 z-50 flex flex-col gap-2.5 sm:inset-x-auto sm:bottom-5 sm:right-5 sm:top-auto sm:w-full sm:max-w-sm"
       >
         {toasts.map((toast) => {
           const borderTone =
@@ -54,10 +54,10 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
               role="status"
               className={`pointer-events-auto flex items-start justify-between gap-3 rounded-lg border px-4 py-3 shadow-lg ${borderTone}`}
             >
-              <div className="min-w-0 flex-1">
+              <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
                 <p className="text-sm font-semibold text-ink">{toast.title}</p>
                 {toast.message && (
-                  <p className="mt-0.5 text-xs text-muted">{toast.message}</p>
+                  <p className="mt-0.5 text-sm text-muted">{toast.message}</p>
                 )}
                 {toast.onRetry && (
                   <button
@@ -66,7 +66,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
                       dismissToast(toast.id);
                       toast.onRetry?.();
                     }}
-                    className="mt-2 inline-flex items-center rounded border border-line bg-elevated px-2.5 py-1 text-xs font-medium text-signal hover:border-signal/60"
+                    className="mt-2 inline-flex min-h-11 items-center rounded border border-line bg-elevated px-2.5 py-1 text-xs font-medium text-signal hover:border-signal/60"
                   >
                     {toast.retryLabel ?? 'Retry'}
                   </button>
@@ -76,7 +76,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
                 type="button"
                 aria-label="Dismiss notification"
                 onClick={() => dismissToast(toast.id)}
-                className="rounded p-1 text-muted hover:text-ink"
+                className="grid h-11 w-11 shrink-0 place-items-center rounded text-muted hover:text-ink"
               >
                 <X className="h-3.5 w-3.5" />
               </button>

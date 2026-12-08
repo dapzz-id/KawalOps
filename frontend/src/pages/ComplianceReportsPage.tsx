@@ -173,10 +173,10 @@ export function ComplianceReportsPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-lg font-bold tracking-tight text-ink">
-            Compliance PDF Reports (UU PDP, ISO 27001, OJK/BI)
+            Laporan kepatuhan
           </h1>
           <p className="text-xs text-muted">
-            Pure-Rust memory-bounded PDF generator offloaded directly to private Cloudflare R2
+            Buat dan unduh laporan PDF untuk UU PDP, ISO 27001, atau OJK/BI.
           </p>
         </div>
         {profile && (

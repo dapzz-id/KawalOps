@@ -63,6 +63,16 @@ Tabel berikut mencatat riwayat perubahan repositori yang telah diselesaikan dan 
 
 | 9 Des 2026 00:21 WIB | OpenAI Codex (GPT-6) | `11-web-frontend-visual-refresh` | Menyusun proposal, desain, spesifikasi aksesibilitas, dan tugas penyegaran tampilan Web SPA. | `openspec/changes/11-web-frontend-visual-refresh/`, `docs/AI_HANDOFF.md` | Validasi OpenSpec ketat lulus, 4/4 artefak perencanaan lengkap. Menunggu persetujuan implementasi. |
 
+| 9 Des 2026 01:43 WIB | OpenAI Codex (GPT-6) | `11-web-frontend-visual-refresh` | Menerapkan tampilan responsif Web SPA dan memperbaiki kegagalan saat membuka detail temuan dari daftar. | `frontend/index.html`, `frontend/src/`, checklist Change 11, dan `docs/AI_HANDOFF.md` | 13 tes lulus, build Vite lulus, verifikasi Chrome dua tema lulus, dan validasi OpenSpec ketat lulus. |
+
+### [2026-12-09 01:43 WIB] — OpenAI Codex (GPT-6)
+
+- **OpenSpec Change ID:** `11-web-frontend-visual-refresh`.
+- **Ringkasan Perubahan:** Menata navigasi adaptif, dashboard, masuk dan MFA, serta menyelaraskan kontrol, tabel, tipografi, dan tema pada halaman kerja. Memperbaiki urutan hook yang sebelumnya membuat panel detail temuan gagal terbuka dari daftar dan mengembalikan fokus saat panel ditutup. Kontrak API, rute, dan izin dipertahankan.
+- **File Dibuat / Diubah:** `frontend/index.html`, `frontend/src/index.css`, komponen layout, panel temuan, stepper, UI primitives, toast, halaman web, dan `frontend/src/test/ui_guardrails.test.tsx`, serta checklist Change 11 dan `docs/AI_HANDOFF.md`.
+- **Hasil Uji & Build:** `npm run test` lulus 13/13, `npm run build` lulus, dan `openspec validate 11-web-frontend-visual-refresh --strict --no-interactive` lulus. Chrome dengan API tiruan memeriksa 10 rute di kedua tema pada 320, 768, dan 1440 CSS px serta 720 CSS px dengan DPR 2 sebagai padanan tata letak desktop pada zoom 200 persen. Pengecekan mencakup navigasi keyboard dan fokus panel, gulir horizontal, nama panjang, serta layar masuk, registrasi, dan QR MFA. Kontras token utama minimum 6,39:1 pada tema terang dan 8,13:1 pada tema gelap.
+- **Kendala / Catatan Penting (Blockers):** Produksi memerlukan publikasi build statis melalui alur VPS. Repositori tidak mempunyai workflow GitHub Actions untuk deployment dan pemeriksaan sebelum push masih menerima bundel lama.
+
 ### [2026-12-09 00:21 WIB] — OpenAI Codex (GPT-6)
 
 - **OpenSpec Change ID:** `11-web-frontend-visual-refresh`.
@@ -594,7 +604,7 @@ Seluruh spesifikasi Fase 1 (`01` s.d. `06`) dan Fase 2 (`07` s.d. `10`) telah se
 
 ### 4.4 Penyegaran Tampilan Web SPA
 
-**[MENUNGGU PERSETUJUAN]** `11-web-frontend-visual-refresh` sudah tervalidasi. Setelah persetujuan Project Owner, kerjakan `tasks.md` change tersebut dan verifikasi tata letak, alur UI, tes frontend, serta build.
+**[SELESAI & TERVERIFIKASI LOKAL — 6/6 Tasks]** `11-web-frontend-visual-refresh` lulus tes, build, validasi OpenSpec, dan pemeriksaan Chrome dengan data uji. Publikasi build statis melalui proses VPS dan verifikasi URL produksi merupakan tahap rilis.
 
 ## 5. Struktur Direktori Standar Backend Rust (Gaya Laravel)
 
@@ -643,4 +653,4 @@ Berikut adalah daftar pertanyaan teknis yang memerlukan keputusan dari Project O
 
 12. **Migrasi dependensi frontend:** Apakah Project Owner menyetujui change OpenSpec untuk migrasi React Router v6 ke v7 serta pembaruan Vitest yang ditandai audit?
 
-13. **Persetujuan penyegaran tampilan Web SPA.** Apakah Project Owner menyetujui implementasi `11-web-frontend-visual-refresh` sesuai proposal dan kriteria penerimaan yang sudah tervalidasi?
+13. **[TERJAWAB — 9 Des 2026] Persetujuan penyegaran tampilan Web SPA.** Project Owner meminta agar implementasi `11-web-frontend-visual-refresh` dipush untuk dilihat setelah deployment.
