@@ -20,6 +20,15 @@ const ServersPage = lazy(() =>
 const ServerDetailPage = lazy(() =>
   import('./pages/ServerDetailPage').then((m) => ({ default: m.ServerDetailPage })),
 );
+const ExternalScansPage = lazy(() =>
+  import('./pages/ExternalScansPage').then((m) => ({ default: m.ExternalScansPage })),
+);
+const MobileScansPage = lazy(() =>
+  import('./pages/MobileScansPage').then((m) => ({ default: m.MobileScansPage })),
+);
+const ComplianceReportsPage = lazy(() =>
+  import('./pages/ComplianceReportsPage').then((m) => ({ default: m.ComplianceReportsPage })),
+);
 const FindingsPage = lazy(() =>
   import('./pages/FindingsPage').then((m) => ({ default: m.FindingsPage })),
 );
@@ -78,7 +87,10 @@ function AuthenticatedWorkspace() {
           <Route path="/" element={<DashboardPage />} />
           <Route path="/servers" element={<ServersPage />} />
           <Route path="/servers/:id" element={<ServerDetailPage />} />
+          <Route path="/external-scans" element={<ExternalScansPage />} />
+          <Route path="/mobile-scans" element={<MobileScansPage />} />
           <Route path="/findings" element={<FindingsPage />} />
+          <Route path="/reports" element={<ComplianceReportsPage />} />
           <Route path="/notifications" element={<NotificationsPage />} />
           <Route path="/governance" element={<GovernancePage />} />
           <Route path="/billing" element={<BillingPage />} />

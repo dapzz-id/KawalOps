@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:dio/dio.dart';
 import '../models/api_models.dart';
 
@@ -107,6 +109,34 @@ abstract class KawalOpsApiClient {
     String locale = 'id',
     bool refresh = false,
   });
+
+  // Phase 2 Companion Endpoints (Zero local scanner, zero checkout/payment)
+  Future<List<ExternalScanItem>> fetchExternalScans({required String token});
+
+  Future<ExternalScanItem> triggerVerifiedExternalScan({
+    required String token,
+    required String assetId,
+    String scanScope = 'full',
+  });
+
+  Future<List<MobileScanStatusItem>> fetchMobileScanStatuses({
+    required String token,
+  });
+
+  Future<List<RemediationJobItem>> fetchRemediationJobs({
+    required String token,
+  });
+
+  Future<List<ComplianceReportItem>> fetchComplianceReports({
+    required String token,
+  });
+
+  Future<ReportDownloadTicket> fetchReportDownloadTicket({
+    required String token,
+    required String reportId,
+  });
+
+  Future<Uint8List> downloadPresignedPdfBytes({required String downloadUrl});
 }
 
 class DioKawalOpsApiClient implements KawalOpsApiClient {
@@ -444,4 +474,110 @@ class DioKawalOpsApiClient implements KawalOpsApiClient {
     data: {'locale': locale, 'refresh': refresh},
     parser: (d) => CopilotResult.fromJson(d as Map<String, dynamic>),
   );
+
+  @override
+  Future<List<ExternalScanItem>> fetchExternalScans({required String token}) =>
+      _request(
+        'GET',
+        '/api/v1/external-scans',
+        token: token,
+        parser: (d) => (d as List<dynamic>)
+            .whereType<Map<String, dynamic>>()
+            .map(ExternalScanItem.fromJson)
+            .toList(),
+      );
+
+  @override
+  Future<ExternalScanItem> triggerVerifiedExternalScan({
+    required String token,
+    required String assetId,
+    String scanScope = 'full',
+  }) => _request(
+    'POST',
+    '/api/v1/external-scans',
+    token: token,
+    data: {'asset_id': assetId, 'scan_scope': scanScope},
+    parser: (d) => ExternalScanItem.fromJson(d as Map<String, dynamic>),
+  );
+
+  @override
+  Future<List<MobileScanStatusItem>> fetchMobileScanStatuses({
+    required String token,
+  }) => _request(
+    'GET',
+    '/api/v1/mobile-scans',
+    token: token,
+    parser: (d) => (d as List<dynamic>)
+        .whereType<Map<String, dynamic>>()
+        .map(MobileScanStatusItem.fromJson)
+        .toList(),
+  );
+
+  @override
+  Future<List<RemediationJobItem>> fetchRemediationJobs({
+    required String token,
+  }) => _request(
+    'GET',
+    '/api/v1/remediations',
+    token: token,
+    parser: (d) => (d as List<dynamic>)
+        .whereType<Map<String, dynamic>>()
+        .map(RemediationJobItem.fromJson)
+        .toList(),
+  );
+
+  @override
+  Future<List<ComplianceReportItem>> fetchComplianceReports({
+    required String token,
+  }) => _request(
+    'GET',
+    '/api/v1/reports',
+    token: token,
+    parser: (d) => (d as List<dynamic>)
+        .whereType<Map<String, dynamic>>()
+        .map(ComplianceReportItem.fromJson)
+        .toList(),
+  );
+
+  @override
+  Future<ReportDownloadTicket> fetchReportDownloadTicket({
+    required String token,
+    required String reportId,
+  }) => _request(
+    'GET',
+    '/api/v1/reports/$reportId/download',
+    token: token,
+    parser: (d) => ReportDownloadTicket.fromJson(d as Map<String, dynamic>),
+  );
+
+  @override
+  Future<Uint8List> downloadPresignedPdfBytes({
+    required String downloadUrl,
+  }) async {
+    try {
+      final resp = await _dio.get<List<int>>(
+        downloadUrl,
+        options: Options(responseType: ResponseType.bytes),
+      );
+      final bytes = Uint8List.fromList(resp.data ?? const []);
+      if (bytes.length < 5 ||
+          String.fromCharCodes(bytes.sublist(0, 5)) != '%PDF-') {
+        throw const ApiException(
+          statusCode: 502,
+          code: 'invalid_pdf',
+          message: 'Downloaded R2 object is not a valid PDF document',
+        );
+      }
+      return bytes;
+    } on ApiException {
+      rethrow;
+    } on DioException catch (e) {
+      throw ApiException(
+        statusCode: e.response?.statusCode ?? 0,
+        code: 'pdf_download_failed',
+        message: e.message ?? 'Unable to download compliance PDF from R2',
+        isNetworkError: true,
+      );
+    }
+  }
 }

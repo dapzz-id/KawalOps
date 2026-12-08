@@ -169,7 +169,7 @@ class _ServerDetailScreenState extends ConsumerState<ServerDetailScreen> {
                               ),
                               const SizedBox(height: 4),
                               Text(
-                                'SBOM packages: ${data?.sbomPackageCount ?? 0}',
+                                'SBOM packages: ${data?.sbomPackageCount ?? 0} • Agent mode: ${data?.remediationMode ?? 'readonly'}',
                                 style: const TextStyle(fontSize: 12),
                               ),
                             ],

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -183,10 +184,12 @@ class FakeKawalOpsApiClient implements KawalOpsApiClient {
     permissions: [
       'organization.read',
       'asset.read',
+      'asset.write',
       'agent.revoke',
       'finding.read',
       'finding.triage',
       'finding.disposition',
+      'report.read',
     ],
     tenantLocators: ['tenant-1'],
   );
@@ -254,6 +257,26 @@ class FakeKawalOpsApiClient implements KawalOpsApiClient {
       environment: 'Production',
       status: 'active',
       labels: ['production', 'api'],
+    ),
+    AssetItem(
+      id: 'asset-dom-verified',
+      tenantId: 'tenant-1',
+      name: 'Portal Domain',
+      identifier: 'portal.kawalops.id',
+      assetType: 'domain',
+      environment: 'Production',
+      status: 'verified',
+      labels: ['external'],
+    ),
+    AssetItem(
+      id: 'asset-dom-unverified',
+      tenantId: 'tenant-1',
+      name: 'Staging Unverified',
+      identifier: 'staging.kawalops.id',
+      assetType: 'domain',
+      environment: 'Staging',
+      status: 'pending_verification',
+      labels: ['external'],
     ),
   ];
 
@@ -325,6 +348,137 @@ class FakeKawalOpsApiClient implements KawalOpsApiClient {
     String locale = 'id',
     bool refresh = false,
   }) async => throw UnimplementedError();
+
+  Future<ExternalScanItem> Function(String assetId)? onTriggerVerifiedScan;
+
+  final List<ExternalScanItem> externalScans = [
+    const ExternalScanItem(
+      id: 'ext-run-1',
+      assetId: 'asset-dom-verified',
+      scanScope: 'full',
+      stage: 'correlating',
+      status: 'running',
+      tierPriority: 80,
+      findingsCreated: 2,
+      findingsUpdated: 1,
+      createdAt: '2026-12-08T00:00:00Z',
+    ),
+  ];
+
+  final List<MobileScanStatusItem> mobileScans = [
+    const MobileScanStatusItem(
+      id: 'mob-run-1',
+      assetId: 'asset-dom-verified',
+      platform: 'android',
+      fileName: 'wallet-v2.apk',
+      status: 'completed',
+      packageIdentifier: 'id.wallet.app',
+      findingsCreated: 3,
+      purgedAt: '2026-12-08T00:02:00Z',
+      createdAt: '2026-12-08T00:00:00Z',
+    ),
+  ];
+
+  final List<RemediationJobItem> remediations = [
+    const RemediationJobItem(
+      id: 'rem-1',
+      assetId: 'asset-srv-1',
+      agentId: 'agent-1',
+      playbookId: 'nginx.headers',
+      status: 'rolled_back',
+      rollbackPerformed: true,
+      beforeState: 'orig',
+      afterState: 'restored',
+      errorMessage: 'healthcheck timed out',
+      createdAt: '2026-12-08T00:00:00Z',
+    ),
+  ];
+
+  final List<ComplianceReportItem> reports = [
+    const ComplianceReportItem(
+      id: 'rep-1',
+      framework: 'uu_pdp',
+      title: 'UU PDP Audit Readiness Q4',
+      status: 'ready',
+      planCodeSnapshot: 'plus',
+      retentionDays: 90,
+      fileSizeBytes: 14200,
+      expiresAt: '2027-03-08T00:00:00Z',
+      createdAt: '2026-12-08T00:00:00Z',
+    ),
+  ];
+
+  @override
+  Future<List<ExternalScanItem>> fetchExternalScans({
+    required String token,
+  }) async => List<ExternalScanItem>.from(externalScans);
+
+  @override
+  Future<ExternalScanItem> triggerVerifiedExternalScan({
+    required String token,
+    required String assetId,
+    String scanScope = 'full',
+  }) async {
+    if (onTriggerVerifiedScan != null) {
+      return onTriggerVerifiedScan!(assetId);
+    }
+    return externalScans.first;
+  }
+
+  @override
+  Future<List<MobileScanStatusItem>> fetchMobileScanStatuses({
+    required String token,
+  }) async => List<MobileScanStatusItem>.from(mobileScans);
+
+  @override
+  Future<List<RemediationJobItem>> fetchRemediationJobs({
+    required String token,
+  }) async => List<RemediationJobItem>.from(remediations);
+
+  @override
+  Future<List<ComplianceReportItem>> fetchComplianceReports({
+    required String token,
+  }) async => List<ComplianceReportItem>.from(reports);
+
+  @override
+  Future<ReportDownloadTicket> fetchReportDownloadTicket({
+    required String token,
+    required String reportId,
+  }) async => ReportDownloadTicket(
+    reportId: reportId,
+    framework: 'uu_pdp',
+    downloadUrl:
+        'https://r2.kawalops.test/tenant-1/reports/$reportId.pdf?X-Amz-Expires=600',
+    objectKey: 'tenant-1/reports/$reportId.pdf',
+    expiresInSeconds: 600,
+    fileSizeBytes: 14200,
+  );
+
+  @override
+  Future<Uint8List> downloadPresignedPdfBytes({
+    required String downloadUrl,
+  }) async => Uint8List.fromList('%PDF-1.4\n1 0 obj\n%%EOF\n'.codeUnits);
+}
+
+class FakePdfCacheOpener implements PdfCacheOpener {
+  final savedArtifacts = <String, Uint8List>{};
+
+  @override
+  Future<CachedPdfArtifact> saveAndOpen({
+    required String reportId,
+    required String title,
+    required Uint8List bytes,
+  }) async {
+    savedArtifacts[reportId] = bytes;
+    return CachedPdfArtifact(
+      reportId: reportId,
+      title: title,
+      filePath: '/cache/kawalops_report_$reportId.pdf',
+      byteCount: bytes.length,
+      validPdfHeader: true,
+      openedSystemViewer: true,
+    );
+  }
 }
 
 void main() {
@@ -350,6 +504,11 @@ void main() {
           content.contains('/billing/checkout'),
           isFalse,
           reason: file.path,
+        );
+        expect(
+          content.contains('presign-upload'),
+          isFalse,
+          reason: 'Android APK must not implement local binary scanner uploads: ${file.path}',
         );
         expect(
           content.contains('shared_preferences'),
@@ -602,6 +761,119 @@ void main() {
         ),
         findsOneWidget,
       );
+    },
+  );
+
+  testWidgets(
+    'Phase 2 Companion UI monitors Queue Stepper (Concurrency = 1), triggers verified scans pessimistically, and downloads R2 PDFs safely',
+    (tester) async {
+      final store = InMemorySecureTokenStore()..token = 'verified-session-jwt';
+      final api = FakeKawalOpsApiClient();
+      final push = FakePushGateway();
+      final bio = FakeBiometricAuthenticator();
+      final pdfOpener = FakePdfCacheOpener();
+
+      final scanCompleter = Completer<ExternalScanItem>();
+      api.onTriggerVerifiedScan = (assetId) {
+        expect(assetId, 'asset-dom-verified');
+        return scanCompleter.future;
+      };
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            secureStoreProvider.overrideWithValue(store),
+            apiClientProvider.overrideWithValue(api),
+            pushGatewayProvider.overrideWithValue(push),
+            biometricServiceProvider.overrideWithValue(bio),
+            pdfCacheOpenerProvider.overrideWithValue(pdfOpener),
+          ],
+          child: const KawalOpsCompanionApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Reject unverified target from triggering scan at controller boundary
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(KawalOpsCompanionApp)),
+      );
+      await expectLater(
+        () => container
+            .read(operationsProvider.notifier)
+            .triggerVerifiedScanAuthoritative(assetId: 'asset-dom-unverified'),
+        throwsA(isA<ApiException>()),
+      );
+
+      // Navigate to Scans & PDF tab
+      await tester.tap(find.text('Scans & PDF'));
+      await tester.pumpAndSettle();
+
+      // Verify only verified target has Run Verified Scan button -> Pessimistic trigger
+      expect(find.text('Run Verified Scan'), findsOneWidget);
+      await tester.tap(find.text('Run Verified Scan'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.widgetWithText(FilledButton, 'Start Verified Scan'));
+      await tester.pump();
+      expect(find.text('Run Verified External Scan'), findsOneWidget);
+
+      const newRun = ExternalScanItem(
+        id: 'ext-run-2',
+        assetId: 'asset-dom-verified',
+        scanScope: 'full',
+        stage: 'queued',
+        status: 'pending',
+        tierPriority: 80,
+        findingsCreated: 0,
+        findingsUpdated: 0,
+        createdAt: '2026-12-08T01:00:00Z',
+      );
+      scanCompleter.complete(newRun);
+      await tester.pumpAndSettle();
+      expect(find.text('Run Verified External Scan'), findsNothing);
+
+      // Scroll down step-by-step through lazy ListView sections
+      expect(find.text('Concurrency = 1'), findsAtLeastNWidgets(1));
+      expect(find.text('Menunggu Antrean'), findsAtLeastNWidgets(1));
+      expect(find.text('Korelasi Data'), findsAtLeastNWidgets(1));
+
+      await tester.scrollUntilVisible(find.text('R2 Binary Purged'), 250);
+      expect(find.text('R2 Binary Purged'), findsOneWidget);
+
+      await tester.scrollUntilVisible(
+        find.text('Auto-Rolled Back cleanly to pre-change snapshot'),
+        250,
+      );
+      expect(
+        find.text('Auto-Rolled Back cleanly to pre-change snapshot'),
+        findsOneWidget,
+      );
+
+      // Scroll down to Compliance PDF section and verify R2 download
+      final openPdfBtn = find.widgetWithText(FilledButton, 'Open PDF');
+      await tester.scrollUntilVisible(openPdfBtn, 250);
+      await tester.tap(openPdfBtn);
+      await tester.pumpAndSettle();
+
+      expect(find.text('Compliance PDF Ready'), findsOneWidget);
+      expect(find.text('UU PDP Audit Readiness Q4'), findsAtLeastNWidgets(1));
+      expect(find.textContaining('Verified %PDF- document'), findsOneWidget);
+      expect(pdfOpener.savedArtifacts['rep-1'], isNotNull);
+      await tester.tap(find.widgetWithText(FilledButton, 'Done'));
+      await tester.pumpAndSettle();
+
+      // Phase 2 FCM notification deep-link returns user to Scans & PDF tab cleanly
+      await tester.tap(find.text('Posture'));
+      await tester.pumpAndSettle();
+      push.emitOpenedNotification(
+        const PushDeepLink(
+          kind: 'phase2_ops',
+          assetId: 'asset-dom-verified',
+          title: 'Remediation Rolled Back',
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Scans & Compliance PDF'), findsOneWidget);
     },
   );
 }

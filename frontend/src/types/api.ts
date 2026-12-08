@@ -117,6 +117,7 @@ export interface AssetTelemetryResponse {
     last_heartbeat_at: string;
     heartbeat_interval_seconds: number;
     revoked_at: string | null;
+    remediation_mode?: 'readonly' | 'remediate_allowlisted';
   } | null;
   sbom_package_count: number;
   latest: TelemetryPoint | null;
@@ -274,4 +275,197 @@ export interface BillingInvoice {
   expires_at: string;
   paid_at: string | null;
   created_at: string;
+}
+
+// =============================================================================
+// Phase 2 Types: External Web/Network/API Scanner, Mobile Static R2, Safe Remediation, Compliance PDF
+// =============================================================================
+
+export type VerificationMethod = 'dns_txt' | 'http_file' | 'agent_host';
+
+export interface AssetVerificationChallenge {
+  id: string;
+  tenant_id: string;
+  asset_id: string;
+  method: VerificationMethod;
+  txt_record_name: string | null;
+  expected_token: string;
+  http_well_known_path: string | null;
+  status: 'pending' | 'verified' | 'failed' | 'expired';
+  expires_at: string;
+  verified_at: string | null;
+  last_error: string | null;
+  created_at: string;
+}
+
+export interface PresignedUploadOutput {
+  url: string;
+  method: 'PUT' | 'GET';
+  object_key: string;
+  expires_in_seconds: number;
+  required_headers: [string, string][];
+}
+
+export interface ApiScanSchemaRecord {
+  id: string;
+  tenant_id: string;
+  asset_id: string;
+  schema_type: 'openapi' | 'postman';
+  object_key: string;
+  file_size_bytes: number;
+  sha256_digest: string;
+  has_auth_headers: boolean;
+  created_at: string;
+}
+
+export type ExternalScanStage =
+  | 'queued'
+  | 'verifying'
+  | 'scanning'
+  | 'correlating'
+  | 'completed'
+  | 'failed';
+
+export interface ExternalScanRun {
+  id: string;
+  tenant_id: string;
+  asset_id: string;
+  schema_id: string | null;
+  trigger_mode: string;
+  scan_scope: 'network_tls_http' | 'api_dast' | 'full';
+  stage: ExternalScanStage;
+  status: 'pending' | 'running' | 'completed' | 'failed';
+  tier_priority: number;
+  timeout_seconds: number;
+  findings_created: number;
+  findings_updated: number;
+  summary_counts: Record<string, number>;
+  last_error: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  created_at: string;
+}
+
+export type MobilePlatform = 'android' | 'ios';
+
+export interface MobileStaticScanRecord {
+  id: string;
+  tenant_id: string;
+  asset_id: string;
+  platform: MobilePlatform;
+  file_name: string;
+  object_key: string;
+  file_size_bytes: number;
+  sha256_digest: string | null;
+  status:
+    | 'awaiting_upload'
+    | 'queued'
+    | 'downloading'
+    | 'analyzing'
+    | 'completed'
+    | 'failed';
+  package_identifier: string | null;
+  version_name: string | null;
+  findings_created: number;
+  findings_updated: number;
+  summary_counts: Record<string, number>;
+  metrics: Record<string, unknown>;
+  last_error: string | null;
+  purged_at: string | null;
+  purge_pending: boolean;
+  started_at: string | null;
+  completed_at: string | null;
+  created_at: string;
+}
+
+export interface PresignMobileScanResponse {
+  scan: MobileStaticScanRecord;
+  upload: PresignedUploadOutput;
+}
+
+export type AllowlistedPlaybookId =
+  | 'pkg.upgrade'
+  | 'ssh.harden'
+  | 'nginx.headers'
+  | 'firewall.rule'
+  | 'service.restart';
+
+export interface RemediationJobRecord {
+  id: string;
+  tenant_id: string;
+  asset_id: string;
+  finding_id: string | null;
+  agent_id: string;
+  playbook_id: AllowlistedPlaybookId;
+  params_json: Record<string, unknown>;
+  nonce: string;
+  expires_at: string;
+  approved_by_user_id: string;
+  status:
+    | 'pending'
+    | 'dispatched'
+    | 'running'
+    | 'completed'
+    | 'failed'
+    | 'rolled_back'
+    | 'rejected'
+    | 'expired';
+  before_state: string | null;
+  after_state: string | null;
+  rollback_performed: boolean;
+  error_message: string | null;
+  dispatched_at: string | null;
+  completed_at: string | null;
+  created_at: string;
+}
+
+export type ComplianceFramework =
+  | 'technical_summary'
+  | 'executive_technical'
+  | 'uu_pdp'
+  | 'iso_27001'
+  | 'ojk_bi';
+
+export interface ComplianceControlMapping {
+  standard: string;
+  control_id: string;
+  control_title: string;
+  status: 'compliant' | 'attention' | 'gap';
+  active_finding_count: number;
+  critical_high_count: number;
+  resolved_count: number;
+  sample_evidence: string;
+}
+
+export interface ComplianceReportRecord {
+  id: string;
+  tenant_id: string;
+  framework: ComplianceFramework;
+  title: string;
+  status: 'pending' | 'rendering' | 'ready' | 'failed';
+  plan_code_snapshot: string;
+  object_key: string | null;
+  file_size_bytes: number | null;
+  sha256_digest: string | null;
+  disclaimer_version: string;
+  summary_metrics: Record<string, unknown>;
+  control_mappings: ComplianceControlMapping[];
+  last_error: string | null;
+  retention_days: number;
+  expires_at: string;
+  generated_at: string | null;
+  created_at: string;
+}
+
+export interface ComplianceDownloadTicket {
+  report_id: string;
+  framework: ComplianceFramework;
+  status: string;
+  download_url: string;
+  method: 'GET';
+  object_key: string;
+  expires_in_seconds: number;
+  file_size_bytes: number | null;
+  sha256_digest: string | null;
+  report_expires_at: string;
 }

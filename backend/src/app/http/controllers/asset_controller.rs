@@ -236,6 +236,7 @@ struct TelemetryAgentRow {
     last_heartbeat_at: DateTime<Utc>,
     heartbeat_interval_seconds: i32,
     revoked_at: Option<DateTime<Utc>>,
+    remediation_mode: String,
 }
 
 pub async fn telemetry(mut session: AuthJwt, Path(id): Path<Uuid>) -> ApiResult<Value> {
@@ -248,7 +249,7 @@ pub async fn telemetry(mut session: AuthJwt, Path(id): Path<Uuid>) -> ApiResult<
             .ok_or(ApiError::NOT_FOUND)?;
 
     let agent = sqlx::query_as::<_, TelemetryAgentRow>(
-        "SELECT id, enrolled_at, last_heartbeat_at, heartbeat_interval_seconds, revoked_at
+        "SELECT id, enrolled_at, last_heartbeat_at, heartbeat_interval_seconds, revoked_at, remediation_mode
          FROM server_agents
          WHERE asset_id = $1
          ORDER BY enrolled_at DESC
@@ -301,6 +302,7 @@ pub async fn telemetry(mut session: AuthJwt, Path(id): Path<Uuid>) -> ApiResult<
             "last_heartbeat_at": a.last_heartbeat_at,
             "heartbeat_interval_seconds": a.heartbeat_interval_seconds,
             "revoked_at": a.revoked_at,
+            "remediation_mode": a.remediation_mode,
         })),
         "sbom_package_count": sbom_packages_count.unwrap_or(0),
         "latest": latest,

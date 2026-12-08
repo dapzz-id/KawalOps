@@ -117,3 +117,92 @@ export async function apiRequest<T>(
 export function formatIdr(amount: number): string {
   return `Rp ${new Intl.NumberFormat('id-ID').format(amount)}`;
 }
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export async function computeSha256Hex(file: Blob): Promise<string> {
+  const buf = await file.arrayBuffer();
+  if (typeof crypto !== 'undefined' && crypto.subtle) {
+    const hashBuf = await crypto.subtle.digest('SHA-256', buf);
+    return Array.from(new Uint8Array(hashBuf))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+  throw new Error('WebCrypto SHA-256 unavailable in browser environment');
+}
+
+export interface UploadProgressSnapshot {
+  loadedBytes: number;
+  totalBytes: number;
+  percent: number;
+}
+
+export interface DirectR2UploadHandle {
+  promise: Promise<void>;
+  abort: () => void;
+}
+
+/**
+ * Uploads directly to Cloudflare R2 via XMLHttpRequest PUT Presigned URL
+ * so zero large binary payloads pass through Backend Rust RAM, while providing
+ * smooth 0-100% determinate progress events and cancellation support.
+ */
+export function startDirectR2Upload(options: {
+  url: string;
+  file: Blob;
+  requiredHeaders?: [string, string][];
+  onProgress?: (progress: UploadProgressSnapshot) => void;
+}): DirectR2UploadHandle {
+  const xhr = new XMLHttpRequest();
+
+  const promise = new Promise<void>((resolve, reject) => {
+    xhr.open('PUT', options.url, true);
+
+    for (const [key, value] of options.requiredHeaders ?? []) {
+      const lower = key.toLowerCase();
+      // Browser prohibits manual Content-Length / Host headers on XHR
+      if (lower === 'content-length' || lower === 'host') continue;
+      xhr.setRequestHeader(key, value);
+    }
+
+    xhr.upload.onprogress = (evt) => {
+      const total = evt.lengthComputable && evt.total > 0 ? evt.total : options.file.size;
+      const loaded = Math.min(evt.loaded, total || evt.loaded);
+      const percent = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
+      options.onProgress?.({ loadedBytes: loaded, totalBytes: total, percent });
+    };
+
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        options.onProgress?.({
+          loadedBytes: options.file.size,
+          totalBytes: options.file.size,
+          percent: 100,
+        });
+        resolve();
+      } else {
+        reject(new Error(`Cloudflare R2 upload rejected with HTTP ${xhr.status}`));
+      }
+    };
+
+    xhr.onerror = () => {
+      reject(new Error('Network or CORS failure while uploading directly to Cloudflare R2'));
+    };
+
+    xhr.onabort = () => {
+      reject(new Error('Upload canceled by operator'));
+    };
+
+    xhr.send(options.file);
+  });
+
+  return {
+    promise,
+    abort: () => xhr.abort(),
+  };
+}

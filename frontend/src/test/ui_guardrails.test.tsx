@@ -1,6 +1,6 @@
 import React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
 import { AuthProvider } from '../context/AuthContext';
@@ -9,6 +9,10 @@ import { FindingsPage } from '../pages/FindingsPage';
 import { BillingPage } from '../pages/BillingPage';
 import { AppLayout } from '../components/AppLayout';
 import { FindingDetailDrawer } from '../components/FindingDetailDrawer';
+import { DeterminateUploadBar } from '../components/DeterminateUploadBar';
+import { MultiStageQueueStepper } from '../components/MultiStageQueueStepper';
+import { ComplianceReportsPage } from '../pages/ComplianceReportsPage';
+import { startDirectR2Upload } from '../lib/api';
 import type { AuthMeResponse, FindingRecord } from '../types/api';
 
 function jsonResponse(payload: unknown, status = 200): Response {
@@ -127,6 +131,7 @@ function renderWithProviders(ui: React.ReactElement) {
 afterEach(() => {
   cleanup();
   window.localStorage.clear();
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
@@ -426,5 +431,371 @@ describe('KawalOps Web SPA UX & Security Guardrails', () => {
 
     expect(await screen.findByText('Billing Access Restricted')).toBeInTheDocument();
     expect(screen.queryByRole('link', { name: /Billing & Plans/i })).not.toBeInTheDocument();
+  });
+
+  it('tracks 0-100% direct-to-R2 progress via XMLHttpRequest with cancel abort and renders MultiStageQueueStepper Concurrency = 1', async () => {
+    let capturedAbort = false;
+    let triggerProgress: ((loaded: number, total: number) => void) | null = null;
+
+    class MockXhr {
+      upload = {
+        onprogress: null as ((ev: { lengthComputable: boolean; loaded: number; total: number }) => void) | null,
+      };
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      onabort: (() => void) | null = null;
+      status = 200;
+      open() {}
+      setRequestHeader() {}
+      send() {
+        triggerProgress = (loaded: number, total: number) => {
+          this.upload.onprogress?.({ lengthComputable: true, loaded, total });
+        };
+      }
+      abort() {
+        capturedAbort = true;
+        this.onabort?.();
+      }
+    }
+    vi.stubGlobal('XMLHttpRequest', MockXhr);
+
+    function UploadHarness() {
+      const [pct, setPct] = React.useState(0);
+      const [phase, setPhase] = React.useState<'uploading' | 'aborted'>('uploading');
+      const handleRef = React.useRef<ReturnType<typeof startDirectR2Upload> | null>(null);
+
+      React.useEffect(() => {
+        const blob = new Blob(['apk-bytes'], { type: 'application/octet-stream' });
+        const handle = startDirectR2Upload({
+          url: 'https://r2.kawalops.test/upload',
+          file: blob,
+          requiredHeaders: [
+            ['content-type', 'application/octet-stream'],
+            ['content-length', '9'],
+          ],
+          onProgress: (snap) => setPct(snap.percent),
+        });
+        handleRef.current = handle;
+        void handle.promise.catch(() => setPhase('aborted'));
+      }, []);
+
+      return (
+        <div>
+          <DeterminateUploadBar
+            fileName="wallet-prod.apk"
+            fileSizeBytes={1000}
+            phase={phase}
+            progress={{ loadedBytes: pct * 10, totalBytes: 1000, percent: pct }}
+            onCancel={() => handleRef.current?.abort()}
+          />
+          <MultiStageQueueStepper status="running" stage="correlating" tierPriority={80} />
+        </div>
+      );
+    }
+
+    render(<UploadHarness />);
+
+    expect(screen.getByText('Concurrency = 1')).toBeInTheDocument();
+    expect(screen.getByText('Menunggu Antrean')).toBeInTheDocument();
+    expect(screen.getByText('Korelasi Data')).toBeInTheDocument();
+    expect(screen.getByText('Selesai')).toBeInTheDocument();
+
+    expect(triggerProgress).not.toBeNull();
+    act(() => {
+      triggerProgress!(550, 1000);
+    });
+    await waitFor(() => {
+      expect(screen.getByText('55%')).toBeInTheDocument();
+    });
+    expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '55');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel Upload' }));
+    await waitFor(() => {
+      expect(capturedAbort).toBe(true);
+      expect(screen.getByText(/Direct R2 upload canceled before completion/i)).toBeInTheDocument();
+    });
+  });
+
+  it('locks Safe Remediation on --mode=readonly hosts and enforces Pessimistic + TOTP MFA on opt-in hosts', async () => {
+    let mode: 'readonly' | 'remediate_allowlisted' = 'readonly';
+    let resolvePost: ((res: Response) => void) | null = null;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const url = extractUrl(input);
+      if (url.endsWith('/api/v1/auth/me')) {
+        return Promise.resolve(
+          jsonResponse(
+            envelope(
+              createMe({
+                permissions: [
+                  'finding.read',
+                  'finding.triage',
+                  'remediation.read',
+                  'remediation.execute',
+                ],
+              }),
+            ),
+          ),
+        );
+      }
+      if (url.includes('/copilot')) {
+        return Promise.resolve(
+          jsonResponse({ success: false, error: { code: 'not_found', message: 'None' } }, 404),
+        );
+      }
+      if (url.endsWith(`/api/v1/findings/${sampleFinding.id}`)) {
+        return Promise.resolve(jsonResponse(envelope(sampleFinding)));
+      }
+      if (url.endsWith(`/api/v1/assets/${sampleFinding.asset_id}/telemetry`)) {
+        return Promise.resolve(
+          jsonResponse(
+            envelope({
+              asset_id: sampleFinding.asset_id,
+              name: 'Prod Host',
+              asset_type: 'server',
+              status: 'active',
+              agent: {
+                id: '00000000-0000-0000-0000-000000000999',
+                enrolled_at: '2026-12-08T00:00:00Z',
+                last_heartbeat_at: '2026-12-08T00:00:00Z',
+                heartbeat_interval_seconds: 30,
+                revoked_at: null,
+                remediation_mode: mode,
+              },
+              sbom_package_count: 10,
+              latest: null,
+              series: [],
+            }),
+          ),
+        );
+      }
+      if (url.startsWith('/api/v1/remediations') && (!init?.method || init.method === 'GET')) {
+        return Promise.resolve(
+          jsonResponse(
+            envelope([
+              {
+                id: 'rem-hist-1',
+                tenant_id: 't1',
+                asset_id: sampleFinding.asset_id,
+                finding_id: sampleFinding.id,
+                agent_id: '00000000-0000-0000-0000-000000000999',
+                playbook_id: 'nginx.headers',
+                params_json: {},
+                nonce: 'n1',
+                expires_at: '2026-12-08T01:00:00Z',
+                approved_by_user_id: 'u1',
+                status: 'rolled_back',
+                before_state: 'old_cfg',
+                after_state: 'restored_cfg',
+                rollback_performed: true,
+                error_message: 'healthcheck timeout',
+                dispatched_at: null,
+                completed_at: null,
+                created_at: '2026-12-08T00:00:00Z',
+              },
+            ]),
+          ),
+        );
+      }
+      if (url.endsWith('/api/v1/remediations') && init?.method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolvePost = resolve;
+        });
+      }
+      return Promise.resolve(jsonResponse(envelope({})));
+    });
+
+    // 1. Readonly agent keeps Approve button disabled
+    const { unmount } = renderWithProviders(
+      <FindingDetailDrawer finding={sampleFinding} onClose={() => {}} />,
+    );
+    const readonlyBtn = await screen.findByRole('button', {
+      name: /Approve Safe Remediation \(MFA\)/i,
+    });
+    await waitFor(() => {
+      expect(screen.getByText('--mode=readonly')).toBeInTheDocument();
+    });
+    expect(readonlyBtn).toBeDisabled();
+    expect(await screen.findByText('Auto-Rolled Back')).toBeInTheDocument();
+    unmount();
+
+    // 2. Local opt-in --mode=remediate-allowlisted enables Pessimistic + MFA modal
+    mode = 'remediate_allowlisted';
+    renderWithProviders(<FindingDetailDrawer finding={sampleFinding} onClose={() => {}} />);
+    const approveBtn = await screen.findByRole('button', {
+      name: /Approve Safe Remediation \(MFA\)/i,
+    });
+    await waitFor(() => {
+      expect(approveBtn).toBeEnabled();
+    });
+
+    fireEvent.click(approveBtn);
+    expect(
+      await screen.findByText(/Approve Allowlisted Safe Remediation \(MFA\)/i),
+    ).toBeInTheDocument();
+
+    const dispatchBtn = screen.getByRole('button', { name: /Authorize & Dispatch Remediation/i });
+    expect(dispatchBtn).toBeDisabled();
+
+    fireEvent.click(screen.getByRole('checkbox', { name: /I confirm executing/i }));
+    fireEvent.change(screen.getByLabelText(/Authenticator TOTP MFA Code/i), {
+      target: { value: '654321' },
+    });
+    expect(dispatchBtn).toBeEnabled();
+
+    fireEvent.click(dispatchBtn);
+    await waitFor(() => {
+      expect(dispatchBtn).toBeDisabled();
+    });
+    expect(screen.getByText(/Approve Allowlisted Safe Remediation \(MFA\)/i)).toBeInTheDocument();
+
+    resolvePost!(
+      jsonResponse(
+        envelope({
+          id: 'rem-new-1',
+          playbook_id: 'nginx.headers',
+          status: 'pending',
+        }),
+      ),
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByText(/Approve Allowlisted Safe Remediation \(MFA\)/i),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  it('locks Compliance PDF export on Free Trial and renders R2 presigned download on Plus+ tier', async () => {
+    let subscriptionStatus = 'trial';
+    let planCode: string | null = null;
+    const postUrls: string[] = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const url = extractUrl(input);
+      if (url.endsWith('/api/v1/auth/me')) {
+        return Promise.resolve(
+          jsonResponse(
+            envelope(
+              createMe({
+                permissions: ['report.read', 'report.generate', 'billing.manage'],
+              }),
+            ),
+          ),
+        );
+      }
+      if (url.endsWith('/api/v1/tenant/profile')) {
+        return Promise.resolve(
+          jsonResponse(
+            envelope({
+              ...sampleProfile,
+              subscription: {
+                ...sampleProfile.subscription,
+                status: subscriptionStatus,
+                plan_code: planCode,
+                plan_name: planCode === 'plus' ? 'Plus' : '14-Day Free Trial',
+              },
+            }),
+          ),
+        );
+      }
+      if (url.endsWith('/api/v1/reports') && (!init?.method || init.method === 'GET')) {
+        return Promise.resolve(
+          jsonResponse(
+            envelope([
+              {
+                id: 'rep-ready-1',
+                tenant_id: 't1',
+                framework: 'uu_pdp',
+                title: 'UU PDP Ready Audit',
+                status: 'ready',
+                plan_code_snapshot: 'plus',
+                object_key: 't1/reports/rep-ready-1.pdf',
+                file_size_bytes: 18432,
+                sha256_digest: 'abcd',
+                disclaimer_version: 'v1-automated-vs-ptaas',
+                summary_metrics: {},
+                control_mappings: [],
+                last_error: null,
+                retention_days: 90,
+                expires_at: '2027-03-08T00:00:00Z',
+                generated_at: '2026-12-08T00:00:00Z',
+                created_at: '2026-12-08T00:00:00Z',
+              },
+            ]),
+          ),
+        );
+      }
+      if (url.endsWith('/api/v1/reports') && init?.method === 'POST') {
+        postUrls.push(url);
+        return Promise.resolve(
+          jsonResponse(
+            envelope({
+              id: 'rep-new-2',
+              framework: 'uu_pdp',
+              title: 'Q4 Audit',
+              status: 'pending',
+              plan_code_snapshot: 'plus',
+              retention_days: 90,
+              expires_at: '2027-03-08T00:00:00Z',
+              created_at: '2026-12-08T00:00:00Z',
+            }),
+          ),
+        );
+      }
+      if (url.endsWith('/api/v1/reports/rep-ready-1/download')) {
+        return Promise.resolve(
+          jsonResponse(
+            envelope({
+              report_id: 'rep-ready-1',
+              framework: 'uu_pdp',
+              status: 'ready',
+              download_url: 'https://r2.kawalops.test/t1/reports/rep-ready-1.pdf?X-Amz-Expires=600',
+              method: 'GET',
+              object_key: 't1/reports/rep-ready-1.pdf',
+              expires_in_seconds: 600,
+              file_size_bytes: 18432,
+              sha256_digest: 'abcd',
+              report_expires_at: '2027-03-08T00:00:00Z',
+            }),
+          ),
+        );
+      }
+      return Promise.resolve(jsonResponse(envelope({})));
+    });
+
+    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+
+    // 1. Trial tenant sees lock banner & no Generate button
+    const { unmount } = renderWithProviders(<ComplianceReportsPage />);
+    expect(
+      await screen.findByText('Compliance PDF Export Locked During Free Trial'),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Generate Compliance PDF' })).not.toBeInTheDocument();
+    expect(postUrls).toHaveLength(0);
+    unmount();
+
+    // 2. Plus tenant can generate UU PDP (with Pessimistic modal) & open Presigned R2 download
+    subscriptionStatus = 'active';
+    planCode = 'plus';
+    renderWithProviders(<ComplianceReportsPage />);
+    const genBtn = await screen.findByRole('button', { name: 'Generate Compliance PDF' });
+    await waitFor(() => {
+      expect(genBtn).toBeEnabled();
+    });
+    fireEvent.click(genBtn);
+    fireEvent.click(await screen.findByRole('button', { name: 'Confirm & Render PDF' }));
+
+    await waitFor(() => {
+      expect(postUrls).toContain('/api/v1/reports');
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Download PDF \(R2\)/i }));
+    await waitFor(() => {
+      expect(openSpy).toHaveBeenCalledWith(
+        'https://r2.kawalops.test/t1/reports/rep-ready-1.pdf?X-Amz-Expires=600',
+        '_blank',
+        'noopener,noreferrer',
+      );
+    });
   });
 });

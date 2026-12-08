@@ -6,6 +6,7 @@ import '../widgets/common_widgets.dart';
 import 'finding_detail_screen.dart';
 import 'findings_screen.dart';
 import 'posture_screen.dart';
+import 'scans_reports_screen.dart';
 import 'server_detail_screen.dart';
 import 'servers_screen.dart';
 import 'settings_screen.dart';
@@ -55,7 +56,9 @@ class _CompanionShellState extends ConsumerState<CompanionShell> {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!mounted) return;
           controller.consumeDeepLink();
-          if (deepLink.kind == 'finding_detail' &&
+          if (deepLink.kind == 'phase2_ops') {
+            setState(() => _tabIndex = 2);
+          } else if (deepLink.kind == 'finding_detail' &&
               deepLink.findingId != null) {
             Navigator.of(context).push(
               MaterialPageRoute<void>(
@@ -78,12 +81,14 @@ class _CompanionShellState extends ConsumerState<CompanionShell> {
     const pages = <Widget>[
       PostureScreen(),
       ServersScreen(),
+      ScansReportsScreen(),
       FindingsScreen(),
       SettingsScreen(),
     ];
     const titles = <String>[
       'Security Posture',
       'Servers & Health',
+      'Scans & Compliance PDF',
       'Findings Triage',
       'Companion Settings',
     ];
@@ -117,6 +122,11 @@ class _CompanionShellState extends ConsumerState<CompanionShell> {
             icon: Icon(Icons.dns_outlined),
             selectedIcon: Icon(Icons.dns_rounded),
             label: 'Servers',
+          ),
+          const NavigationDestination(
+            icon: Icon(Icons.radar_outlined),
+            selectedIcon: Icon(Icons.radar_rounded),
+            label: 'Scans & PDF',
           ),
           const NavigationDestination(
             icon: Icon(Icons.warning_amber_outlined),

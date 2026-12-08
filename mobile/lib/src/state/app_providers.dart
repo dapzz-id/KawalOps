@@ -1,11 +1,63 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../config/app_config.dart';
+import '../models/api_models.dart';
 import '../services/api_client.dart';
 import '../services/biometric_lock_service.dart';
 import '../services/fcm_push_service.dart';
 import '../services/secure_session_storage.dart';
+
+abstract class PdfCacheOpener {
+  Future<CachedPdfArtifact> saveAndOpen({
+    required String reportId,
+    required String title,
+    required Uint8List bytes,
+  });
+}
+
+class LocalPdfCacheOpener implements PdfCacheOpener {
+  @override
+  Future<CachedPdfArtifact> saveAndOpen({
+    required String reportId,
+    required String title,
+    required Uint8List bytes,
+  }) async {
+    final safeId = reportId.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
+    final file = File(
+      '${Directory.systemTemp.path}/kawalops_report_$safeId.pdf',
+    );
+    await file.writeAsBytes(bytes, flush: true);
+
+    var openedViewer = false;
+    try {
+      const channel = MethodChannel('id.kawalops.kawalops_companion/pdf');
+      final res = await channel.invokeMethod<bool>('openCachedPdf', {
+        'path': file.path,
+      });
+      openedViewer = res ?? false;
+    } on MissingPluginException {
+      openedViewer = false;
+    } on PlatformException {
+      openedViewer = false;
+    }
+
+    return CachedPdfArtifact(
+      reportId: reportId,
+      title: title,
+      filePath: file.path,
+      byteCount: bytes.length,
+      validPdfHeader: true,
+      openedSystemViewer: openedViewer,
+    );
+  }
+}
+
+final pdfCacheOpenerProvider = Provider<PdfCacheOpener>(
+  (ref) => LocalPdfCacheOpener(),
+);
 
 final secureStoreProvider = Provider<SecureTokenStore>(
   (ref) => AndroidKeystoreTokenStore(),

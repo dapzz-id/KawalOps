@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Check, Copy, Loader2, RefreshCw, ShieldAlert, Sparkles, X } from 'lucide-react';
+import { Check, Copy, Loader2, RefreshCw, ShieldAlert, ShieldCheck, Sparkles, X } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import {
   useAuthoritativeAcceptedRisk,
@@ -9,10 +9,13 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { ConfirmActionDialog, SeverityBadge, StatusBadge } from './UiPrimitives';
+import { RemediationApprovalModal } from './RemediationApprovalModal';
 import type {
+  AssetTelemetryResponse,
   CopilotResult,
   FindingRecord,
   OptimisticFindingStatus,
+  RemediationJobRecord,
 } from '../types/api';
 
 const OPTIMISTIC_STATUSES: { value: OptimisticFindingStatus; label: string }[] = [
@@ -38,6 +41,7 @@ export function FindingDetailDrawer({
   const [acceptReason, setAcceptReason] = useState('');
   const [acceptExpiresAt, setAcceptExpiresAt] = useState('');
   const [snippetCopied, setSnippetCopied] = useState(false);
+  const [remediationOpen, setRemediationOpen] = useState(false);
 
   const optimisticTriage = useOptimisticFindingTriage();
   const authoritativeAcceptRisk = useAuthoritativeAcceptedRisk();
@@ -100,6 +104,41 @@ export function FindingDetailDrawer({
   const canTriage = hasPermission('finding.triage');
   const canAcceptRisk = hasPermission('finding.disposition');
   const copilotData = copilotSavedQuery.data ?? null;
+
+  const telemetryQuery = useQuery({
+    queryKey: ['asset', activeFinding.asset_id, 'telemetry'],
+    enabled: Boolean(activeFinding.asset_id),
+    retry: false,
+    queryFn: async () => {
+      try {
+        return await apiRequest<AssetTelemetryResponse>(
+          `/api/v1/assets/${activeFinding.asset_id}/telemetry`,
+        );
+      } catch {
+        return null;
+      }
+    },
+  });
+
+  const hostAgent = telemetryQuery.data?.agent ?? null;
+  const isRemediateOptedIn =
+    Boolean(hostAgent) &&
+    !hostAgent?.revoked_at &&
+    hostAgent?.remediation_mode === 'remediate_allowlisted';
+  const canExecuteRemediation =
+    hasPermission('remediation.execute') && isRemediateOptedIn;
+
+  const remediationsQuery = useQuery({
+    queryKey: ['remediations', hostAgent?.id],
+    enabled: Boolean(hostAgent?.id) && (hasPermission('remediation.read') || hasPermission('remediation.execute')),
+    retry: false,
+    queryFn: () =>
+      apiRequest<RemediationJobRecord[]>(
+        `/api/v1/remediations?agent_id=${encodeURIComponent(hostAgent!.id)}`,
+      ),
+  });
+
+  const agentRemediations = (remediationsQuery.data ?? []).slice(0, 5);
 
   async function copySnippet(snippet: string) {
     try {
@@ -391,8 +430,103 @@ export function FindingDetailDrawer({
               </div>
             )}
           </section>
+
+          {/* Safe 1-Click Allowlisted Agent Remediation (Local Opt-In Only + Pessimistic MFA) */}
+          <section className="rounded-lg border border-line bg-elevated p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line pb-3">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="h-4 w-4 text-signal" />
+                <div>
+                  <h3 className="text-sm font-semibold text-ink">Safe 1-Click Agent Remediation</h3>
+                  <p className="text-[11px] text-muted">
+                    Ed25519 allowlisted playbooks • Host local opt-in + TOTP MFA required
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={!canExecuteRemediation}
+                onClick={() => setRemediationOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-md bg-signal px-3 py-1.5 text-xs font-semibold text-slate-950 hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <ShieldCheck className="h-3.5 w-3.5" />
+                Approve Safe Remediation (MFA)
+              </button>
+            </div>
+
+            <div className="mt-3 space-y-2.5 text-xs">
+              {!hostAgent ? (
+                <p className="text-[11px] text-muted">
+                  Safe remediation applies to enrolled Linux servers with an active{' '}
+                  <span className="font-mono">kawalops-agent</span>.
+                </p>
+              ) : !isRemediateOptedIn ? (
+                <div className="rounded border border-amber-500/35 bg-amber-500/10 p-2.5 text-[11px] text-amber-200">
+                  Agent is currently in <span className="font-mono font-semibold">--mode=readonly</span>{' '}
+                  (mode={hostAgent.remediation_mode ?? 'readonly'}). Enable{' '}
+                  <span className="font-mono font-semibold">--mode=remediate-allowlisted</span>{' '}
+                  locally on the host systemd unit to allow signed remediation jobs.
+                </div>
+              ) : !hasPermission('remediation.execute') ? (
+                <p className="text-[11px] text-muted">
+                  Your current role lacks <span className="font-mono">remediation.execute</span>{' '}
+                  (restricted to Owner, Admin, DevOps).
+                </p>
+              ) : (
+                <p className="text-[11px] text-emerald-300">
+                  Host agent opted into <span className="font-mono">--mode=remediate-allowlisted</span>.
+                  Pessimistic Confirmation &amp; TOTP MFA enforced before dispatch.
+                </p>
+              )}
+
+              {agentRemediations.length > 0 && (
+                <div className="space-y-2 pt-1">
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-muted">
+                    Recent Remediation &amp; Rollback History
+                  </p>
+                  {agentRemediations.map((rem) => (
+                    <div
+                      key={rem.id}
+                      className="rounded border border-line bg-surface p-2.5 text-[11px]"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-mono font-semibold text-ink">{rem.playbook_id}</span>
+                        <div className="flex items-center gap-1.5">
+                          {rem.rollback_performed && (
+                            <span className="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
+                              Auto-Rolled Back
+                            </span>
+                          )}
+                          <StatusBadge status={rem.status} />
+                        </div>
+                      </div>
+                      {(rem.before_state || rem.after_state) && (
+                        <div className="mt-1.5 grid gap-1 font-mono text-[10px] text-muted sm:grid-cols-2">
+                          <div className="truncate">Before: {rem.before_state || '-'}</div>
+                          <div className="truncate">After: {rem.after_state || '-'}</div>
+                        </div>
+                      )}
+                      {rem.error_message && (
+                        <p className="mt-1 text-[10px] text-rose-300">{rem.error_message}</p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </section>
         </div>
       </div>
+
+      {hostAgent && (
+        <RemediationApprovalModal
+          open={remediationOpen}
+          agentId={hostAgent.id}
+          finding={activeFinding}
+          onClose={() => setRemediationOpen(false)}
+        />
+      )}
 
       {/* Authoritative Accepted Risk Modal */}
       <ConfirmActionDialog

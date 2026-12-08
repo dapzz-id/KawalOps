@@ -71,6 +71,7 @@ class MobileProfile {
     required this.tenantName,
     required this.tenantSlug,
     required this.planName,
+    this.planCode,
     required this.subscriptionStatus,
     required this.isWritable,
     required this.agentsUsed,
@@ -84,6 +85,7 @@ class MobileProfile {
   final String tenantName;
   final String tenantSlug;
   final String planName;
+  final String? planCode;
   final String subscriptionStatus;
   final bool isWritable;
   final int agentsUsed;
@@ -102,6 +104,7 @@ class MobileProfile {
       tenantName: (json['tenant_name'] as String?) ?? '',
       tenantSlug: (json['tenant_slug'] as String?) ?? '',
       planName: (sub['plan_name'] as String?) ?? 'Trial',
+      planCode: sub['plan_code'] as String?,
       subscriptionStatus: (sub['status'] as String?) ?? 'trial',
       isWritable: (sub['is_writable'] as bool?) ?? true,
       agentsUsed: (agents['used'] as num?)?.toInt() ?? 0,
@@ -244,6 +247,7 @@ class ServerTelemetryDetail {
     required this.sbomPackageCount,
     required this.lastHeartbeatAt,
     required this.agentRevoked,
+    this.remediationMode = 'readonly',
     required this.latest,
     required this.series,
   });
@@ -254,6 +258,7 @@ class ServerTelemetryDetail {
   final int sbomPackageCount;
   final String? lastHeartbeatAt;
   final bool agentRevoked;
+  final String remediationMode;
   final TelemetrySample? latest;
   final List<TelemetrySample> series;
 
@@ -268,6 +273,7 @@ class ServerTelemetryDetail {
       sbomPackageCount: (json['sbom_package_count'] as num?)?.toInt() ?? 0,
       lastHeartbeatAt: agent?['last_heartbeat_at'] as String?,
       agentRevoked: agent?['revoked_at'] != null,
+      remediationMode: (agent?['remediation_mode'] as String?) ?? 'readonly',
       latest: latestMap != null ? TelemetrySample.fromJson(latestMap) : null,
       series: rawSeries
           .whereType<Map<String, dynamic>>()
@@ -414,7 +420,25 @@ class PushDeepLink {
   }) {
     final assetId = (data['asset_id'] as String?)?.trim();
     final findingId = (data['finding_id'] as String?)?.trim();
+    final extScanId = (data['external_scan_id'] as String?)?.trim();
+    final remJobId = (data['remediation_job_id'] as String?)?.trim();
+    final reportId = (data['report_id'] as String?)?.trim();
     final eventType = (data['event_type'] as String?)?.trim() ?? '';
+
+    if (extScanId != null && extScanId.isNotEmpty ||
+        remJobId != null && remJobId.isNotEmpty ||
+        reportId != null && reportId.isNotEmpty ||
+        eventType.startsWith('external_scan.') ||
+        eventType.startsWith('mobile_scan.') ||
+        eventType.startsWith('remediation.') ||
+        eventType.startsWith('report.')) {
+      return PushDeepLink(
+        kind: 'phase2_ops',
+        assetId: assetId,
+        title: title,
+        body: body,
+      );
+    }
 
     if (findingId != null && findingId.isNotEmpty) {
       return PushDeepLink(
@@ -438,4 +462,212 @@ class PushDeepLink {
     }
     return null;
   }
+}
+
+class ExternalScanItem {
+  const ExternalScanItem({
+    required this.id,
+    required this.assetId,
+    required this.scanScope,
+    required this.stage,
+    required this.status,
+    required this.tierPriority,
+    required this.findingsCreated,
+    required this.findingsUpdated,
+    this.lastError,
+    required this.createdAt,
+  });
+
+  final String id;
+  final String assetId;
+  final String scanScope;
+  final String stage;
+  final String status;
+  final int tierPriority;
+  final int findingsCreated;
+  final int findingsUpdated;
+  final String? lastError;
+  final String createdAt;
+
+  factory ExternalScanItem.fromJson(Map<String, dynamic> json) {
+    return ExternalScanItem(
+      id: (json['id'] as String?) ?? '',
+      assetId: (json['asset_id'] as String?) ?? '',
+      scanScope: (json['scan_scope'] as String?) ?? 'full',
+      stage: (json['stage'] as String?) ?? 'queued',
+      status: (json['status'] as String?) ?? 'pending',
+      tierPriority: (json['tier_priority'] as num?)?.toInt() ?? 10,
+      findingsCreated: (json['findings_created'] as num?)?.toInt() ?? 0,
+      findingsUpdated: (json['findings_updated'] as num?)?.toInt() ?? 0,
+      lastError: json['last_error'] as String?,
+      createdAt: (json['created_at'] as String?) ?? '',
+    );
+  }
+}
+
+class MobileScanStatusItem {
+  const MobileScanStatusItem({
+    required this.id,
+    required this.assetId,
+    required this.platform,
+    required this.fileName,
+    required this.status,
+    this.packageIdentifier,
+    required this.findingsCreated,
+    this.purgedAt,
+    this.lastError,
+    required this.createdAt,
+  });
+
+  final String id;
+  final String assetId;
+  final String platform;
+  final String fileName;
+  final String status;
+  final String? packageIdentifier;
+  final int findingsCreated;
+  final String? purgedAt;
+  final String? lastError;
+  final String createdAt;
+
+  factory MobileScanStatusItem.fromJson(Map<String, dynamic> json) {
+    return MobileScanStatusItem(
+      id: (json['id'] as String?) ?? '',
+      assetId: (json['asset_id'] as String?) ?? '',
+      platform: (json['platform'] as String?) ?? 'android',
+      fileName: (json['file_name'] as String?) ?? '',
+      status: (json['status'] as String?) ?? 'queued',
+      packageIdentifier: json['package_identifier'] as String?,
+      findingsCreated: (json['findings_created'] as num?)?.toInt() ?? 0,
+      purgedAt: json['purged_at'] as String?,
+      lastError: json['last_error'] as String?,
+      createdAt: (json['created_at'] as String?) ?? '',
+    );
+  }
+}
+
+class RemediationJobItem {
+  const RemediationJobItem({
+    required this.id,
+    required this.assetId,
+    required this.agentId,
+    required this.playbookId,
+    required this.status,
+    required this.rollbackPerformed,
+    this.beforeState,
+    this.afterState,
+    this.errorMessage,
+    required this.createdAt,
+  });
+
+  final String id;
+  final String assetId;
+  final String agentId;
+  final String playbookId;
+  final String status;
+  final bool rollbackPerformed;
+  final String? beforeState;
+  final String? afterState;
+  final String? errorMessage;
+  final String createdAt;
+
+  factory RemediationJobItem.fromJson(Map<String, dynamic> json) {
+    return RemediationJobItem(
+      id: (json['id'] as String?) ?? '',
+      assetId: (json['asset_id'] as String?) ?? '',
+      agentId: (json['agent_id'] as String?) ?? '',
+      playbookId: (json['playbook_id'] as String?) ?? '',
+      status: (json['status'] as String?) ?? 'pending',
+      rollbackPerformed: (json['rollback_performed'] as bool?) ?? false,
+      beforeState: json['before_state'] as String?,
+      afterState: json['after_state'] as String?,
+      errorMessage: json['error_message'] as String?,
+      createdAt: (json['created_at'] as String?) ?? '',
+    );
+  }
+}
+
+class ComplianceReportItem {
+  const ComplianceReportItem({
+    required this.id,
+    required this.framework,
+    required this.title,
+    required this.status,
+    required this.planCodeSnapshot,
+    required this.retentionDays,
+    this.fileSizeBytes,
+    required this.expiresAt,
+    required this.createdAt,
+  });
+
+  final String id;
+  final String framework;
+  final String title;
+  final String status;
+  final String planCodeSnapshot;
+  final int retentionDays;
+  final int? fileSizeBytes;
+  final String expiresAt;
+  final String createdAt;
+
+  factory ComplianceReportItem.fromJson(Map<String, dynamic> json) {
+    return ComplianceReportItem(
+      id: (json['id'] as String?) ?? '',
+      framework: (json['framework'] as String?) ?? 'technical_summary',
+      title: (json['title'] as String?) ?? 'Compliance Report',
+      status: (json['status'] as String?) ?? 'pending',
+      planCodeSnapshot: (json['plan_code_snapshot'] as String?) ?? 'lite',
+      retentionDays: (json['retention_days'] as num?)?.toInt() ?? 30,
+      fileSizeBytes: (json['file_size_bytes'] as num?)?.toInt(),
+      expiresAt: (json['expires_at'] as String?) ?? '',
+      createdAt: (json['created_at'] as String?) ?? '',
+    );
+  }
+}
+
+class ReportDownloadTicket {
+  const ReportDownloadTicket({
+    required this.reportId,
+    required this.framework,
+    required this.downloadUrl,
+    required this.objectKey,
+    required this.expiresInSeconds,
+    this.fileSizeBytes,
+  });
+
+  final String reportId;
+  final String framework;
+  final String downloadUrl;
+  final String objectKey;
+  final int expiresInSeconds;
+  final int? fileSizeBytes;
+
+  factory ReportDownloadTicket.fromJson(Map<String, dynamic> json) {
+    return ReportDownloadTicket(
+      reportId: (json['report_id'] as String?) ?? '',
+      framework: (json['framework'] as String?) ?? '',
+      downloadUrl: (json['download_url'] as String?) ?? '',
+      objectKey: (json['object_key'] as String?) ?? '',
+      expiresInSeconds: (json['expires_in_seconds'] as num?)?.toInt() ?? 600,
+      fileSizeBytes: (json['file_size_bytes'] as num?)?.toInt(),
+    );
+  }
+}
+
+class CachedPdfArtifact {
+  const CachedPdfArtifact({
+    required this.reportId,
+    required this.title,
+    required this.filePath,
+    required this.byteCount,
+    required this.validPdfHeader,
+    required this.openedSystemViewer,
+  });
+
+  final String reportId;
+  final String title;
+  final String filePath;
+  final int byteCount;
+  final bool validPdfHeader;
+  final bool openedSystemViewer;
 }

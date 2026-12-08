@@ -165,13 +165,27 @@ export function SeverityBadge({ severity }: { severity: FindingSeverity }) {
 export function StatusBadge({ status }: { status: FindingStatus | string }) {
   const label = status.replace(/_/g, ' ');
   const tone =
-    status === 'active' || status === 'resolved' || status === 'paid'
+    status === 'active' ||
+    status === 'resolved' ||
+    status === 'paid' ||
+    status === 'verified' ||
+    status === 'completed' ||
+    status === 'ready'
       ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-400'
-      : status === 'offline' || status === 'revoked' || status === 'failed'
+      : status === 'offline' || status === 'revoked' || status === 'failed' || status === 'rejected' || status === 'expired'
         ? 'border-rose-500/40 bg-rose-500/10 text-rose-400'
-        : status === 'accepted_risk' || status === 'in_progress'
+        : status === 'accepted_risk' || status === 'in_progress' || status === 'rolled_back' || status === 'awaiting_upload'
           ? 'border-amber-500/40 bg-amber-500/10 text-amber-400'
-          : 'border-line bg-elevated text-muted';
+          : status === 'running' ||
+              status === 'rendering' ||
+              status === 'scanning' ||
+              status === 'downloading' ||
+              status === 'analyzing' ||
+              status === 'verifying' ||
+              status === 'correlating' ||
+              status === 'dispatched'
+            ? 'border-signal/40 bg-signal/15 text-signal'
+            : 'border-line bg-elevated text-muted';
 
   return (
     <span

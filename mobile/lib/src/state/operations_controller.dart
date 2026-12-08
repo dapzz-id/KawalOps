@@ -30,6 +30,10 @@ class OperationsState {
     this.profile,
     this.assets = const [],
     this.findings = const [],
+    this.externalScans = const [],
+    this.mobileScans = const [],
+    this.remediations = const [],
+    this.reports = const [],
     this.unreadAlerts = 0,
     this.latestAlertBanner,
     this.pendingDeepLink,
@@ -43,6 +47,10 @@ class OperationsState {
   final MobileProfile? profile;
   final List<AssetItem> assets;
   final List<SecurityFinding> findings;
+  final List<ExternalScanItem> externalScans;
+  final List<MobileScanStatusItem> mobileScans;
+  final List<RemediationJobItem> remediations;
+  final List<ComplianceReportItem> reports;
   final int unreadAlerts;
   final String? latestAlertBanner;
   final PushDeepLink? pendingDeepLink;
@@ -56,6 +64,10 @@ class OperationsState {
     MobileProfile? profile,
     List<AssetItem>? assets,
     List<SecurityFinding>? findings,
+    List<ExternalScanItem>? externalScans,
+    List<MobileScanStatusItem>? mobileScans,
+    List<RemediationJobItem>? remediations,
+    List<ComplianceReportItem>? reports,
     int? unreadAlerts,
     String? latestAlertBanner,
     bool clearAlertBanner = false,
@@ -73,6 +85,10 @@ class OperationsState {
       profile: profile ?? this.profile,
       assets: assets ?? this.assets,
       findings: findings ?? this.findings,
+      externalScans: externalScans ?? this.externalScans,
+      mobileScans: mobileScans ?? this.mobileScans,
+      remediations: remediations ?? this.remediations,
+      reports: reports ?? this.reports,
       unreadAlerts: unreadAlerts ?? this.unreadAlerts,
       latestAlertBanner: clearAlertBanner
           ? null
@@ -173,11 +189,27 @@ class OperationsController extends Notifier<OperationsState> {
       final profileFuture = api.fetchMobileProfile(token: token);
       final assetsFuture = api.fetchAssets(token: token);
       final findingsFuture = api.fetchFindings(token: token);
+      final extScansFuture = _optionalList(
+        () => api.fetchExternalScans(token: token),
+      );
+      final mobScansFuture = _optionalList(
+        () => api.fetchMobileScanStatuses(token: token),
+      );
+      final remediationsFuture = _optionalList(
+        () => api.fetchRemediationJobs(token: token),
+      );
+      final reportsFuture = _optionalList(
+        () => api.fetchComplianceReports(token: token),
+      );
 
       final kpi = await kpiFuture;
       final profile = await profileFuture;
       final assets = await assetsFuture;
       final findings = await findingsFuture;
+      final externalScans = await extScansFuture;
+      final mobileScans = await mobScansFuture;
+      final remediations = await remediationsFuture;
+      final reports = await reportsFuture;
 
       ref.read(connectivityProvider.notifier).markHealthyResponse();
       state = state.copyWith(
@@ -187,6 +219,10 @@ class OperationsController extends Notifier<OperationsState> {
         profile: profile,
         assets: assets,
         findings: findings,
+        externalScans: externalScans,
+        mobileScans: mobileScans,
+        remediations: remediations,
+        reports: reports,
       );
     } on ApiException catch (e) {
       if (e.isNetworkError) {
@@ -319,6 +355,92 @@ class OperationsController extends Notifier<OperationsState> {
         .read(apiClientProvider)
         .revokeServerAgent(token: token, assetId: assetId);
     await refreshAll(initial: false);
+  }
+
+  /// AUTHORITATIVE (PESSIMISTIC) action: triggers on-demand external scan ONLY for verified targets.
+  Future<ExternalScanItem> triggerVerifiedScanAuthoritative({
+    required String assetId,
+    String scanScope = 'full',
+  }) async {
+    final token = ref.read(authProvider).token;
+    if (token == null) {
+      throw const ApiException(
+        statusCode: 401,
+        code: 'unauthenticated',
+        message: 'Session missing',
+      );
+    }
+    final target = state.assets.where((a) => a.id == assetId).firstOrNull;
+    if (target == null || target.status != 'verified') {
+      throw const ApiException(
+        statusCode: 403,
+        code: 'asset_not_verified',
+        message: 'Only verified domains or APIs may be scanned from mobile.',
+      );
+    }
+    final run = await ref
+        .read(apiClientProvider)
+        .triggerVerifiedExternalScan(
+          token: token,
+          assetId: assetId,
+          scanScope: scanScope,
+        );
+    state = state.copyWith(externalScans: [run, ...state.externalScans]);
+    unawaited(refreshAll(initial: false));
+    return run;
+  }
+
+  /// Downloads ready compliance PDF via short-lived R2 Presigned URL into app temp cache
+  /// and launches Android's native PDF chooser (zero webview/browser checkout).
+  Future<CachedPdfArtifact> downloadAndOpenCompliancePdf({
+    required String reportId,
+    required String title,
+  }) async {
+    final token = ref.read(authProvider).token;
+    if (token == null) {
+      throw const ApiException(
+        statusCode: 401,
+        code: 'unauthenticated',
+        message: 'Session missing',
+      );
+    }
+    final api = ref.read(apiClientProvider);
+    final ticket = await api.fetchReportDownloadTicket(
+      token: token,
+      reportId: reportId,
+    );
+    final bytes = await api.downloadPresignedPdfBytes(
+      downloadUrl: ticket.downloadUrl,
+    );
+    final validPdfHeader =
+        bytes.length >= 5 &&
+        bytes[0] == 0x25 &&
+        bytes[1] == 0x50 &&
+        bytes[2] == 0x44 &&
+        bytes[3] == 0x46 &&
+        bytes[4] == 0x2D;
+    if (!validPdfHeader) {
+      throw const ApiException(
+        statusCode: 502,
+        code: 'invalid_pdf',
+        message: 'Cached artifact lacks valid %PDF- signature',
+      );
+    }
+
+    return ref
+        .read(pdfCacheOpenerProvider)
+        .saveAndOpen(reportId: reportId, title: title, bytes: bytes);
+  }
+
+  Future<List<T>> _optionalList<T>(Future<List<T>> Function() loader) async {
+    try {
+      return await loader();
+    } on ApiException catch (e) {
+      if (e.statusCode == 403 || e.statusCode == 404) {
+        return <T>[];
+      }
+      rethrow;
+    }
   }
 }
 
