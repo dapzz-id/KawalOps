@@ -63,8 +63,38 @@ pub fn allowed_collection_input(candidate: &Path) -> bool {
     }
 
     is_proc_comm(candidate)
+        || is_own_proc_net_iptables_names(candidate)
         || is_sshd_dropin_conf(candidate)
         || is_system_python_metadata(candidate)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+/// Linux `/proc/net` is a kernel symlink to `self/net`, so `canonicalize()` resolves
+/// `/proc/net/ip_tables_names` to `/proc/<own_pid>/net/ip_tables_names`.
+fn is_own_proc_net_iptables_names(path: &Path) -> bool {
+    let own_pid = std::process::id().to_string();
+    let mut comps = path.components();
+    matches!(
+        (
+            comps.next(),
+            comps.next(),
+            comps.next(),
+            comps.next(),
+            comps.next(),
+            comps.next()
+        ),
+        (
+            Some(Component::RootDir),
+            Some(Component::Normal(proc_dir)),
+            Some(Component::Normal(pid)),
+            Some(Component::Normal(net_dir)),
+            Some(Component::Normal(file_name)),
+            None
+        ) if proc_dir == "proc"
+            && pid.to_str() == Some(own_pid.as_str())
+            && net_dir == "net"
+            && file_name == "ip_tables_names"
+    )
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -277,6 +307,17 @@ mod tests {
         assert!(allowed_collection_input(Path::new("/etc/ssh/sshd_config")));
         assert!(allowed_collection_input(Path::new("/proc/1234/comm")));
         assert!(allowed_collection_input(Path::new("/proc/loadavg")));
+        assert!(allowed_collection_input(Path::new("/proc/net/ip_tables_names")));
+
+        let own_pid = std::process::id();
+        let own_iptables = format!("/proc/{own_pid}/net/ip_tables_names");
+        let other_iptables = format!("/proc/{}/net/ip_tables_names", own_pid.saturating_add(1));
+        let own_net_tcp = format!("/proc/{own_pid}/net/tcp");
+        assert!(!denied(Path::new(&own_iptables)));
+        assert!(allowed_collection_input(Path::new(&own_iptables)));
+        assert!(!allowed_collection_input(Path::new(&other_iptables)));
+        assert!(!allowed_collection_input(Path::new(&own_net_tcp)));
+
         assert!(allowed_collection_input(Path::new(
             "/etc/ssh/sshd_config.d/99-hardening.conf"
         )));
