@@ -61,6 +61,16 @@ Tabel berikut mencatat riwayat perubahan repositori yang telah diselesaikan dan 
 | 8 Des 2026 20:53 WIB | Antigravity | Perbaikan CIS Linux `SafeFsReader` `/proc/<pid>/net/ip_tables_names` (`03-kawalops-agent-readonly`) | Memperbaiki `allowed_collection_input` di `agent/src/safe_fs_reader.rs` dengan menambahkan `is_own_proc_net_iptables_names` agar hasil `canonicalize()` dari symlink Linux `/proc/net/ip_tables_names` (`/proc/<own_pid>/net/ip_tables_names`) lolos allowlist secara ketat tanpa membuka PID lain maupun jalur sensitif. | `agent/src/safe_fs_reader.rs`, `docs/AI_HANDOFF.md` | `agent/`: `cargo check --all-targets` OK & `cargo test` (**11 passed; 0 failed**); live Linux host check: `kawalops-agent` ter-enroll mTLS (`1.5M` RSS) & menunggu rebuild musl/restart untuk verifikasi CIS akhir. |
 | 9 Des 2026 00:14 WIB | Antigravity | Penanganan Sesi `401` & `QueryErrorState` Web SPA (Owner Request) | Menambahkan `isJwtExpired`, `subscribeUnauthorizedSession`, auto-logout + toast `"Session expired"` saat API mengembalikan HTTP `401` (sambil menjaga `POST /api/v1/remediations` tetap toleran bila kode MFA keliru namun JWT masih aktif), pengecekan ulang sesi saat tab kembali aktif, skip retry TanStack Query pada `401`/`403`, serta komponen `QueryErrorState` di seluruh halaman dashboard agar error API tidak tersamar menjadi `0 findings shown` / empty state palsu. | `frontend/src/{App.tsx,lib/api.ts,context/{AuthContext,ToastContext}.tsx,components/UiPrimitives.tsx,pages/*.tsx,test/ui_guardrails.test.tsx}`, `frontend/dist/*`, `docs/AI_HANDOFF.md` | `frontend/`: `npm run test` (**12 passed; 0 failed**), `npm run build` (`tsc -b && vite build`, `1669 modules transformed`, `9.41s`), `npm audit --omit=dev` (**0 vulnerabilities**); PRD `SHA-256` utuh. |
 
+| 9 Des 2026 00:21 WIB | OpenAI Codex (GPT-6) | `11-web-frontend-visual-refresh` | Menyusun proposal, desain, spesifikasi aksesibilitas, dan tugas penyegaran tampilan Web SPA. | `openspec/changes/11-web-frontend-visual-refresh/`, `docs/AI_HANDOFF.md` | Validasi OpenSpec ketat lulus, 4/4 artefak perencanaan lengkap. Menunggu persetujuan implementasi. |
+
+### [2026-12-09 00:21 WIB] — OpenAI Codex (GPT-6)
+
+- **OpenSpec Change ID:** `11-web-frontend-visual-refresh`.
+- **Ringkasan Perubahan:** Menetapkan kriteria tata letak responsif, keterbacaan untuk pengguna lanjut usia, navigasi keyboard, dan penyajian rincian bagi operator keamanan. Cakupan implementasi adalah presentasi Web SPA.
+- **File Dibuat / Diubah:** `openspec/changes/11-web-frontend-visual-refresh/{.openspec.yaml,proposal.md,design.md,tasks.md,specs/web-interface-accessibility/spec.md}` dan `docs/AI_HANDOFF.md`.
+- **Hasil Uji & Build:** `openspec validate 11-web-frontend-visual-refresh --strict --no-interactive` lulus. `openspec status` melaporkan 4/4 artefak perencanaan lengkap. Build dan tes frontend dijadwalkan pada tahap implementasi.
+- **Kendala / Catatan Penting (Blockers):** Implementasi 0/6 tugas, menunggu review dan persetujuan eksplisit Project Owner sesuai `AGENTS.md` §2.2.
+
 ### [2026-12-09 00:14 WIB] — Antigravity
 - **OpenSpec Change ID:** Perbaikan penanganan sesi kedaluwarsa & status error query Web SPA atas persetujuan eksplisit *Project Owner* (`ya`).
 - **Ringkasan Perubahan:**
@@ -582,6 +592,10 @@ Seluruh spesifikasi Fase 1 (`01` s.d. `06`) dan Fase 2 (`07` s.d. `10`) telah se
 2. **[TERBLOKIR TLS]** Periksa vhost Nginx aktif, sertifikat yang disajikan untuk tiap hostname, serta document root efektif. Ulangi smoke test HTTPS untuk HTML, aset Vite, dan endpoint health API.
 3. **[MENUNGGU PERSETUJUAN OPENSPEC]** Kandidat npm untuk produksi adalah `react-router-dom@7.18.7` (Node.js 20+). Setelah persetujuan, validasi navigasi, build, tes, dan audit produksi. Audit lengkap juga melaporkan temuan pada tooling Vitest.
 
+### 4.4 Penyegaran Tampilan Web SPA
+
+**[MENUNGGU PERSETUJUAN]** `11-web-frontend-visual-refresh` sudah tervalidasi. Setelah persetujuan Project Owner, kerjakan `tasks.md` change tersebut dan verifikasi tata letak, alur UI, tes frontend, serta build.
+
 ## 5. Struktur Direktori Standar Backend Rust (Gaya Laravel)
 
 Semua AI Coding Agent **WAJIB** mematuhi penataan struktur folder berikut pada direktori `backend/` guna mencegah fragmentasi struktur arsitektur:
@@ -628,3 +642,5 @@ Berikut adalah daftar pertanyaan teknis yang memerlukan keputusan dari Project O
 11. **[TERJAWAB / DIKUNCI — 8 Des 2026] Konfigurasi CORS Cloudflare R2 & Engine SPA Crawling Fase 2 (`07` & `10`):** Project Owner menetapkan perayapan web/SPA pada `07-external-web-network-api-scanner` wajib memakai **parser HTTP/HTML/TLS/DNS/OpenAPI/Postman murni Rust** tanpa Chromium/Playwright demi keamanan RAM VPS 4 GB, dan template aturan CORS bucket R2 (`AllowedMethods: ["PUT", "GET", "HEAD"]` dengan header `Content-Type` & `Content-Length`) telah didokumentasikan di `infra/r2/cors-policy.json`.
 
 12. **Migrasi dependensi frontend:** Apakah Project Owner menyetujui change OpenSpec untuk migrasi React Router v6 ke v7 serta pembaruan Vitest yang ditandai audit?
+
+13. **Persetujuan penyegaran tampilan Web SPA.** Apakah Project Owner menyetujui implementasi `11-web-frontend-visual-refresh` sesuai proposal dan kriteria penerimaan yang sudah tervalidasi?
