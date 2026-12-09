@@ -70,6 +70,20 @@ Tabel berikut mencatat riwayat perubahan repositori yang telah diselesaikan dan 
 | 9 Des 2026 02:43 WIB | OpenAI Codex (GPT-6) | `12-public-web-and-mfa-flow` | Menerapkan landing page, layar akun, dan tata letak dasbor baru. Memisahkan verifikasi login dari aktivasi MFA serta menambah pemulihan email sekali pakai. | Backend autentikasi dan email, Web SPA, kompatibilitas Flutter, checklist Change 12, dan `docs/AI_HANDOFF.md` | 16 tes web, build Vite, pemeriksaan Chrome, pengujian autentikasi PostgreSQL, dan 6 tes Flutter lulus. |
 
 | 9 Des 2026 02:48 WIB | OpenAI Codex (GPT-6) | `12-public-web-and-mfa-flow` | Menjadikan demo interaktif sebagai fokus landing page dan menambah pertanyaan umum yang dapat dibuka. | `frontend/src/pages/{LandingPage.tsx,product-web.css}`, artefak Change 12, dan `docs/AI_HANDOFF.md` | 16 tes web, build Vite, validasi OpenSpec, dan pemeriksaan interaksi Chrome lulus. |
+| 9 Des 2026 09:24 WIB | Antigravity | Dukungan SMTP Port `465` Implicit TLS (`smtp.mx.cloudflare.net` / `CONTROL_PLANE_SMTP_PORT`) | Memperbarui `NotificationService` (`backend/src/app/services/notification_service.rs`) dan `.env.example` untuk mendukung pemilihan otomatis & eksplisit port `465` Implicit TLS (`AsyncSmtpTransport::relay`) bagi Cloudflare Email Sending (`smtp.mx.cloudflare.net`) sambil tetap menjaga default `587` STARTTLS (`starttls_relay`) serta menambah 2 unit test parsing port/TLS. | `.env.example`, `backend/src/app/services/notification_service.rs`, `docs/AI_HANDOFF.md` | `cargo check --all-targets` OK; `cargo test --lib` (**33 passed; 0 failed**); `foundation_integration_test` non-DB (**8 passed; 0 failed; 9 DB-ignored**); PRD `SHA-256` utuh. |
+
+### [2026-12-09 09:24 WIB] — Antigravity
+- **OpenSpec Change ID:** Penyesuaian transportasi SMTP email notifikasi `02-control-plane-auth-rbac` atas persetujuan eksplisit *Project Owner* (`ya`).
+- **Ringkasan Perubahan:**
+  - Menambahkan resolver `resolve_smtp_endpoint` dan `build_smtp_transport` di `backend/src/app/services/notification_service.rs` yang mendukung `CONTROL_PLANE_SMTP_PORT` (maupun sufiks `host:port`), `CONTROL_PLANE_SMTP_TLS` (`starttls` vs `ssl`/`tls`/`smtps`/`implicit`), serta deteksi default port `465` Implicit TLS (`AsyncSmtpTransport::relay`) saat `CONTROL_PLANE_SMTP_HOST=smtp.mx.cloudflare.net` (tetap mempertahankan default port `587` STARTTLS `starttls_relay` untuk host lain).
+  - Menambahkan `.trim()` aman pada field host/from/user/URL tanpa mengubah byte secret password, mendokumentasikan `CONTROL_PLANE_SMTP_PORT=` di `.env.example`, dan menambahkan unit test `resolves_starttls_587_by_default_and_implicit_tls_465_for_cloudflare` serta `rejects_invalid_or_conflicting_smtp_ports_and_tls_modes`.
+- **File Dibuat / Diubah:**
+  - *Diubah:* `.env.example`, `backend/src/app/services/notification_service.rs`, `docs/AI_HANDOFF.md`.
+- **Hasil Uji & Build:**
+  - `backend/`: `cargo check --all-targets` OK (`CARGO_TARGET_DIR` terisolasi); `cargo test --lib` (**33 passed; 0 failed**); `cargo test --test foundation_integration_test` (**8 passed; 0 failed; 9 ignored** memerlukan PostgreSQL/test env).
+  - Hash `SHA-256` `docs/PRD-KawalOps.md`: `CD46B654662C732939E214C7D6D1E9CF1E9FA379AB268568E45873D8CDBC7E69` (utuh tidak berubah).
+- **Kendala / Catatan Penting:**
+  - Pada VPS produksi (`maisarinalvin`), lakukan `git pull origin main`, `cargo build --release` di `/opt/kawalops/backend`, isi blok `CONTROL_PLANE_EMAIL_*` (`smtp.mx.cloudflare.net`, user `api_token`, token API Cloudflare) di `/opt/kawalops/.env`, dan `sudo systemctl restart kawalops-backend`. Catatan Cloudflare: pada *Workers Free plan*, `smtp.mx.cloudflare.net` hanya mengirim ke *verified destination addresses*.
 
 ### [2026-12-09 02:48 WIB] — OpenAI Codex (GPT-6)
 
