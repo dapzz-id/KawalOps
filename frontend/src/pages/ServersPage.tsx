@@ -357,7 +357,7 @@ export function ServersPage() {
         </div>
       )}
 
-      <AgentOnboardingModal asset={onboardingAsset} onClose={() => setOnboardingAsset(null)} />
+      <AgentOnboardingModal key={onboardingAsset?.id ?? 'closed'} asset={onboardingAsset} onClose={() => setOnboardingAsset(null)} />
 
       {/* Pessimistic Confirmation: Revoke Agent mTLS Credentials */}
       <ConfirmActionDialog

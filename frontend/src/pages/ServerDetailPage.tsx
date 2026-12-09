@@ -15,11 +15,13 @@ import {
 } from '../components/UiPrimitives';
 import type { AssetTelemetryResponse } from '../types/api';
 import { ServerSshPanel } from '../components/ServerSshPanel';
+import { AgentOnboardingModal } from '../components/AgentOnboardingModal';
 
 export function ServerDetailPage() {
   const { id } = useParams<{ id: string }>();
   const { hasPermission } = useAuth();
   const [revokeOpen, setRevokeOpen] = useState(false);
+  const [updateOpen, setUpdateOpen] = useState(false);
   const revokeAgent = useAuthoritativeRevokeAgent();
 
   const telemetryQuery = useQuery({
@@ -64,6 +66,13 @@ export function ServerDetailPage() {
           </div>
         </div>
 
+        <div className="flex flex-wrap gap-2">
+        {data?.agent && !data.agent.revoked_at && hasPermission('agent.enroll') && (
+          <button type="button" onClick={() => setUpdateOpen(true)}
+            className="rounded-md border border-line bg-surface px-3 py-1.5 text-xs font-semibold text-ink hover:border-signal">
+            Update Agent &amp; Siapkan Domain
+          </button>
+        )}
         {data?.agent && !data.agent.revoked_at && hasPermission('agent.revoke') && (
           <button
             type="button"
@@ -74,7 +83,12 @@ export function ServerDetailPage() {
             Revoke Agent mTLS
           </button>
         )}
+        </div>
       </div>
+
+      {id && data?.agent && !data.agent.revoked_at && updateOpen && hasPermission('agent.enroll') && (
+        <AgentOnboardingModal key={id} asset={{ id, name: data.name }} onClose={() => setUpdateOpen(false)} update />
+      )}
 
       {id && data?.agent && !data.agent.revoked_at && hasPermission('agent.enroll') && (
         <ServerSshPanel key={id} assetId={id} />

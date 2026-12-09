@@ -76,6 +76,15 @@ Tabel berikut mencatat riwayat perubahan repositori yang telah diselesaikan dan 
 | 9 Des 2026 13:05 WIB | Antigravity | Dukungan Field `qr_code` BeliBayar QRIS & Auto-Refresh Billing (`04-billing-belibayar-dynamic`) | Memperbarui `DirectPaymentInstructionCard` dan query tagihan di `frontend/src/pages/BillingPage.tsx` untuk membaca `qr_code` (URL gambar/data URI aman maupun string EMV), mendeteksi placeholder Sandbox `data:image/svg+xml;base64,PHN2Zy8+` agar menampilkan panduan simulasi transaksi Sandbox yang jelas, menampilkan `belibayar_transaction_id`, serta mengaktifkan auto-refresh 5 detik (berhenti otomatis saat `paid`/tutup) + menyegarkan profil paket saat invoice lunas. | `frontend/src/{pages/BillingPage.tsx,test/ui_guardrails.test.tsx}`, `docs/AI_HANDOFF.md` | `frontend/`: `npm run test` (**17 passed; 0 failed**), `npm run build` OK (`1671 modules`, `7.57s`), `npm audit --omit=dev` (**0 vulnerabilities**); `openspec validate --all --strict` (**12 passed**); PRD `SHA-256` utuh. |
 | 9 Des 2026 13:32 WIB | OpenAI Codex (GPT-6) | `13-domain-clickjacking-remediation` | Menyusun proposal remediasi clickjacking per virtual host, provisioning public key Ed25519, dan panel pembuka klien SSH dengan passphrase Argon2id. | `openspec/changes/13-domain-clickjacking-remediation/`, `docs/AI_HANDOFF.md` | 4/4 artefak perencanaan tersedia. Validasi ketat 13/13 change lulus. Menunggu review dan persetujuan untuk implementasi. |
 | 9 Des 2026 14:32 WIB | OpenAI Codex (GPT-6) | `13-domain-clickjacking-remediation` | Implementasi remediasi Nginx per virtual host, pin public key saat enrollment, dan akses klien SSH dengan step-up MFA dan verifier Argon2id. | Backend, agent, SPA, OpenSpec Change 13, dan runbook | Backend 66, agent 13, frontend 18 tes lulus. Build SPA, cross-check musl x86_64/aarch64, dan OpenSpec 13/13 lulus. Uji live staging masih terbuka. |
+| 9 Des 2026 15:30 WIB | OpenAI Codex (GPT-6) | `13-domain-clickjacking-remediation` | Menambahkan pilihan domain pada perintah enrollment dan update agent, konfirmasi di TTY, pemeriksaan topologi, validasi dan rollback Nginx. | Installer, agent Rust, API, React, OpenSpec dan runbook | Backend 66 tes PostgreSQL 16.16, agent 14 tes, frontend 19 tes dan build. Cross-check musl serta sintaks Bash lulus. Validasi OpenSpec 13/13. |
+
+### [2026-12-09 15:30 WIB] — OpenAI Codex (GPT-6)
+
+- **OpenSpec Change ID** `13-domain-clickjacking-remediation`, perluasan yang disetujui Project Owner.
+- **Ringkasan** Enrollment dan update dari detail Server dapat membawa target Domain HTTPS terverifikasi. Rilis diverifikasi dengan tanda tangan, update mencocokkan identitas lokal dan mempertahankan mode serta kredensial mTLS. Subperintah lokal menampilkan rencana konfigurasi, meminta konfirmasi TTY, menguji dan reload Nginx, serta memulihkan berkas pada kegagalan.
+- **Berkas** Backend controller dan rute API, dialog install/update dan halaman Server, installer Bash, agent Rust dan tes, artefak OpenSpec, `docs/DOMAIN_REMEDIATION_RUNBOOK.md` dan handoff.
+- **Verifikasi** Backend 66 tes dengan PostgreSQL 16.16 dan role aplikasi lulus. Agent 14 tes lulus, cross-check musl x86_64/aarch64 dan sintaks Bash lulus. Frontend 19 tes dan build lulus. Validasi ketat OpenSpec 13/13.
+- **Blocker rilis** Installer dan biner bertanda tangan versi baru masih harus dipublikasikan ke R2 dengan konfigurasi rilis produksi. Uji update identitas dan perubahan Nginx melalui terminal Linux nyata masih pending. Mode dan proses bind origin setelah heartbeat dipertahankan.
 
 ### [2026-12-09 14:32 WIB] — OpenAI Codex (GPT-6)
 
@@ -721,7 +730,7 @@ Seluruh spesifikasi Fase 1 (`01` s.d. `06`) dan Fase 2 (`07` s.d. `10`) telah se
 
 ### 4.6 Remediasi Clickjacking Domain dan Akses SSH
 
-**[IMPLEMENTASI LOKAL TERVERIFIKASI — 10/12 TASK]** `13-domain-clickjacking-remediation` telah disetujui dan diimplementasikan. Verifikasi Linux staging dan verifikasi klien SSH serta footprint autentikasi pada task 4.2–4.3 tetap terbuka. Gunakan `docs/DOMAIN_REMEDIATION_RUNBOOK.md` saat menyiapkan staging.
+**[IMPLEMENTASI LOKAL TERVERIFIKASI — 12/15 TASK]** `13-domain-clickjacking-remediation` mencakup perintah install dan update dengan otorisasi origin lokal. Uji langsung Linux staging, SSH, footprint autentikasi, dan eksekusi installer terhadap host nyata pada task 4.2, 4.3, dan 5.3 masih terbuka. Publikasikan installer dan biner seversi ke R2 lalu ikuti `docs/DOMAIN_REMEDIATION_RUNBOOK.md`.
 
 ## 5. Struktur Direktori Standar Backend Rust (Gaya Laravel)
 

@@ -16,6 +16,10 @@ use crate::{
 /// Control Plane REST API routes (`/api/v1/*`).
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route(
+            "/api/v1/assets/:id/agent/update-command",
+            post(crate::app::http::controllers::agent_controller::issue_update),
+        )
         .route("/api/v1/assets/:id/ssh", get(server_ssh_controller::status).put(server_ssh_controller::configure))
         .route("/api/v1/assets/:id/ssh/open", post(server_ssh_controller::open))
         .route("/api/v1/assets/:id/ssh/revoke", post(server_ssh_controller::revoke))

@@ -31,3 +31,9 @@
 - Kebijakan `frame-ancestors` dapat memutus penyematan yang sah. Operator memilih kebijakan di preview, dan agent berhenti saat mendeteksi konflik atau tidak dapat menjaga header yang ada.
 - SSH langsung bergantung pada jaringan operator dan konfigurasi klien. Server privat memerlukan VPN atau jalur SSH yang sudah disediakan administrator. KawalOps tidak mengetahui hasil login langsung ke host.
 - Instalasi baru bergantung pada kesiapan signing key backend. Validasi staging harus menguji konfigurasi yang hilang dan rotasi agar kegagalan dapat didiagnosis sebelum perubahan host.
+
+## Instalasi dan Update dengan Otorisasi Origin
+
+- Dashboard hanya menerima pilihan ID aset Domain HTTPS terverifikasi di tenant yang sama. Backend mengonversinya ke hostname dan port, lalu menyertakannya pada perintah yang operator jalankan sendiri di host target.
+- Agent yang diunduh dan sudah diverifikasi menyediakan subperintah lokal untuk menyiapkan origin. Gunakan parser topologi yang sama dengan heartbeat, validasi ulang rencana setelah konfirmasi TTY, simpankan perubahan secara atomik, dan pulihkan konfigurasi jika uji atau reload gagal. Slot konfigurasi berasal dari konfigurasi Nginx aktif dan hanya menerima virtual host khusus hostname tersebut.
+- Jalur update menghasilkan URL rilis tanpa token enrollment baru, memeriksa identitas agent dan tenant di host, lalu mengganti biner bertanda tangan tanpa menulis ulang unit, mode, atau kredensial mTLS. Kegagalan setup Nginx dilaporkan terpisah dari hasil instalasi.

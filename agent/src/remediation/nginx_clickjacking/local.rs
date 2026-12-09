@@ -21,14 +21,34 @@ const CONFIG: &str = "/etc/nginx/nginx.conf";
 const HOSTS: &str = "/etc/kawalops-agent/nginx-hosts.conf";
 const EMPTY_SNIPPET: &[u8] = b"# KawalOps managed clickjacking defense\n";
 
-struct ConfigReader {
+mod setup;
+pub use setup::prepare_origin;
+
+struct ConfigReader<'a> {
     digest: Sha256,
     left: usize,
     files: usize,
     visiting: HashSet<PathBuf>,
+    sources: HashSet<PathBuf>,
+    prospective_file: Option<(&'a Path, &'a [u8])>,
+    prospective_snippet: Option<&'a Path>,
 }
 
-impl ConfigReader {
+impl Default for ConfigReader<'_> {
+    fn default() -> Self {
+        Self {
+            digest: Sha256::new(),
+            left: 128 * 1024,
+            files: 0,
+            visiting: HashSet::new(),
+            sources: HashSet::new(),
+            prospective_file: None,
+            prospective_snippet: None,
+        }
+    }
+}
+
+impl ConfigReader<'_> {
     fn read(&mut self, file: &Path, depth: usize) -> Result<Vec<Directive>, ()> {
         if depth > 20 || self.files >= 96 {
             return Err(());
@@ -38,12 +58,21 @@ impl ConfigReader {
         if !self.visiting.insert(canonical.clone()) {
             return Err(());
         }
-        let bytes = SafeFsReader::read_remediation_input(file, nginx_config_path, self.left, true)
-            .map_err(|_| ())?;
+        self.sources.insert(canonical.clone());
+        let current =
+            SafeFsReader::read_remediation_input(file, nginx_config_path, self.left, true)
+                .map_err(|_| ())?;
+        let bytes = self
+            .prospective_file
+            .filter(|(path, _)| *path == canonical.as_path())
+            .map_or(current.as_slice(), |(_, bytes)| bytes);
+        if bytes.len() > self.left {
+            return Err(());
+        }
         self.left -= bytes.len();
         self.digest.update((bytes.len() as u64).to_be_bytes());
-        self.digest.update(&bytes);
-        let tokens = tokenize(std::str::from_utf8(&bytes).map_err(|_| ())?)?;
+        self.digest.update(bytes);
+        let tokens = tokenize(std::str::from_utf8(bytes).map_err(|_| ())?)?;
         let result = self.expand(parse(&mut tokens.into_iter(), 0)?, depth)?;
         self.visiting.remove(&canonical);
         Ok(result)
@@ -58,7 +87,9 @@ impl ConfigReader {
                 }
                 let pattern = Path::new(&node.words[1]);
                 if managed_hostname(pattern).is_some() {
-                    read_snippet(pattern).map_err(|_| ())?;
+                    if self.prospective_snippet != Some(pattern) {
+                        read_snippet(pattern).map_err(|_| ())?;
+                    }
                 } else {
                     for file in include_paths(pattern)? {
                         expanded.extend(self.read(&file, depth + 1)?);
@@ -174,6 +205,30 @@ pub(crate) fn write_snippet(path: &Path, content: &[u8]) -> Result<(), String> {
     result.map_err(|_| "Cannot replace managed Nginx snippet atomically".into())
 }
 
+fn parse_hosts(hosts: &[u8]) -> Result<BTreeMap<&str, u16>, ()> {
+    let mut allowed = BTreeMap::new();
+    for line in std::str::from_utf8(hosts).map_err(|_| ())?.lines() {
+        let content = line.split('#').next().unwrap_or_default();
+        let mut fields = content.split_ascii_whitespace();
+        let Some(host) = fields.next() else {
+            continue;
+        };
+        let port = fields
+            .next()
+            .and_then(|port| port.parse::<u16>().ok())
+            .filter(|port| *port != 0)
+            .ok_or(())?;
+        if !valid_hostname(host)
+            || fields.next().is_some()
+            || allowed.insert(host, port).is_some()
+            || allowed.len() > 24
+        {
+            return Err(());
+        }
+    }
+    Ok(allowed)
+}
+
 pub fn targets() -> BTreeMap<String, LocalTarget> {
     fn load() -> Result<BTreeMap<String, LocalTarget>, ()> {
         let hosts = SafeFsReader::read_remediation_input(
@@ -183,35 +238,11 @@ pub fn targets() -> BTreeMap<String, LocalTarget> {
             true,
         )
         .map_err(|_| ())?;
-        let mut allowed = BTreeMap::new();
-        for line in std::str::from_utf8(&hosts).map_err(|_| ())?.lines() {
-            let content = line.split('#').next().unwrap_or_default();
-            let mut fields = content.split_ascii_whitespace();
-            let Some(host) = fields.next() else {
-                continue;
-            };
-            let port = fields
-                .next()
-                .and_then(|port| port.parse::<u16>().ok())
-                .filter(|port| *port != 0)
-                .ok_or(())?;
-            if !valid_hostname(host)
-                || fields.next().is_some()
-                || allowed.insert(host, port).is_some()
-                || allowed.len() > 24
-            {
-                return Err(());
-            }
-        }
+        let allowed = parse_hosts(&hosts)?;
         if allowed.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let mut reader = ConfigReader {
-            digest: Sha256::new(),
-            left: 128 * 1024,
-            files: 0,
-            visiting: HashSet::new(),
-        };
+        let mut reader = ConfigReader::default();
         let roots = reader.read(Path::new(CONFIG), 0)?;
         let digest = reader.digest.finalize();
         Ok(allowed

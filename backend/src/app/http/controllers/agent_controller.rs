@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
 use axum::{
+    body::Bytes,
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
     Json,
@@ -21,6 +22,7 @@ use crate::{
         },
         services::{
             agent_mtls_service as mtls,
+            ownership_verification_service::OwnershipVerificationService,
             remediation_catalog_service::valid_fingerprint,
             subscription_quota_guard::SubscriptionQuotaGuard,
         },
@@ -28,24 +30,97 @@ use crate::{
     bootstrap::app_state::AppState,
 };
 
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentInstallOptions {
+    domain_asset_id: Option<Uuid>,
+}
+
+async fn installer_domain(session: &mut AuthJwt, body: &Bytes) -> Result<Option<(String, u16)>, ApiError> {
+    let options = if body.is_empty() {
+        AgentInstallOptions::default()
+    } else {
+        serde_json::from_slice::<Option<AgentInstallOptions>>(body)
+            .map_err(|_| ApiError::invalid("Invalid agent installer options"))?
+            .unwrap_or_default()
+    };
+    let Some(domain) = options.domain_asset_id else {
+        return Ok(None);
+    };
+    session.require("asset.verify")?;
+    let identifier: String = sqlx::query_scalar(
+        "SELECT identifier FROM assets WHERE id = $1 AND asset_type = 'domain'
+           AND verification_status = 'verified' FOR SHARE",
+    )
+    .bind(domain)
+    .fetch_optional(&mut *session.tx)
+    .await?
+    .ok_or(ApiError::NOT_FOUND)?;
+    let (scheme, hostname, port) = OwnershipVerificationService::parse_target_endpoint(&identifier)?;
+    if scheme != "https" || !super::server_ssh_controller::valid_hostname(&hostname) || port == 0 {
+        return Err(ApiError::invalid("Origin setup requires a verified HTTPS hostname"));
+    }
+    Ok(Some((hostname, port)))
+}
+
+enum InstallerAction<'a> {
+    Enroll(&'a str),
+    Update(Uuid),
+}
+
 pub async fn issue_token(
     State(state): State<AppState>,
     mut session: AuthJwt,
     Path(asset): Path<Uuid>,
+    body: Bytes,
 ) -> ApiResult<Value> {
     session.require("agent.enroll")?;
     ensure_writable(&mut session).await?;
-    let signer = state.remediation_signer.as_ref().ok_or_else(|| {
-        ApiError::conflict("Agent enrollment requires the remediation signing key on the control plane")
-    })?;
-    let remediation_public_key = signer.public_key_hex();
-    let remediation_key_fingerprint = signer.public_key_fingerprint();
+    let domain = installer_domain(&mut session, &body).await?;
     let token = mtls::issue_enrollment_token(&mut session.tx, asset)
         .await?
         .ok_or(ApiError::NOT_FOUND)?;
     let tenant = session.claims.active_tenant_id;
+    let payload = installer_command(&state, tenant, InstallerAction::Enroll(&token), domain)?;
     session.tx.commit().await?;
+    success(payload)
+}
 
+pub async fn issue_update(
+    State(state): State<AppState>,
+    mut session: AuthJwt,
+    Path(asset): Path<Uuid>,
+    body: Bytes,
+) -> ApiResult<Value> {
+    session.require("agent.enroll")?;
+    ensure_writable(&mut session).await?;
+    let domain = installer_domain(&mut session, &body).await?;
+    let agent: Uuid = sqlx::query_scalar(
+        "SELECT s.id FROM server_agents s
+         JOIN assets a ON (a.tenant_id, a.id) = (s.tenant_id, s.asset_id)
+         WHERE s.asset_id = $1 AND s.revoked_at IS NULL AND a.status IN ('active', 'offline')
+         FOR SHARE OF s, a",
+    )
+    .bind(asset)
+    .fetch_optional(&mut *session.tx)
+    .await?
+    .ok_or(ApiError::NOT_FOUND)?;
+    let payload = installer_command(&state, session.claims.active_tenant_id, InstallerAction::Update(agent), domain)?;
+    session.tx.commit().await?;
+    success(payload)
+}
+
+fn installer_command(
+    state: &AppState,
+    tenant: Uuid,
+    action: InstallerAction<'_>,
+    domain: Option<(String, u16)>,
+) -> Result<Value, ApiError> {
+    let signer = state.remediation_signer.as_ref().ok_or_else(|| {
+        ApiError::conflict("Agent installer requires the remediation signing key on the control plane")
+    })?;
+    let remediation_public_key = signer.public_key_hex();
+    let remediation_key_fingerprint = signer.public_key_fingerprint();
     let release_version = std::env::var("AGENT_RELEASE_VERSION")
         .ok()
         .filter(|s| !s.trim().is_empty() && !s.contains("..") && !s.contains('/'))
@@ -103,8 +178,13 @@ pub async fn issue_token(
         .and_then(format_pubkey_env_segment)
         .unwrap_or_default();
 
+    let (credential, install_args, token, mode) = match action {
+        InstallerAction::Enroll(token) => (format!("KAWALOPS_ENROLLMENT_TOKEN='{token}'"), "--mode=readonly", Some(token), "readonly"),
+        InstallerAction::Update(agent) => (format!("KAWALOPS_EXPECTED_AGENT_ID='{agent}'"), "--update", None, "preserve"),
+    };
+    let domain_args = domain.as_ref().map(|(host, port)| format!(" --nginx-origin '{host}' --nginx-port {port}")).unwrap_or_default();
     let one_line_command = format!(
-        "curl -fsSL '{installer_url}' | sudo KAWALOPS_ORIGIN='{origin}' KAWALOPS_TENANT_ID='{tenant}' KAWALOPS_ENROLLMENT_TOKEN='{token}' KAWALOPS_REMEDIATION_PUBLIC_KEY='{remediation_public_key}' KAWALOPS_REMEDIATION_KEY_FINGERPRINT='{remediation_key_fingerprint}' KAWALOPS_X86_64_BINARY_URL='{}' KAWALOPS_X86_64_SHA256_URL='{}' KAWALOPS_X86_64_SIG_URL='{}' KAWALOPS_AARCH64_BINARY_URL='{}' KAWALOPS_AARCH64_SHA256_URL='{}' KAWALOPS_AARCH64_SIG_URL='{}'{pubkey_env_segment} bash -s -- --mode=readonly",
+        "curl -fsSL --proto '=https' '{installer_url}' | sudo KAWALOPS_ORIGIN='{origin}' KAWALOPS_TENANT_ID='{tenant}' {credential} KAWALOPS_REMEDIATION_PUBLIC_KEY='{remediation_public_key}' KAWALOPS_REMEDIATION_KEY_FINGERPRINT='{remediation_key_fingerprint}' KAWALOPS_X86_64_BINARY_URL='{}' KAWALOPS_X86_64_SHA256_URL='{}' KAWALOPS_X86_64_SIG_URL='{}' KAWALOPS_AARCH64_BINARY_URL='{}' KAWALOPS_AARCH64_SHA256_URL='{}' KAWALOPS_AARCH64_SIG_URL='{}'{pubkey_env_segment} bash -s -- {install_args}{domain_args}",
         x86_64_urls["binary_url"].as_str().unwrap_or(""),
         x86_64_urls["sha256_url"].as_str().unwrap_or(""),
         x86_64_urls["sig_url"].as_str().unwrap_or(""),
@@ -113,12 +193,12 @@ pub async fn issue_token(
         aarch64_urls["sig_url"].as_str().unwrap_or(""),
     );
 
-    success(json!({
+    Ok(json!({
         "tenant_id": tenant,
         "token": token,
         "expires_in_seconds": 900,
         "install": {
-            "mode": "readonly",
+            "mode": mode,
             "version": release_version,
             "origin": origin,
             "installer_url": installer_url,

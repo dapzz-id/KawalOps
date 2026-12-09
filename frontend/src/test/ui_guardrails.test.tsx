@@ -1287,6 +1287,41 @@ describe('KawalOps Web SPA UX & Security Guardrails', () => {
     });
   });
 
+  it('generates an update command for the selected verified HTTPS origin', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const url = extractUrl(input);
+      if (url.endsWith('/api/v1/auth/me')) {
+        const me = createMe();
+        return Promise.resolve(jsonResponse(envelope({ ...me, permissions: [...me.permissions, 'asset.verify'] })));
+      }
+      if (url.endsWith('/api/v1/assets')) {
+        return Promise.resolve(jsonResponse(envelope([
+          { id: 'domain-verified', identifier: 'akarvana.com', asset_type: 'domain', verification_status: 'verified' },
+          { id: 'domain-pending', identifier: 'pending.example.test', asset_type: 'domain', verification_status: 'pending_verification' },
+          { id: 'domain-http', identifier: 'http://plain.example.test', asset_type: 'domain', verification_status: 'verified' },
+        ])));
+      }
+      if (url.endsWith('/agent/update-command') && init?.method === 'POST') {
+        return Promise.resolve(jsonResponse(envelope({
+          token: null, expires_in_seconds: 900, install: {
+            origin: 'https://api.example.test', version: '0.1.1', mode: 'preserve',
+            one_line_command: "installer --update --nginx-origin 'akarvana.com'",
+          },
+        })));
+      }
+      return Promise.resolve(jsonResponse(envelope({})));
+    });
+    renderWithProviders(<AgentOnboardingModal asset={{ id: 'server-test', name: 'akarvana' }} onClose={() => {}} update />);
+    expect(await screen.findByRole('option', { name: 'akarvana.com' })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: 'pending.example.test' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: 'http://plain.example.test' })).not.toBeInTheDocument();
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: 'domain-verified' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Buat Perintah Update' }));
+    expect(await screen.findByText("installer --update --nginx-origin 'akarvana.com'")).toBeInTheDocument();
+    const issued = fetchMock.mock.calls.find(([input]) => extractUrl(input).endsWith('/agent/update-command'));
+    expect(issued?.[1]?.body).toBe(JSON.stringify({ domain_asset_id: 'domain-verified' }));
+  });
+
   it('keeps SSH connection details gated and exposes the direct client and strict fallback after verification', async () => {
     const fingerprint = 'SHA256:fixtureForAnAlreadyTrustedHostKey';
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {

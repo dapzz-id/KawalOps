@@ -256,7 +256,7 @@ export function DashboardPage() {
         </section>
       </div>
 
-      <AgentOnboardingModal asset={onboardingAsset} onClose={() => setOnboardingAsset(null)} />
+      <AgentOnboardingModal key={onboardingAsset?.id ?? 'closed'} asset={onboardingAsset} onClose={() => setOnboardingAsset(null)} />
       <FindingDetailDrawer finding={selectedFinding} onClose={() => setSelectedFinding(null)} />
     </div>
   );

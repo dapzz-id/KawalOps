@@ -94,6 +94,20 @@ fn load<T: serde::de::DeserializeOwned>(path: &Path, max_bytes: u64) -> Result<O
     Ok(Some(serde_json::from_reader(file.take(max_bytes))?))
 }
 
+pub fn check_local_identity(tenant: &str, agent: &str) -> Result<()> {
+    let directory = Path::new("/var/lib/kawalops-agent");
+    let meta = fs::symlink_metadata(directory)?;
+    if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
+        return Err("Direktori identitas agent bukan direktori privat.".into());
+    }
+    let identity = load::<Credential>(&directory.join("identity.json"), 32_768)?
+        .ok_or("Identitas mTLS agent belum tersedia.")?;
+    if identity.tenant_id != Uuid::parse_str(tenant)? || identity.agent_id != Uuid::parse_str(agent)? {
+        return Err("Perintah update ini ditujukan untuk agent atau tenant lain.".into());
+    }
+    Ok(())
+}
+
 fn save(path: &Path, value: &impl Serialize) -> Result<()> {
     let dir = path
         .parent()

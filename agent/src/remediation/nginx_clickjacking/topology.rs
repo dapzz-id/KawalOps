@@ -216,10 +216,39 @@ pub(super) fn safe_vhost(roots: &[Directive], host: &str, port: u16, include: &s
     })
 }
 
+pub(super) fn managed_include_offsets<'a>(
+    input: &'a str,
+    host: &'a str,
+) -> impl Iterator<Item = (usize, &'a str)> + 'a {
+    let mut offset = 0;
+    input.split_inclusive('\n').filter_map(move |line| {
+        offset += line.len();
+        let code = line.split('#').next().unwrap_or("").trim();
+        let directive = code.strip_suffix(';')?;
+        let mut words = directive.split_ascii_whitespace();
+        if !line.ends_with('\n')
+            || words.next()? != "server_name"
+            || words.next()? != host
+            || words.next().is_some()
+        {
+            return None;
+        }
+        let padding = line.len() - line.trim_start_matches([' ', '\t']).len();
+        Some((offset, &line[..padding]))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     const INCLUDE: &str = "/etc/nginx/kawalops-managed/one.test.conf";
+
+    #[test]
+    fn finds_exact_server_name_lines_without_selecting_aliases_or_comments() {
+        let raw = "# server_name one.test;\n    server_name one.test alias.test;\n\tserver_name one.test; # production\n";
+        let offsets = managed_include_offsets(raw, "one.test").collect::<Vec<_>>();
+        assert_eq!(offsets, [(raw.len(), "\t")]);
+    }
 
     fn authorizes(configuration: &str) -> bool {
         let tokens = tokenize(configuration).unwrap();

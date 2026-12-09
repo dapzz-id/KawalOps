@@ -127,7 +127,7 @@ export interface AssetTelemetryResponse {
 
 export interface AgentEnrollmentResponse {
   tenant_id: string;
-  token: string;
+  token: string | null;
   expires_in_seconds: number;
   install: {
     mode: string;

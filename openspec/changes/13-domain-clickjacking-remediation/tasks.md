@@ -23,3 +23,9 @@
 - [ ] 4.2 Jalankan uji Linux staging terhadap Nginx dengan dua virtual host, CSP yang sudah aktif, kegagalan konfigurasi dan reload, rollback, respons publik dengan header berbeda, provisioning Lite, upgrade Standar, dan rotasi key.
 - [ ] 4.3 Jalankan tes frontend dan `npm run build`. Uji panel dengan profil sah dan ditolak, klien SSH lokal dengan host key benar dan berubah, serta fallback tanpa handler SSH. Ukur konsumsi saat ada percobaan autentikasi paralel.
 - [x] 4.4 Jalankan `openspec validate 13-domain-clickjacking-remediation --strict --no-interactive` dan catat hasil uji, status antrean, serta blocker aktual di `docs/AI_HANDOFF.md`.
+
+## 5. Setup Origin dari Perintah Install dan Update
+
+- [x] 5.1 Tambahkan pemilihan aset Domain terverifikasi dan perintah update tanpa enrollment ulang di dashboard dan backend Rust.
+- [x] 5.2 Tambahkan update terverifikasi dan setup Nginx dengan konfirmasi terminal, validasi virtual host dan rollback. Pertahankan mode, konfigurasi layanan, dan identitas mTLS pada update.
+- [ ] 5.3 Verifikasi perintah, penolakan target ambigu, konfigurasi yang sudah terpasang, verifikasi identitas update dan sintaks installer. Catat hasil dan langkah publikasi rilis di runbook dan handoff.

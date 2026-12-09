@@ -38,3 +38,17 @@ Playbook MUST memakai `'none'` atau `'self'` dengan X-Frame-Options konsisten, m
 
 - **WHEN** pemeriksaan publik terotorisasi mengonfirmasi kebijakan framing efektif pada URL temuan setelah perubahan
 - **THEN** dashboard MUST menampilkan hasil verifikasi pada temuan yang sama
+
+### Requirement: Persiapan Virtual Host dari Perintah Installer
+
+Perintah install dan update MUST menerima pilihan Domain HTTPS terverifikasi di tenant yang sama. Installer MUST menemukan satu virtual host yang cocok dan menampilkan target perubahan di terminal lokal. Installer MUST meminta konfirmasi lokal sebelum perubahan, membuat snippet dan daftar otorisasi, serta memvalidasi dan reload Nginx dengan rollback jika gagal.
+
+#### Scenario: Admin host menolak atau virtual host ambigu
+
+- **WHEN** admin menolak konfirmasi, tidak ada terminal lokal, atau target Nginx ambigu
+- **THEN** installer MUST mempertahankan konfigurasi Nginx dan melaporkan bahwa persiapan origin belum selesai
+
+#### Scenario: Persiapan berhasil
+
+- **WHEN** admin host menyetujui virtual host tunggal dan validasi serta reload berhasil
+- **THEN** agent MUST dapat melaporkan origin melalui heartbeat. Mode dan persetujuan ikatan di dashboard tetap mengikuti aturan yang berlaku

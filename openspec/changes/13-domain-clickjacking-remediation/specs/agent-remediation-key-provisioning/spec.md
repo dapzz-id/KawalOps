@@ -28,3 +28,12 @@ Dashboard MUST membedakan kelayakan paket, status key, dan opt-in lokal. Backend
 
 - **WHEN** paket tenant berubah ke Standar dan key sudah terpasang tetapi agent masih readonly
 - **THEN** dashboard MUST menampilkan kebutuhan aktivasi lokal dan backend MUST menolak pengiriman job sampai agent melaporkan mode yang sesuai
+
+### Requirement: Perintah Update Agent Terdaftar
+
+Dashboard MUST menyediakan perintah update untuk agent yang terdaftar dan belum dicabut. Installer MUST memverifikasi rilis bertanda tangan dan kecocokan identitas agent serta tenant dengan host sebelum mengganti biner. Update MUST mempertahankan identitas mTLS, konfigurasi layanan dan mode lokal.
+
+#### Scenario: Perintah update dijalankan di server lain
+
+- **WHEN** identitas mTLS lokal tidak cocok dengan agent dan tenant yang dipilih
+- **THEN** installer MUST berhenti sebelum mengganti biner atau mengubah Nginx

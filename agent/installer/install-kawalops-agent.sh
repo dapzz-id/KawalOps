@@ -19,6 +19,10 @@ SERVICE_FILE="/etc/systemd/system/kawalops-agent.service"
 ORIGIN="${KAWALOPS_ORIGIN:-https://api.kwo.neuracakrawira.asia}"
 TENANT_ID="${KAWALOPS_TENANT_ID:-}"
 ENROLLMENT_TOKEN="${KAWALOPS_ENROLLMENT_TOKEN:-}"
+EXPECTED_AGENT_ID="${KAWALOPS_EXPECTED_AGENT_ID:-}"
+UPDATE=0
+NGINX_ORIGIN=""
+NGINX_PORT=443
 PUBKEY_PEM="${KAWALOPS_RELEASE_PUBKEY_PEM:-}"
 REMEDIATION_PUBLIC_KEY="${KAWALOPS_REMEDIATION_PUBLIC_KEY:-}"
 REMEDIATION_KEY_FINGERPRINT="${KAWALOPS_REMEDIATION_KEY_FINGERPRINT:-}"
@@ -41,6 +45,9 @@ while [ "$#" -gt 0 ]; do
     --sha256-url) SHA256_URL="$2"; shift 2 ;;
     --sig-url) SIG_URL="$2"; shift 2 ;;
     --pubkey-pem) PUBKEY_PEM="$2"; shift 2 ;;
+    --update) UPDATE=1; shift ;;
+    --nginx-origin) NGINX_ORIGIN="$2"; shift 2 ;;
+    --nginx-port) NGINX_PORT="$2"; shift 2 ;;
     --mode=readonly) shift ;;
     --mode=*)
       echo "[ERROR] Hanya --mode=readonly yang diizinkan pada instalasi Fase 1." >&2
@@ -117,12 +124,22 @@ case "${UNAME_ARCH}" in
     ;;
 esac
 
-for required_var in ORIGIN TENANT_ID ENROLLMENT_TOKEN BINARY_URL SHA256_URL SIG_URL PUBKEY_PEM; do
+for required_var in ORIGIN TENANT_ID BINARY_URL SHA256_URL SIG_URL PUBKEY_PEM; do
   if [ -z "${!required_var}" ]; then
     echo "[ERROR] Parameter wajib '${required_var}' belum diisi." >&2
     exit 1
   fi
 done
+if [ "${UPDATE}" -eq 1 ]; then
+  if [ -n "${ENROLLMENT_TOKEN}" ] || [ -z "${EXPECTED_AGENT_ID}" ] ||
+     [ ! -s "${STATE_DIR}/identity.json" ] || [ ! -f "${AGENT_BIN}" ] || [ -L "${AGENT_BIN}" ]; then
+    echo "[ERROR] Update memerlukan agent terdaftar dan perintah yang dibuat dari detail server." >&2
+    exit 1
+  fi
+elif [ -z "${ENROLLMENT_TOKEN}" ] || [ -e "${STATE_DIR}/identity.json" ]; then
+  echo "[ERROR] Instalasi baru memerlukan token sekali pakai. Untuk agent terdaftar, gunakan perintah Update." >&2
+  exit 1
+fi
 
 case "${ORIGIN}" in
   https://*) ;;
@@ -167,6 +184,99 @@ if ! openssl pkeyutl -verify -pubin -inkey "${TMP_DIR}/release-ed25519.pub.pem" 
   exit 1
 fi
 
+prepare_origin() {
+  if [ -z "${NGINX_ORIGIN}" ]; then
+    return 0
+  fi
+  if ! "${AGENT_BIN}" --prepare-nginx-origin "${NGINX_ORIGIN}" "${NGINX_PORT}"; then
+    echo "[INFO] Agent sudah siap. Persiapan origin Nginx belum selesai." >&2
+    return 1
+  fi
+}
+
+ensure_remediation_pin() {
+  PIN_CREATED=0
+  if [ -e "${REMEDIATION_KEY_FILE}" ]; then
+    return 0
+  fi
+  local key_tmp
+  key_tmp="$(mktemp "${CONF_DIR}/.remediation-public.XXXXXX")"
+  printf '%s\n' "${REMEDIATION_KEY_LINE}" > "${key_tmp}"
+  chmod 0600 "${key_tmp}"
+  if ! ln -T "${key_tmp}" "${REMEDIATION_KEY_FILE}"; then
+    rm -f "${key_tmp}"
+    echo "[ERROR] Pin remediasi berubah selama instalasi." >&2
+    return 1
+  fi
+  rm -f "${key_tmp}"
+  PIN_CREATED=1
+}
+
+wait_for_remediation_pin() {
+  local attempt
+  for attempt in $(seq 1 75); do
+    if [ -s "${STATE_DIR}/identity.json" ] &&
+       [ "$(runuser -u "${AGENT_USER}" -- cat "${STATE_DIR}/remediation-key-ready.json" 2>/dev/null || true)" = "\"${REMEDIATION_KEY_FINGERPRINT}\"" ]; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+replace_agent_binary() {
+  local staged_bin
+  staged_bin="$(mktemp "${AGENT_BIN}.new.XXXXXX")"
+  if ! install -m 0755 -o root -g root "$1" "${staged_bin}" ||
+     ! mv -fT "${staged_bin}" "${AGENT_BIN}"; then
+    rm -f "${staged_bin}"
+    return 1
+  fi
+}
+
+if [ "${UPDATE}" -eq 1 ]; then
+  chmod 0755 "${TMP_DIR}/kawalops-agent"
+  "${TMP_DIR}/kawalops-agent" --check-local-identity "${TENANT_ID}" "${EXPECTED_AGENT_ID}"
+  cp -p "${AGENT_BIN}" "${TMP_DIR}/previous-agent"
+  ensure_remediation_pin
+  # Older units lack the pin EnvironmentFile. Add it without replacing the unit
+  # or editing local ExecStart, service hardening, or mTLS configuration.
+  dropin_dir="${SERVICE_FILE}.d"
+  dropin_file="${dropin_dir}/40-kawalops-remediation-key.conf"
+  DROPIN_CREATED=0
+  if ! systemctl show --property=EnvironmentFiles --value kawalops-agent.service |
+       grep -Fq "${REMEDIATION_KEY_FILE}"; then
+    install -d -m 0755 -o root -g root "${dropin_dir}"
+    if [ -e "${dropin_file}" ] || [ -L "${dropin_file}" ]; then
+      echo "[ERROR] Drop-in public key sudah ada dengan konfigurasi berbeda." >&2
+      exit 1
+    fi
+    (
+      set -C
+      printf '[Service]\nEnvironmentFile=%s\n' "${REMEDIATION_KEY_FILE}" > "${dropin_file}"
+    )
+    chmod 0644 "${dropin_file}"
+    DROPIN_CREATED=1
+  fi
+  rm -f "${STATE_DIR}/remediation-key-ready.json"
+  if replace_agent_binary "${TMP_DIR}/kawalops-agent" &&
+     systemctl daemon-reload && systemctl restart kawalops-agent.service &&
+     wait_for_remediation_pin; then
+    echo "[OK] Agent diperbarui. Identitas mTLS dan mode lokal dipertahankan."
+    prepare_origin
+    exit 0
+  fi
+  if [ "${DROPIN_CREATED}" -eq 1 ]; then rm -f "${dropin_file}"; fi
+  if [ "${PIN_CREATED}" -eq 1 ]; then rm -f "${REMEDIATION_KEY_FILE}"; fi
+  if replace_agent_binary "${TMP_DIR}/previous-agent" &&
+     systemctl daemon-reload && systemctl restart kawalops-agent.service; then
+    echo "[ERROR] Update tidak terkonfirmasi. Agent sebelumnya dipasang kembali." >&2
+  else
+    echo "[ERROR] Pemulihan agent belum terverifikasi. Periksa kawalops-agent.service." >&2
+  fi
+  exit 1
+fi
+
 echo "[3/5] Menyiapkan akun sistem non-root dan direktori state privat..."
 if ! id -u "${AGENT_USER}" >/dev/null 2>&1; then
   useradd --system --no-create-home --shell /usr/sbin/nologin "${AGENT_USER}"
@@ -174,18 +284,8 @@ fi
 
 install -d -m 0700 -o "${AGENT_USER}" -g "${AGENT_USER}" "${STATE_DIR}"
 install -d -m 0750 -o root -g "${AGENT_USER}" "${CONF_DIR}"
-if [ ! -e "${REMEDIATION_KEY_FILE}" ]; then
-  KEY_TMP="$(mktemp "${CONF_DIR}/.remediation-public.XXXXXX")"
-  printf '%s\n' "${REMEDIATION_KEY_LINE}" > "${KEY_TMP}"
-  chmod 0600 "${KEY_TMP}"
-  if ! ln -T "${KEY_TMP}" "${REMEDIATION_KEY_FILE}"; then
-    rm -f "${KEY_TMP}"
-    echo "[ERROR] Pin remediasi berubah selama instalasi." >&2
-    exit 1
-  fi
-  rm -f "${KEY_TMP}"
-fi
-install -m 0755 -o root -g root "${TMP_DIR}/kawalops-agent" "${AGENT_BIN}"
+ensure_remediation_pin
+replace_agent_binary "${TMP_DIR}/kawalops-agent"
 
 umask 0077
 cat > "${ENV_FILE}" <<EOF
@@ -244,20 +344,11 @@ systemctl enable kawalops-agent.service
 rm -f "${STATE_DIR}/remediation-key-ready.json"
 systemctl restart kawalops-agent.service
 
-ENROLLED=0
-for _ in $(seq 1 45); do
-  if [ -s "${STATE_DIR}/identity.json" ] &&
-     [ "$(runuser -u "${AGENT_USER}" -- cat "${STATE_DIR}/remediation-key-ready.json" 2>/dev/null || true)" = "\"${REMEDIATION_KEY_FINGERPRINT}\"" ]; then
-    ENROLLED=1
-    break
-  fi
-  sleep 1
-done
-
-if [ "${ENROLLED}" -eq 1 ]; then
+if wait_for_remediation_pin; then
   # Hapus token enrollment sekali pakai dari berkas env setelah sertifikat mTLS terpasang.
   sed -i '/^KAWALOPS_AGENT_ENROLLMENT_TOKEN=/d' "${ENV_FILE}"
   echo "[OK] Agent readonly, enrollment mTLS, dan fingerprint remediasi dikonfirmasi backend."
+  prepare_origin
 else
   echo "[ERROR] Enrollment dan fingerprint remediasi belum dikonfirmasi. Periksa: journalctl -u kawalops-agent -n 50" >&2
   exit 1

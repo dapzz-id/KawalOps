@@ -75,14 +75,27 @@ pub struct SystemHostOps;
 #[cfg(target_os = "linux")]
 impl HostOps for SystemHostOps {
     fn lock_nginx_config(&self) -> Result<Option<std::fs::File>, String> {
-        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+        use std::os::{fd::AsRawFd, unix::fs::{MetadataExt, OpenOptionsExt}};
+        let state = std::fs::symlink_metadata("/var/lib/kawalops-agent")
+            .map_err(|_| "Cannot inspect agent state directory".to_string())?;
+        if !state.is_dir() || state.mode() & 0o077 != 0 {
+            return Err("Agent state must be a private directory".into());
+        }
         let file = std::fs::OpenOptions::new().write(true).create(true).mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open("/var/lib/kawalops-agent/.nginx-remediation.lock")
             .map_err(|_| "Cannot open Nginx remediation lock".to_string())?;
         // The descriptor remains open until the playbook returns.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err("Nginx remediation lock is held".into());
+        }
+        let metadata = file.metadata().map_err(|_| "Cannot inspect lock file".to_string())?;
+        if !metadata.is_file() || metadata.nlink() != 1 || metadata.mode() & 0o077 != 0 {
+            return Err("Invalid Nginx remediation lock file".into());
+        }
+        if metadata.uid() == 0 && state.uid() != 0
+            && unsafe { libc::fchown(file.as_raw_fd(), state.uid(), state.gid()) } != 0 {
+            return Err("Cannot set ownership of Nginx remediation lock".into());
         }
         Ok(Some(file))
     }

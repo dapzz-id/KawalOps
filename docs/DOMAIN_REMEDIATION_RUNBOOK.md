@@ -9,6 +9,12 @@
 
 ## Host Linux yang Melayani Domain
 
+### Gunakan perintah dari dashboard
+
+Pada pendaftaran agent, pilih **Siapkan origin Nginx saat menjalankan perintah** dan pilih domain HTTPS terverifikasi. Untuk agent yang sudah terdaftar, buka detail Server dan pilih **Update Agent & Siapkan Domain**. Salin perintah yang dihasilkan dan jalankan di terminal server tujuan. Rilis installer dan biner di R2 harus berasal dari revisi yang sama dengan dukungan kedua perintah ini.
+
+Installer memverifikasi tanda tangan biner. Perintah update memeriksa identitas mTLS yang sudah ada dan mempertahankan mode serta unit lokal. Setelah agent siap, installer mencari satu blok HTTPS khusus hostname yang dipilih. Setup otomatis mendukung deklarasi `server_name hostname;` pada baris tersendiri dan konfigurasi aktif di bawah `/etc/nginx`. Installer menampilkan berkas yang akan diubah dan meminta Anda mengetik **ya** di terminal. Jika ruang lingkup ambigu atau validasi Nginx gagal, cek konfigurasi dengan langkah manual di bawah. Setelah origin dilaporkan lewat heartbeat, pilih **Hubungkan origin** di panel temuan. Aktifkan mode remediasi secara lokal bila siap menjalankan perbaikan.
+
 ### Agent lama dan rotasi
 
 Perbarui biner melalui rilis yang sudah diverifikasi. Ambil public key remediasi dan fingerprint dari metadata enrollment di dashboard terautentikasi. Fingerprint adalah SHA-256 dari 64 karakter hex huruf kecil tanpa newline. Verifikasi dengan `printf '%s' "$PUBLIC_KEY" | sha256sum`.

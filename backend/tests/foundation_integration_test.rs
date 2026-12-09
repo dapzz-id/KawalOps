@@ -4167,6 +4167,22 @@ async fn remediation_allowlisted_mfa_rbac_quota_mtls_dispatch_and_rollback_audit
     tx.commit().await.unwrap();
 
     let version = "b".repeat(64);
+    let update_path = format!("/api/v1/assets/{server_asset_id}/agent/update-command");
+    let (status, update) = authed(
+        &app, "POST", &update_path, Some(&owner_token),
+        Some(json!({"domain_asset_id": domain})),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{update}");
+    assert!(update["data"]["token"].is_null());
+    let command = update["data"]["install"]["one_line_command"].as_str().unwrap();
+    assert!(command.contains(&format!("KAWALOPS_EXPECTED_AGENT_ID='{agent_id}'")));
+    assert!(command.contains("--update --nginx-origin 'remediation.example.test' --nginx-port 443"));
+    assert!(!command.contains("KAWALOPS_ENROLLMENT_TOKEN"));
+    let (status, _) = authed(
+        &app, "POST", &update_path, Some(&owner_token),
+        Some(json!({"domain_asset_id": Uuid::new_v4()})),
+    ).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     let heartbeat = json!({
         "interval_seconds": 30, "cpu_usage_pct": 14.0, "ram_usage_pct": 42.0, "disk_usage_pct": 35.0,
         "disk_read_bps": 100, "disk_write_bps": 200, "load_avg_1m": 0.25, "services_healthy": true,
