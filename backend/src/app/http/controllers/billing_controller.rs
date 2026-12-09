@@ -7,7 +7,7 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Duration, Utc};
-use serde::Deserialize;
+use serde::{de::Deserializer, Deserialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -21,7 +21,9 @@ use crate::{
         },
         models::billing::{BillingInvoice, PaymentChannel, SubscriptionPlan},
         services::{
-            belibayar_client::CreateBeliBayarCheckoutRequest,
+            belibayar_client::{
+                normalize_belibayar_method, BeliBayarClientError, CreateBeliBayarCheckoutRequest,
+            },
             belibayar_fee_service::BeliBayarFeeService,
             subscription_quota_guard::{SubscriptionQuotaGuard, TenantProfileSummary},
         },
@@ -167,6 +169,12 @@ pub async fn create_checkout_session(
     let actor_user_id = session.claims.sub;
     let plan = load_plan(&mut session.tx, &input.plan_code).await?;
     let channel = load_active_channel(&mut session.tx, &input.channel_code).await?;
+    let normalized_method = normalize_belibayar_method(&channel.method);
+    if normalized_method == "ewallet" && input.customer_phone.is_none() {
+        return Err(ApiError::invalid(
+            "Indonesian mobile phone number (customer_phone) is required for e-Wallet payments",
+        ));
+    }
     let (customer_email, tenant_name): (String, String) = sqlx::query_as(
         "SELECT u.email, t.name
          FROM users u
@@ -203,9 +211,11 @@ pub async fn create_checkout_session(
         .create_checkout(CreateBeliBayarCheckoutRequest {
             reference: reference.clone(),
             channel_code: channel.code.clone(),
+            channel_method: channel.method.clone(),
             amount: quote.total_payable_amount,
             customer_name: tenant_name,
             customer_email,
+            customer_phone: input.customer_phone.clone(),
             description: format!(
                 "KawalOps {} ({})",
                 plan.name,
@@ -213,17 +223,30 @@ pub async fn create_checkout_session(
             ),
             expires_in_seconds,
             callback_url: Some(format!("{api_origin}/webhooks/belibayar")),
-            redirect_url: Some(format!("{frontend_origin}/billing/invoices/{invoice_id}")),
+            redirect_url: Some(format!("{frontend_origin}/billing?invoice={invoice_id}")),
         })
         .await
         .map_err(|err| {
-            tracing::warn!(error = %err, reference = %reference, "BeliBayar checkout creation failed");
-            ApiError(
-                StatusCode::BAD_GATEWAY,
-                "payment_gateway_error",
-                Cow::Borrowed("Unable to create BeliBayar checkout session"),
-            )
+            tracing::warn!(error = %err, reference = %reference, channel = %channel.code, "BeliBayar checkout creation failed");
+            let user_msg = match &err {
+                BeliBayarClientError::GatewayRejected(detail) if detail.contains("CHANNEL_DISABLED") => {
+                    Cow::Borrowed("Selected payment channel is not enabled on the BeliBayar merchant account")
+                }
+                BeliBayarClientError::GatewayRejected(detail) if detail.contains("AMOUNT_BELOW_MINIMUM") => {
+                    Cow::Borrowed("Transaction total is below the minimum amount required for this payment channel")
+                }
+                _ => Cow::Borrowed("Unable to create BeliBayar checkout session"),
+            };
+            ApiError(StatusCode::BAD_GATEWAY, "payment_gateway_error", user_msg)
         })?;
+
+    let authoritative_expires_at = gateway_response
+        .payment_instructions
+        .get("expired_at")
+        .and_then(Value::as_i64)
+        .and_then(|ts| DateTime::from_timestamp(ts, 0))
+        .filter(|dt| *dt > Utc::now())
+        .unwrap_or(expires_at);
 
     let pool = state.db_pool.as_ref().ok_or(ApiError::UNAVAILABLE)?;
     let mut tx = begin_tenant_rls_transaction(pool, tenant_id).await?;
@@ -266,7 +289,7 @@ pub async fn create_checkout_session(
     .bind(gateway_response.checkout_url.as_deref())
     .bind(&gateway_response.payment_instructions)
     .bind(actor_user_id)
-    .bind(expires_at)
+    .bind(authoritative_expires_at)
     .fetch_one(&mut *tx)
     .await?;
 
@@ -331,6 +354,39 @@ pub async fn tenant_profile(mut session: AuthJwt) -> ApiResult<TenantProfileSumm
     success(summary)
 }
 
+fn deserialize_optional_timestamp<'de, D>(deserializer: D) -> Result<Option<DateTime<Utc>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<Value>::deserialize(deserializer)?;
+    match opt {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(num)) => {
+            let ts = num
+                .as_i64()
+                .ok_or_else(|| serde::de::Error::custom("paid_at unix timestamp must be integer"))?;
+            let dt = DateTime::from_timestamp(ts, 0)
+                .ok_or_else(|| serde::de::Error::custom("paid_at unix timestamp out of range"))?;
+            Ok(Some(dt))
+        }
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            if let Ok(ts) = trimmed.parse::<i64>() {
+                let dt = DateTime::from_timestamp(ts, 0)
+                    .ok_or_else(|| serde::de::Error::custom("paid_at unix timestamp out of range"))?;
+                return Ok(Some(dt));
+            }
+            DateTime::parse_from_rfc3339(trimmed)
+                .map(|dt| Some(dt.with_timezone(&Utc)))
+                .map_err(|_| serde::de::Error::custom("invalid paid_at timestamp format"))
+        }
+        Some(_) => Err(serde::de::Error::custom("paid_at must be unix seconds or RFC3339 string")),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct BeliBayarWebhookPayload {
     #[serde(default)]
@@ -342,7 +398,7 @@ struct BeliBayarWebhookPayload {
     status: String,
     #[serde(alias = "total_amount", alias = "paid_amount", alias = "gross_amount")]
     amount: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_optional_timestamp")]
     paid_at: Option<DateTime<Utc>>,
 }
 
@@ -369,6 +425,22 @@ struct LockedSubscriptionRow {
 pub async fn belibayar_webhook(State(state): State<AppState>, body: Bytes) -> ApiResult<Value> {
     let raw_json: Value =
         serde_json::from_slice(&body).map_err(|_| ApiError::invalid("Invalid webhook JSON"))?;
+    // Per BeliBayar Direct API v1 webhook spec: payment webhooks omit `event`, whereas withdrawal
+    // webhooks include `event` (e.g. `withdrawal.success` / `withdrawal.failed`). Acknowledge 200
+    // so non-payment events do not enter BeliBayar retry/DLQ queues.
+    if let Some(event_name) = raw_json
+        .get("event")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        tracing::info!(event = %event_name, "Ignored non-payment BeliBayar webhook event");
+        return success(json!({
+            "status": "ignored_event",
+            "event": event_name,
+        }));
+    }
+
     let input: BeliBayarWebhookPayload = serde_json::from_value(raw_json.clone())
         .map_err(|_| ApiError::invalid("Missing required webhook fields"))?;
 
@@ -731,4 +803,41 @@ async fn load_active_channel(
     .fetch_optional(&mut **tx)
     .await?
     .ok_or_else(|| ApiError::invalid("Payment channel is unavailable or inactive"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BeliBayarWebhookPayload;
+
+    #[test]
+    fn deserializes_belibayar_webhook_with_unix_or_rfc3339_paid_at() {
+        let unix_payload: BeliBayarWebhookPayload = serde_json::from_str(
+            r#"{
+                "reference": "KWL-123",
+                "transaction_id": "VAA1B2C3D4",
+                "payment_method": "virtual_account",
+                "payment_channel": "BRI",
+                "amount": 150000,
+                "status": "paid",
+                "paid_at": 1783279088
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(unix_payload.reference.as_deref(), Some("KWL-123"));
+        assert_eq!(unix_payload.paid_at.unwrap().timestamp(), 1_783_279_088);
+
+        let rfc_payload: BeliBayarWebhookPayload = serde_json::from_str(
+            r#"{
+                "reference": "KWL-456",
+                "status": "PAID",
+                "amount": 150000,
+                "paid_at": "2026-12-09T03:00:00Z"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            rfc_payload.paid_at.unwrap().to_rfc3339(),
+            "2026-12-09T03:00:00+00:00"
+        );
+    }
 }

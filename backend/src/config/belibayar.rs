@@ -81,14 +81,14 @@ impl BeliBayarConfig {
         let create_payment_path = normalize_subpath(
             "BELIBAYAR_CREATE_PAYMENT_PATH",
             &env::var("BELIBAYAR_CREATE_PAYMENT_PATH")
-                .unwrap_or_else(|_| "/transactions".to_string()),
+                .unwrap_or_else(|_| "/payment/charge".to_string()),
         )?;
 
         let webhook_signature_header = env::var("BELIBAYAR_WEBHOOK_SIGNATURE_HEADER")
             .ok()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| "X-Signature".to_string());
+            .unwrap_or_else(|| "X-Belibayar-Signature".to_string());
 
         let timeout_seconds = env::var("BELIBAYAR_TIMEOUT_SECONDS")
             .ok()

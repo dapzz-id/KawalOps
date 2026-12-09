@@ -47,7 +47,7 @@ pub async fn sync_channels(
         sqlx::query(
             "UPDATE payment_channels
              SET is_active = false, updated_at = now()
-             WHERE synced_from_belibayar = true AND NOT (code = ANY($1::text[]))",
+             WHERE NOT (code = ANY($1::text[]))",
         )
         .bind(&active_codes)
         .execute(&mut *tx)

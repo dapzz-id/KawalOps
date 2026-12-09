@@ -1,5 +1,6 @@
 use std::{future::Future, pin::Pin, time::Duration};
 
+use chrono::Utc;
 use data_encoding::HEXLOWER_PERMISSIVE;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
@@ -26,9 +27,12 @@ pub struct BeliBayarRemoteChannel {
 pub struct CreateBeliBayarCheckoutRequest {
     pub reference: String,
     pub channel_code: String,
+    pub channel_method: String,
     pub amount: i64,
     pub customer_name: String,
     pub customer_email: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub customer_phone: Option<String>,
     pub description: String,
     pub expires_in_seconds: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -43,6 +47,92 @@ pub struct CreateBeliBayarCheckoutResponse {
     pub reference: String,
     pub checkout_url: Option<String>,
     pub payment_instructions: Value,
+}
+
+#[derive(Debug, Serialize)]
+struct BeliBayarChargePayMethod<'a> {
+    method: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    channel: Option<&'a str>,
+}
+
+#[derive(Debug, Serialize)]
+struct BeliBayarChargeWireRequest<'a> {
+    reference: &'a str,
+    amount: i64,
+    pay_method: BeliBayarChargePayMethod<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    static_qr: Option<bool>,
+    customer_name: &'a str,
+    customer_email: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    customer_phone: Option<&'a str>,
+    expired_time: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    callback_url: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    redirect_url: Option<&'a str>,
+}
+
+/// Maps internal/seeded channel method strings onto official BeliBayar Direct API v1 `pay_method.method` values.
+pub fn normalize_belibayar_method(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "va" | "virtual_account" | "bank_transfer" | "retail" => "virtual_account".to_string(),
+        "ewallet" | "e_wallet" | "e-wallet" => "ewallet".to_string(),
+        "qris" => "qris".to_string(),
+        "card" | "credit_card" => "card".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn format_direct_charge_wire_json(
+    req: &CreateBeliBayarCheckoutRequest,
+) -> Result<String, BeliBayarClientError> {
+    let method = normalize_belibayar_method(&req.channel_method);
+    let trimmed_channel = req.channel_code.trim();
+    let channel = match method.as_str() {
+        // Docs `/docs/qris/create`: fill `pay_method.method = "qris"`, omit `channel`.
+        "qris" => None,
+        "card" if trimmed_channel.is_empty() => None,
+        _ => Some(trimmed_channel),
+    };
+    let static_qr = (method == "qris").then_some(false);
+    let ttl_secs = req.expires_in_seconds.clamp(60, 90 * 24 * 60 * 60);
+    let expired_time = Utc::now().timestamp() + ttl_secs;
+    let redirect_url = matches!(method.as_str(), "ewallet" | "card")
+        .then_some(req.redirect_url.as_deref())
+        .flatten();
+    let customer_name = if req.customer_name.trim().is_empty() {
+        "KawalOps Customer"
+    } else {
+        req.customer_name.trim()
+    };
+
+    let wire = BeliBayarChargeWireRequest {
+        reference: req.reference.trim(),
+        amount: req.amount,
+        pay_method: BeliBayarChargePayMethod {
+            method: &method,
+            channel,
+        },
+        static_qr,
+        customer_name,
+        customer_email: req.customer_email.trim(),
+        customer_phone: req
+            .customer_phone
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        expired_time,
+        callback_url: req
+            .callback_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        redirect_url,
+    };
+
+    serde_json::to_string(&wire).map_err(|err| BeliBayarClientError::InvalidPayload(err.to_string()))
 }
 
 #[derive(Debug, Error)]
@@ -181,7 +271,8 @@ impl BeliBayarClient for BeliBayarHttpClient {
                 .map_err(|err| BeliBayarClientError::Transport(err.to_string()))?;
             let envelope: DirectApiEnvelope<ChannelsData> = serde_json::from_slice(&body)
                 .map_err(|err| {
-                    BeliBayarClientError::InvalidPayload(format!("HTTP {status}: {err}"))
+                    let preview = String::from_utf8_lossy(&body[..body.len().min(256)]);
+                    BeliBayarClientError::InvalidPayload(format!("HTTP {status}: {err}: {preview}"))
                 })?;
 
             if !status.is_success() || !envelope.success {
@@ -201,8 +292,7 @@ impl BeliBayarClient for BeliBayarHttpClient {
     ) -> BoxFuture<'_, Result<CreateBeliBayarCheckoutResponse, BeliBayarClientError>> {
         Box::pin(async move {
             let full_path = self.config.create_payment_full_path();
-            let raw_body = serde_json::to_string(&req)
-                .map_err(|err| BeliBayarClientError::InvalidPayload(err.to_string()))?;
+            let raw_body = format_direct_charge_wire_json(&req)?;
             let signature = sign_hmac_sha256_hex(&self.config.secret_key, raw_body.as_bytes());
             let url = format!("{}{}", self.config.base_url, full_path);
 
@@ -224,12 +314,18 @@ impl BeliBayarClient for BeliBayarHttpClient {
                 .map_err(|err| BeliBayarClientError::Transport(err.to_string()))?;
             let envelope: DirectApiEnvelope<Value> =
                 serde_json::from_slice(&body).map_err(|err| {
-                    BeliBayarClientError::InvalidPayload(format!("HTTP {status}: {err}"))
+                    let preview = String::from_utf8_lossy(&body[..body.len().min(256)]);
+                    BeliBayarClientError::InvalidPayload(format!("HTTP {status}: {err}: {preview}"))
                 })?;
 
             if !status.is_success() || !envelope.success {
+                let gateway_code = envelope
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("code"))
+                    .and_then(Value::as_str);
                 return Err(BeliBayarClientError::GatewayRejected(format!(
-                    "HTTP {status}: {:?}",
+                    "HTTP {status} (code={gateway_code:?}): {:?}",
                     envelope.messages
                 )));
             }
@@ -237,17 +333,21 @@ impl BeliBayarClient for BeliBayarHttpClient {
             let data = envelope.data.unwrap_or_else(|| json!({}));
             let transaction_id = data
                 .get("transaction_id")
+                .or_else(|| data.get("trx_id"))
+                .or_else(|| data.get("code"))
                 .or_else(|| data.get("id"))
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
             let checkout_url = data
-                .get("checkout_url")
-                .or_else(|| data.get("payment_url"))
+                .get("payment_url")
+                .or_else(|| data.get("checkout_url"))
+                .or_else(|| data.get("payment_link_url"))
                 .or_else(|| data.get("url"))
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
             let reference = data
                 .get("reference")
+                .or_else(|| data.get("reference_id"))
                 .and_then(Value::as_str)
                 .unwrap_or(&req.reference)
                 .to_string();
@@ -304,14 +404,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_client_signs_canonical_get_path_and_exact_post_raw_body() {
+    async fn http_client_signs_canonical_get_path_and_direct_charge_payloads() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let secret = "byr_secret_test_key".to_string();
         let server_secret = secret.clone();
 
         tokio::spawn(async move {
-            for _ in 0..2 {
+            for _ in 0..4 {
                 let (stream, _) = listener.accept().await.unwrap();
                 let sec = server_secret.clone();
                 let _ = hyper::server::conn::http1::Builder::new()
@@ -349,7 +449,8 @@ mod tests {
                                         "messages": "OK",
                                         "data": {
                                             "channels": [
-                                                {"code": "QRIS", "name": "QRIS", "method": "qris", "logo_url": "https://cdn.example/qris.png"}
+                                                {"code": "QRIS", "name": "QRIS", "method": "qris", "logo_url": "https://cdn.example/qris.png"},
+                                                {"code": "BRI", "name": "VA BRI", "method": "virtual_account", "logo_url": null}
                                             ]
                                         }
                                     });
@@ -360,20 +461,73 @@ mod tests {
                                             .unwrap(),
                                     )
                                 } else {
-                                    assert_eq!(path, "/direct/v1/sandbox/transactions");
+                                    assert_eq!(path, "/direct/v1/sandbox/payment/charge");
                                     assert_eq!(
                                         sig,
                                         sign_hmac_sha256_hex(&sec, raw_body.as_ref())
                                     );
-                                    let body = json!({
-                                        "success": true,
-                                        "messages": "Created",
-                                        "data": {
-                                            "transaction_id": "TRX-999",
-                                            "reference": "KWL-ABC",
-                                            "checkout_url": "https://pay.belibayar.id/checkout/TRX-999"
+                                    let parsed: Value = serde_json::from_slice(&raw_body).unwrap();
+                                    let pay_method = parsed["pay_method"]["method"].as_str().unwrap();
+                                    assert!(parsed["expired_time"].as_i64().unwrap() > 1_700_000_000);
+                                    let body = match pay_method {
+                                        "virtual_account" => {
+                                            assert_eq!(parsed["pay_method"]["channel"], "BRI");
+                                            assert!(parsed.get("redirect_url").is_none());
+                                            json!({
+                                                "success": true,
+                                                "messages": "Transaksi berhasil dibuat",
+                                                "data": {
+                                                    "reference": parsed["reference"],
+                                                    "transaction_id": "VAA1B2C3D4E5F6G7H8",
+                                                    "payment_method": "virtual_account",
+                                                    "payment_channel": "BRI",
+                                                    "amount": parsed["amount"],
+                                                    "va_number": "88089912345678",
+                                                    "status": "pending",
+                                                    "expired_at": 1767200400
+                                                }
+                                            })
                                         }
-                                    });
+                                        "qris" => {
+                                            assert!(parsed["pay_method"].get("channel").is_none());
+                                            assert_eq!(parsed["static_qr"], false);
+                                            json!({
+                                                "success": true,
+                                                "messages": "Transaksi berhasil dibuat",
+                                                "data": {
+                                                    "reference": parsed["reference"],
+                                                    "transaction_id": "QRU04UIAIJCLS7K2M9",
+                                                    "payment_method": "qris",
+                                                    "payment_channel": "QRIS",
+                                                    "amount": parsed["amount"],
+                                                    "qr_content": "00020101021226610014COM.EXAMPLE",
+                                                    "qr_url": "https://link.belibayar.id/v1/qris/QRU04.png",
+                                                    "status": "pending",
+                                                    "expired_at": 1767200400
+                                                }
+                                            })
+                                        }
+                                        "ewallet" => {
+                                            assert_eq!(parsed["pay_method"]["channel"], "DANA");
+                                            assert_eq!(parsed["customer_phone"], "6281234567890");
+                                            assert!(parsed["redirect_url"].as_str().is_some());
+                                            json!({
+                                                "success": true,
+                                                "messages": "Transaksi berhasil dibuat",
+                                                "data": {
+                                                    "reference": parsed["reference"],
+                                                    "transaction_id": "EWZ9Y8X7W6V5U4T3S2",
+                                                    "payment_method": "ewallet",
+                                                    "payment_channel": "DANA",
+                                                    "amount": parsed["amount"],
+                                                    "payment_url": "https://m.dana.id/s/Z9y8X7w6v5",
+                                                    "status": "pending",
+                                                    "expired_at": 1767200400
+                                                }
+                                            })
+                                        }
+                                        other => panic!("unexpected pay_method: {other}"),
+                                    };
                                     Ok::<_, Infallible>(
                                         Response::builder()
                                             .status(StatusCode::OK)
@@ -394,9 +548,9 @@ mod tests {
             secret_key: secret,
             sandbox: true,
             channels_path: "/channels".to_string(),
-            create_payment_path: "/transactions".to_string(),
+            create_payment_path: "/payment/charge".to_string(),
             webhook_secret: "whsec_test".to_string(),
-            webhook_signature_header: "X-Signature".to_string(),
+            webhook_signature_header: "X-Belibayar-Signature".to_string(),
             fee_mode: BeliBayarFeeMode::GrossUp,
             timeout_seconds: 5,
             checkout_expire_minutes: 60,
@@ -404,27 +558,71 @@ mod tests {
         let client = BeliBayarHttpClient::new(cfg).unwrap();
 
         let channels = client.list_channels().await.unwrap();
-        assert_eq!(channels.len(), 1);
+        assert_eq!(channels.len(), 2);
         assert_eq!(channels[0].code, "QRIS");
 
-        let checkout = client
+        let va_checkout = client
             .create_checkout(CreateBeliBayarCheckoutRequest {
-                reference: "KWL-ABC".to_string(),
+                reference: "KWL-VA-1".to_string(),
+                channel_code: "BRI".to_string(),
+                channel_method: "va".to_string(),
+                amount: 150_000,
+                customer_name: "PT Kawal".to_string(),
+                customer_email: "owner@kawal.id".to_string(),
+                customer_phone: None,
+                description: "KawalOps Lite Monthly".to_string(),
+                expires_in_seconds: 3600,
+                callback_url: Some("https://api.kwo.neuracakrawira.asia/webhooks/belibayar".to_string()),
+                redirect_url: Some("https://kawalops.neuracakrawira.asia/billing".to_string()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(va_checkout.transaction_id.as_deref(), Some("VAA1B2C3D4E5F6G7H8"));
+        assert_eq!(va_checkout.checkout_url, None);
+        assert_eq!(va_checkout.payment_instructions["va_number"], "88089912345678");
+
+        let qris_checkout = client
+            .create_checkout(CreateBeliBayarCheckoutRequest {
+                reference: "KWL-QRIS-1".to_string(),
                 channel_code: "QRIS".to_string(),
+                channel_method: "qris".to_string(),
                 amount: 151_058,
                 customer_name: "PT Kawal".to_string(),
                 customer_email: "owner@kawal.id".to_string(),
+                customer_phone: None,
                 description: "KawalOps Lite Monthly".to_string(),
                 expires_in_seconds: 3600,
-                callback_url: None,
+                callback_url: Some("https://api.kwo.neuracakrawira.asia/webhooks/belibayar".to_string()),
                 redirect_url: None,
             })
             .await
             .unwrap();
-        assert_eq!(checkout.transaction_id.as_deref(), Some("TRX-999"));
+        assert_eq!(qris_checkout.transaction_id.as_deref(), Some("QRU04UIAIJCLS7K2M9"));
         assert_eq!(
-            checkout.checkout_url.as_deref(),
-            Some("https://pay.belibayar.id/checkout/TRX-999")
+            qris_checkout.payment_instructions["qr_content"],
+            "00020101021226610014COM.EXAMPLE"
+        );
+
+        let ewallet_checkout = client
+            .create_checkout(CreateBeliBayarCheckoutRequest {
+                reference: "KWL-EW-1".to_string(),
+                channel_code: "DANA".to_string(),
+                channel_method: "ewallet".to_string(),
+                amount: 152_285,
+                customer_name: "PT Kawal".to_string(),
+                customer_email: "owner@kawal.id".to_string(),
+                customer_phone: Some("6281234567890".to_string()),
+                description: "KawalOps Lite Monthly".to_string(),
+                expires_in_seconds: 3600,
+                callback_url: Some("https://api.kwo.neuracakrawira.asia/webhooks/belibayar".to_string()),
+                redirect_url: Some("https://kawalops.neuracakrawira.asia/billing".to_string()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(ewallet_checkout.transaction_id.as_deref(), Some("EWZ9Y8X7W6V5U4T3S2"));
+        assert_eq!(
+            ewallet_checkout.checkout_url.as_deref(),
+            Some("https://m.dana.id/s/Z9y8X7w6v5")
         );
     }
 }

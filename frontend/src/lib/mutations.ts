@@ -307,6 +307,7 @@ export function useAuthoritativeCheckoutSession() {
       plan_code: string;
       billing_cycle: 'monthly' | 'annual';
       channel_code: string;
+      customer_phone?: string;
     }) =>
       apiRequest<CreateCheckoutResponse>('/api/v1/billing/checkout/sessions', {
         method: 'POST',

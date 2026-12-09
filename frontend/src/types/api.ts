@@ -264,6 +264,7 @@ export interface CheckoutPreview {
 export interface BillingInvoice {
   id: string;
   reference: string;
+  belibayar_transaction_id?: string | null;
   plan_code: string;
   billing_cycle: 'monthly' | 'annual';
   channel_code: string;
@@ -271,6 +272,7 @@ export interface BillingInvoice {
   admin_fee_amount_idr: number;
   total_payable_amount_idr: number;
   checkout_url: string | null;
+  payment_instructions?: Record<string, unknown>;
   status: 'pending' | 'paid' | 'expired' | 'failed' | 'canceled';
   expires_at: string;
   paid_at: string | null;

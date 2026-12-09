@@ -41,11 +41,28 @@ pub async fn verify_belibayar_signature(
             }
         };
 
-    let Some(provided_sig) = parts
+    let provided_sig = parts
         .headers
         .get(&header_name)
         .and_then(|value| value.to_str().ok())
-    else {
+        .or_else(|| {
+            if header_name.as_str() != "x-signature" {
+                return None;
+            }
+            let fallback = parts
+                .headers
+                .get("x-belibayar-signature")
+                .and_then(|value| value.to_str().ok());
+            if fallback.is_some() {
+                warn!(
+                    configured_header = %header_name,
+                    "Accepted fallback X-Belibayar-Signature header; update BELIBAYAR_WEBHOOK_SIGNATURE_HEADER=X-Belibayar-Signature"
+                );
+            }
+            fallback
+        });
+
+    let Some(provided_sig) = provided_sig else {
         warn!(
             expected_header = %header_name,
             "Rejected BeliBayar webhook without cryptographic signature header"

@@ -1350,11 +1350,39 @@ async fn belibayar_checkout_webhook_idempotency_mobile_guard_and_quota_provision
             let seen_amounts = self.seen_amounts.clone();
             Box::pin(async move {
                 seen_amounts.lock().unwrap().push(req.amount);
+                let is_qris = req.channel_method.eq_ignore_ascii_case("qris");
+                let is_ewallet = req.channel_method.eq_ignore_ascii_case("ewallet");
                 Ok(CreateBeliBayarCheckoutResponse {
                     transaction_id: Some(format!("TRX-{}", req.reference)),
                     reference: req.reference.clone(),
-                    checkout_url: Some(format!("https://pay.belibayar.id/checkout/{}", req.reference)),
-                    payment_instructions: json!({"channel_code": req.channel_code, "amount": req.amount}),
+                    checkout_url: is_ewallet
+                        .then(|| format!("https://pay.belibayar.id/checkout/{}", req.reference)),
+                    payment_instructions: if is_qris {
+                        json!({
+                            "channel_code": req.channel_code,
+                            "payment_method": "qris",
+                            "payment_channel": "QRIS",
+                            "qr_content": "00020101021226610014COM.EXAMPLE",
+                            "qr_url": "https://link.belibayar.id/v1/qris/mock.png",
+                            "amount": req.amount
+                        })
+                    } else if is_ewallet {
+                        json!({
+                            "channel_code": req.channel_code,
+                            "payment_method": "ewallet",
+                            "payment_channel": req.channel_code,
+                            "payment_url": format!("https://pay.belibayar.id/checkout/{}", req.reference),
+                            "amount": req.amount
+                        })
+                    } else {
+                        json!({
+                            "channel_code": req.channel_code,
+                            "payment_method": "virtual_account",
+                            "payment_channel": req.channel_code,
+                            "va_number": format!("880800{}", req.amount),
+                            "amount": req.amount
+                        })
+                    },
                 })
             })
         }
@@ -1943,6 +1971,91 @@ async fn belibayar_checkout_webhook_idempotency_mobile_guard_and_quota_provision
         *mock_gateway.seen_amounts.lock().unwrap(),
         vec![151_058, 304_000]
     );
+
+    // 9. Verify e-Wallet checkout enforces customer_phone, legacy fallback webhook header
+    //    `X-Belibayar-Signature` + unix integer `paid_at` works, and withdrawal events ack 200.
+    let (st_ew_missing_phone, _) = authed_req(
+        &app,
+        "POST",
+        "/api/v1/billing/checkout/sessions",
+        Some(&owner_token),
+        &[("x-kawalops-client", "web")],
+        Some(json!({"plan_code": "lite", "billing_cycle": "monthly", "channel_code": "SHOPEEPAY"})),
+    )
+    .await;
+    assert_eq!(st_ew_missing_phone, StatusCode::BAD_REQUEST);
+
+    let (st_ew_ok, sess_ew) = authed_req(
+        &app,
+        "POST",
+        "/api/v1/billing/checkout/sessions",
+        Some(&owner_token),
+        &[("x-kawalops-client", "web")],
+        Some(json!({
+            "plan_code": "lite",
+            "billing_cycle": "monthly",
+            "channel_code": "SHOPEEPAY",
+            "customer_phone": "0812-3456-7890"
+        })),
+    )
+    .await;
+    assert_eq!(st_ew_ok, StatusCode::OK, "{sess_ew}");
+    assert!(sess_ew["data"]["checkout_url"].as_str().is_some());
+
+    let ew_ref = sess_ew["data"]["invoice"]["reference"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ew_amt = sess_ew["data"]["total_payable_amount"].as_i64().unwrap();
+    let belibayar_paid_body = json!({
+        "reference": ew_ref,
+        "transaction_id": format!("TRX-{ew_ref}"),
+        "payment_method": "ewallet",
+        "payment_channel": "SHOPEEPAY",
+        "amount": ew_amt,
+        "status": "paid",
+        "paid_at": 1783279088
+    })
+    .to_string();
+    let belibayar_sig = sign_hmac_sha256_hex(&webhook_secret, belibayar_paid_body.as_bytes());
+    let resp_belibayar_hdr = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/webhooks/belibayar")
+                .method("POST")
+                .header("content-type", "application/json")
+                .header("x-belibayar-signature", belibayar_sig)
+                .body(Body::from(belibayar_paid_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_belibayar_hdr.status(), StatusCode::OK);
+
+    let withdrawal_wh_body = json!({
+        "event": "withdrawal.success",
+        "reference": "WD-2026-001",
+        "internal_reference": "BYRWTH-1",
+        "amount": 50000,
+        "status": "success"
+    })
+    .to_string();
+    let withdrawal_sig = sign_hmac_sha256_hex(&webhook_secret, withdrawal_wh_body.as_bytes());
+    let resp_withdrawal = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/webhooks/belibayar")
+                .method("POST")
+                .header("content-type", "application/json")
+                .header("x-belibayar-signature", withdrawal_sig)
+                .body(Body::from(withdrawal_wh_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_withdrawal.status(), StatusCode::OK);
 }
 
 #[tokio::test]

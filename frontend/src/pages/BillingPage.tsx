@@ -1,7 +1,18 @@
 import { useEffect, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { CreditCard, ExternalLink, Receipt, ShieldAlert } from 'lucide-react';
+import {
+  Check,
+  Copy,
+  CreditCard,
+  ExternalLink,
+  QrCode,
+  Receipt,
+  RefreshCw,
+  ShieldAlert,
+  Smartphone,
+} from 'lucide-react';
 import { apiRequest, formatIdr } from '../lib/api';
+import { buildQrSvgPath, encodeQrMatrix } from '../lib/qr';
 import {
   fetchCheckoutPreview,
   useAuthoritativeCheckoutSession,
@@ -25,6 +36,262 @@ import type {
   TenantProfileResponse,
 } from '../types/api';
 
+function readStringInstruction(
+  instructions: Record<string, unknown> | undefined,
+  keys: string[],
+): string | null {
+  if (!instructions) return null;
+  for (const key of keys) {
+    const val = instructions[key];
+    if (typeof val === 'string' && val.trim().length > 0) {
+      return val.trim();
+    }
+  }
+  return null;
+}
+
+function readUnixExpiryInstruction(
+  instructions: Record<string, unknown> | undefined,
+  fallbackIso: string,
+): string {
+  const raw = instructions?.expired_at;
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return new Date(raw * 1000).toLocaleString();
+  }
+  return new Date(fallbackIso).toLocaleString();
+}
+
+function isEwalletChannelMethod(method: string | undefined): boolean {
+  const lower = (method ?? '').trim().toLowerCase();
+  return lower === 'ewallet' || lower === 'e_wallet' || lower === 'e-wallet';
+}
+
+function renderLocalQrisSvg(qrContent: string, reference: string) {
+  try {
+    const matrix = encodeQrMatrix(qrContent);
+    const { viewBoxSize, pathData } = buildQrSvgPath(matrix, 4);
+    return (
+      <div className="inline-flex rounded-lg border border-line bg-white p-3">
+        <svg
+          role="img"
+          aria-label={`QRIS payment code for ${reference}`}
+          viewBox={`0 0 ${viewBoxSize} ${viewBoxSize}`}
+          className="h-52 w-52 max-w-full"
+        >
+          <rect width={viewBoxSize} height={viewBoxSize} fill="#ffffff" />
+          <path d={pathData} fill="#0f172a" />
+        </svg>
+      </div>
+    );
+  } catch {
+    return null;
+  }
+}
+
+function DirectPaymentInstructionCard({
+  invoice,
+  isRefreshing,
+  onRefresh,
+  onClose,
+}: {
+  invoice: BillingInvoice;
+  isRefreshing: boolean;
+  onRefresh: () => void;
+  onClose: () => void;
+}) {
+  const [copiedVa, setCopiedVa] = useState(false);
+  const instructions = invoice.payment_instructions ?? {};
+  const vaNumber = readStringInstruction(instructions, [
+    'va_number',
+    'virtual_account_number',
+    'pay_code',
+  ]);
+  const qrContent = readStringInstruction(instructions, ['qr_content', 'qr_string']);
+  const qrUrl = readStringInstruction(instructions, ['qr_url']);
+  const paymentUrl =
+    invoice.checkout_url ??
+    readStringInstruction(instructions, ['payment_url', 'checkout_url', 'payment_link_url', 'url']);
+  const paymentMethod =
+    readStringInstruction(instructions, ['payment_method'])?.toLowerCase() ?? '';
+  const channelLabel =
+    readStringInstruction(instructions, ['payment_channel']) ?? invoice.channel_code;
+  const expiryLabel = readUnixExpiryInstruction(instructions, invoice.expires_at);
+  const isRetail =
+    channelLabel.toUpperCase() === 'INDOMARET' || channelLabel.toUpperCase() === 'ALFAMART';
+  const isOvoPush =
+    paymentMethod === 'ewallet' && channelLabel.toUpperCase() === 'OVO' && !paymentUrl;
+  const localQrSvg = qrContent ? renderLocalQrisSvg(qrContent, invoice.reference) : null;
+
+  function handleCopyVa() {
+    if (!vaNumber) return;
+    void navigator.clipboard?.writeText(vaNumber);
+    setCopiedVa(true);
+    window.setTimeout(() => setCopiedVa(false), 2000);
+  }
+
+  return (
+    <section
+      aria-label="Active Direct Charge Payment Instructions"
+      className="rounded-lg border border-signal/50 bg-surface p-5 text-xs"
+    >
+      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-line pb-4">
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-sm font-semibold text-ink">
+              Instruksi Pembayaran ({channelLabel})
+            </h2>
+            <StatusBadge status={invoice.status} />
+          </div>
+          <p className="font-mono text-xs text-muted">
+            Reference: <span className="text-ink">{invoice.reference}</span> • Batas bayar:{' '}
+            <span className="text-ink">{expiryLabel}</span>
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={onRefresh}
+            disabled={isRefreshing}
+            className="inline-flex items-center gap-1.5 rounded border border-line bg-elevated px-3 py-1.5 text-xs font-medium text-ink hover:border-signal disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+            Refresh Status
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded border border-line bg-elevated px-3 py-1.5 text-xs font-medium text-muted hover:text-ink"
+          >
+            Tutup
+          </button>
+        </div>
+      </div>
+
+      <div className="mt-4 grid grid-cols-1 gap-5 md:grid-cols-2">
+        <dl className="space-y-2.5 rounded-md border border-line bg-elevated p-4">
+          <div className="flex justify-between gap-2">
+            <dt className="text-muted">Paket</dt>
+            <dd className="font-semibold capitalize text-ink">
+              {invoice.plan_code} ({invoice.billing_cycle})
+            </dd>
+          </div>
+          <div className="flex justify-between gap-2">
+            <dt className="text-muted">Subtotal</dt>
+            <dd className="font-mono tabular-nums text-ink">
+              {formatIdr(invoice.subtotal_amount_idr)}
+            </dd>
+          </div>
+          <div className="flex justify-between gap-2">
+            <dt className="text-muted">Biaya Admin</dt>
+            <dd className="font-mono tabular-nums text-amber-300">
+              {formatIdr(invoice.admin_fee_amount_idr)}
+            </dd>
+          </div>
+          <div className="flex justify-between gap-2 border-t border-line pt-2.5 text-sm font-bold">
+            <dt className="text-ink">Total Bayar</dt>
+            <dd className="font-mono tabular-nums text-signal">
+              {formatIdr(invoice.total_payable_amount_idr)}
+            </dd>
+          </div>
+        </dl>
+
+        <div className="space-y-3 rounded-md border border-line bg-elevated p-4">
+          {invoice.status === 'paid' ? (
+            <p className="font-medium text-emerald-300">
+              Pembayaran telah diterima dan paket langganan Anda sudah aktif.
+            </p>
+          ) : (
+            <>
+              {vaNumber && (
+                <div className="space-y-2">
+                  <p className="text-[11px] uppercase tracking-wider text-muted">
+                    {isRetail ? 'Kode Pembayaran Kasir' : `Nomor Virtual Account (${channelLabel})`}
+                  </p>
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-line bg-surface px-3 py-2.5">
+                    <span className="font-mono text-base font-bold tracking-wider text-ink select-all">
+                      {vaNumber}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleCopyVa}
+                      className="inline-flex items-center gap-1.5 rounded bg-signal px-3 py-1.5 text-xs font-semibold text-slate-950 hover:opacity-90"
+                    >
+                      {copiedVa ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                      {copiedVa ? 'Copied' : 'Copy VA'}
+                    </button>
+                  </div>
+                  <p className="text-xs leading-relaxed text-muted">
+                    {isRetail
+                      ? `Tunjukkan kode di atas ke kasir ${channelLabel} dan bayar tepat sebesar ${formatIdr(invoice.total_payable_amount_idr)}.`
+                      : `Transfer tepat sebesar ${formatIdr(invoice.total_payable_amount_idr)} ke Nomor VA di atas lewat ATM, Mobile Banking, atau Internet Banking ${channelLabel}.`}
+                  </p>
+                </div>
+              )}
+
+              {(localQrSvg || qrUrl) && (
+                <div className="space-y-2">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-ink">
+                    <QrCode className="h-4 w-4 text-signal" />
+                    <span>Scan QRIS Pembayaran</span>
+                  </div>
+                  <div className="flex flex-col items-start gap-3 sm:flex-row sm:items-center">
+                    {localQrSvg ?? (
+                      <img
+                        src={qrUrl ?? undefined}
+                        alt={`QRIS payment code for ${invoice.reference}`}
+                        className="h-52 w-52 rounded-lg border border-line bg-white p-2 object-contain"
+                      />
+                    )}
+                    <p className="text-xs leading-relaxed text-muted">
+                      Scan kode QRIS ini memakai aplikasi bank atau e-Wallet apa saja. Kuota
+                      langganan aktif otomatis segera setelah webhook BeliBayar diterima.
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {paymentUrl && (
+                <div className="space-y-2">
+                  <p className="text-xs text-muted">
+                    Lanjutkan konfirmasi pembayaran langsung di kanal {channelLabel}:
+                  </p>
+                  <a
+                    href={paymentUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-4 py-2 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20"
+                  >
+                    Open BeliBayar Checkout
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </a>
+                </div>
+              )}
+
+              {isOvoPush && (
+                <div className="flex items-start gap-2 rounded border border-signal/30 bg-surface p-3 text-xs text-ink">
+                  <Smartphone className="mt-0.5 h-4 w-4 shrink-0 text-signal" />
+                  <p>
+                    Cek notifikasi pembayaran di aplikasi <strong>OVO</strong> pada nomor HP yang
+                    Anda masukkan dan setujui transaksi sebelum waktu habis.
+                  </p>
+                </div>
+              )}
+
+              {!vaNumber && !localQrSvg && !qrUrl && !paymentUrl && !isOvoPush && (
+                <p className="text-xs text-muted">
+                  Invoice berhasil dibuat. Selesaikan pembayaran sesuai kanal {channelLabel} lalu
+                  klik <strong>Refresh Status</strong> untuk memverifikasi aktivasi paket.
+                </p>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}
+
 export function BillingPage() {
   const { hasPermission } = useAuth();
   const { pushToast } = useToast();
@@ -32,10 +299,11 @@ export function BillingPage() {
   const [selectedPlan, setSelectedPlan] = useState<string>('standar');
   const [billingCycle, setBillingCycle] = useState<'monthly' | 'annual'>('monthly');
   const [selectedChannel, setSelectedChannel] = useState<string>('');
+  const [customerPhone, setCustomerPhone] = useState<string>('');
   const [preview, setPreview] = useState<CheckoutPreview | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
-  const [latestCheckoutUrl, setLatestCheckoutUrl] = useState<string | null>(null);
+  const [activeInvoice, setActiveInvoice] = useState<BillingInvoice | null>(null);
 
   const checkoutMutation = useAuthoritativeCheckoutSession();
   const canManageBilling = hasPermission('billing.manage');
@@ -111,6 +379,24 @@ export function BillingPage() {
     };
   }, [canManageBilling, selectedPlan, billingCycle, selectedChannel, pushToast]);
 
+  // Keep activeInvoice synced when invoices refetch or when returning from redirect (?invoice=...)
+  useEffect(() => {
+    const invoiceList = invoicesQuery.data;
+    if (!invoiceList || invoiceList.length === 0) return;
+    if (activeInvoice) {
+      const updated = invoiceList.find((inv) => inv.id === activeInvoice.id);
+      if (updated && updated.status !== activeInvoice.status) {
+        setActiveInvoice(updated);
+      }
+      return;
+    }
+    const targetId = new URLSearchParams(window.location.search).get('invoice');
+    if (targetId) {
+      const matched = invoiceList.find((inv) => inv.id === targetId);
+      if (matched) setActiveInvoice(matched);
+    }
+  }, [invoicesQuery.data, activeInvoice]);
+
   if (!canManageBilling) {
     return (
       <div className="rounded-lg border border-rose-500/30 bg-surface p-6 text-xs">
@@ -132,21 +418,23 @@ export function BillingPage() {
   const plans = plansQuery.data ?? [];
   const channels = channelsQuery.data ?? [];
   const invoices = invoicesQuery.data ?? [];
+  const selectedChannelObj = channels.find((ch) => ch.code === selectedChannel);
+  const requiresPhone = isEwalletChannelMethod(selectedChannelObj?.method);
+  const missingEwalletPhone = requiresPhone && customerPhone.trim().length === 0;
 
   function handleConfirmCheckout() {
-    if (!preview) return;
+    if (!preview || missingEwalletPhone) return;
     checkoutMutation.mutate(
       {
         plan_code: selectedPlan,
         billing_cycle: billingCycle,
         channel_code: selectedChannel,
+        ...(requiresPhone ? { customer_phone: customerPhone.trim() } : {}),
       },
       {
         onSuccess: (res) => {
           setConfirmOpen(false);
-          if (res.checkout_url) {
-            setLatestCheckoutUrl(res.checkout_url);
-          }
+          setActiveInvoice(res.invoice);
         },
       },
     );
@@ -348,30 +636,51 @@ export function BillingPage() {
             </div>
 
             <div className="mt-5 space-y-2.5">
+              {requiresPhone && (
+                <div className="space-y-1.5 rounded border border-line bg-elevated p-3">
+                  <label htmlFor="belibayar-ewallet-phone" className="block text-xs font-medium text-ink">
+                    Nomor HP e-Wallet (Wajib)
+                  </label>
+                  <input
+                    id="belibayar-ewallet-phone"
+                    type="tel"
+                    inputMode="tel"
+                    value={customerPhone}
+                    onChange={(e) => setCustomerPhone(e.target.value)}
+                    placeholder="081234567890"
+                    className="w-full rounded border border-line bg-surface px-3 py-2 font-mono text-xs text-ink placeholder:text-muted"
+                  />
+                  <p className="text-[11px] text-muted">
+                    Gunakan nomor Indonesia (08... / +628...) yang terdaftar di {selectedChannelObj?.name ?? 'e-Wallet'}.
+                  </p>
+                </div>
+              )}
+
               <button
                 type="button"
-                disabled={!preview || previewLoading}
+                disabled={!preview || previewLoading || missingEwalletPhone}
                 onClick={() => setConfirmOpen(true)}
                 className="w-full rounded-md bg-signal px-4 py-2.5 text-xs font-semibold text-slate-950 hover:opacity-90 disabled:opacity-50"
               >
                 Create BeliBayar Invoice
               </button>
-
-              {latestCheckoutUrl && (
-                <a
-                  href={latestCheckoutUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-4 py-2 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20"
-                >
-                  Open BeliBayar Checkout
-                  <ExternalLink className="h-3.5 w-3.5" />
-                </a>
-              )}
             </div>
           </div>
         </div>
       </SectionErrorBoundary>
+
+      {activeInvoice && (
+        <SectionErrorBoundary sectionName="Direct Charge Payment Instructions">
+          <DirectPaymentInstructionCard
+            invoice={activeInvoice}
+            isRefreshing={invoicesQuery.isFetching || profileQuery.isFetching}
+            onRefresh={() => {
+              void Promise.all([invoicesQuery.refetch(), profileQuery.refetch()]);
+            }}
+            onClose={() => setActiveInvoice(null)}
+          />
+        </SectionErrorBoundary>
+      )}
 
       {/* Invoice History */}
       <SectionErrorBoundary sectionName="Billing Invoices">
@@ -382,7 +691,7 @@ export function BillingPage() {
           </div>
 
           {invoicesQuery.isLoading ? (
-            <TableRowsSkeleton rows={3} columns={6} />
+            <TableRowsSkeleton rows={3} columns={7} />
           ) : invoicesQuery.isError ? (
             <QueryErrorState
               title="Unable to load billing invoices"
@@ -405,6 +714,7 @@ export function BillingPage() {
                     <th className="px-4 py-2.5">Subtotal + Fee</th>
                     <th className="px-4 py-2.5">Total Pay</th>
                     <th className="px-4 py-2.5">Status</th>
+                    <th className="px-4 py-2.5">Action</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-line">
@@ -423,6 +733,17 @@ export function BillingPage() {
                       </td>
                       <td className="px-4 py-2">
                         <StatusBadge status={inv.status} />
+                      </td>
+                      <td className="px-4 py-2">
+                        {inv.status === 'pending' && (
+                          <button
+                            type="button"
+                            onClick={() => setActiveInvoice(inv)}
+                            className="rounded border border-line bg-elevated px-2.5 py-1 text-xs font-medium text-ink hover:border-signal"
+                          >
+                            Pay / Details
+                          </button>
+                        )}
                       </td>
                     </tr>
                   ))}

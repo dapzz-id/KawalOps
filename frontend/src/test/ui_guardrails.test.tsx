@@ -436,6 +436,195 @@ describe('KawalOps Web SPA UX & Security Guardrails', () => {
     expect(observedHeaders.some((h) => h['X-KawalOps-Client'] === 'web')).toBe(true);
   });
 
+  it('renders Direct Charge VA number, QRIS SVG, and requires Indonesian phone for e-Wallet checkout', async () => {
+    const submittedBodies: Array<Record<string, unknown>> = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const url = extractUrl(input);
+      if (url.endsWith('/api/v1/auth/me')) {
+        return Promise.resolve(jsonResponse(envelope(createMe())));
+      }
+      if (url.endsWith('/api/v1/tenant/profile')) {
+        return Promise.resolve(jsonResponse(envelope(sampleProfile)));
+      }
+      if (url.endsWith('/api/v1/billing/plans')) {
+        return Promise.resolve(
+          jsonResponse(
+            envelope([
+              {
+                code: 'lite',
+                name: 'Lite',
+                monthly_price_idr: 150000,
+                annual_price_idr: 1440000,
+                max_server_agents: 2,
+                max_domains: 1,
+                max_mobile_scans_per_month: 1,
+                max_ai_queries_per_month: 20,
+                max_users: 1,
+                max_remediations_per_month: 0,
+                metrics_retention_days: 14,
+                features: {},
+              },
+            ]),
+          ),
+        );
+      }
+      if (url.endsWith('/api/v1/billing/channels')) {
+        return Promise.resolve(
+          jsonResponse(
+            envelope([
+              {
+                code: 'BRI',
+                name: 'VA BRI',
+                method: 'virtual_account',
+                logo_url: null,
+                fee_percent_ppm: 0,
+                fee_flat_idr: 4000,
+                fee_mode: 'pass_through',
+                is_active: true,
+              },
+              {
+                code: 'QRIS',
+                name: 'QRIS',
+                method: 'qris',
+                logo_url: null,
+                fee_percent_ppm: 70000,
+                fee_flat_idr: 0,
+                fee_mode: 'gross_up',
+                is_active: true,
+              },
+              {
+                code: 'DANA',
+                name: 'DANA',
+                method: 'ewallet',
+                logo_url: null,
+                fee_percent_ppm: 150000,
+                fee_flat_idr: 0,
+                fee_mode: 'gross_up',
+                is_active: true,
+              },
+            ]),
+          ),
+        );
+      }
+      if (url.endsWith('/api/v1/billing/invoices')) {
+        return Promise.resolve(jsonResponse(envelope([])));
+      }
+      if (url.endsWith('/api/v1/billing/checkout/preview') && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body));
+        const fee = body.channel_code === 'BRI' ? 4000 : body.channel_code === 'QRIS' ? 1058 : 2285;
+        return Promise.resolve(
+          jsonResponse(
+            envelope({
+              plan_code: 'lite',
+              plan_name: 'Lite',
+              billing_cycle: body.billing_cycle,
+              channel_code: body.channel_code,
+              channel_name: body.channel_code,
+              channel_method: body.channel_code === 'QRIS' ? 'qris' : body.channel_code === 'DANA' ? 'ewallet' : 'virtual_account',
+              fee_mode: body.channel_code === 'BRI' ? 'pass_through' : 'gross_up',
+              fee_percent_ppm: 0,
+              fee_flat_idr: fee,
+              subtotal_amount: 150000,
+              admin_fee_amount: fee,
+              total_payable_amount: 150000 + fee,
+              currency: 'IDR',
+            }),
+          ),
+        );
+      }
+      if (url.endsWith('/api/v1/billing/checkout/sessions') && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        submittedBodies.push(body);
+        const channel = String(body.channel_code);
+        const paymentInstructions =
+          channel === 'BRI'
+            ? {
+                payment_method: 'virtual_account',
+                payment_channel: 'BRI',
+                va_number: '88089912345678',
+                expired_at: 1796874000,
+              }
+            : channel === 'QRIS'
+              ? {
+                  payment_method: 'qris',
+                  payment_channel: 'QRIS',
+                  qr_content: '00020101021226610014COM.EXAMPLE.QRIS',
+                  expired_at: 1796874000,
+                }
+              : {
+                  payment_method: 'ewallet',
+                  payment_channel: 'DANA',
+                  payment_url: 'https://m.dana.id/s/Z9y8X7w6v5',
+                  expired_at: 1796874000,
+                };
+        return Promise.resolve(
+          jsonResponse(
+            envelope({
+              invoice: {
+                id: `inv-${channel}`,
+                reference: `KWL-${channel}-1`,
+                plan_code: 'lite',
+                billing_cycle: 'monthly',
+                channel_code: channel,
+                subtotal_amount_idr: 150000,
+                admin_fee_amount_idr: 4000,
+                total_payable_amount_idr: 154000,
+                checkout_url: channel === 'DANA' ? 'https://m.dana.id/s/Z9y8X7w6v5' : null,
+                payment_instructions: paymentInstructions,
+                status: 'pending',
+                expires_at: '2026-12-09T12:00:00Z',
+                paid_at: null,
+                created_at: '2026-12-09T11:00:00Z',
+              },
+              subtotal_amount: 150000,
+              admin_fee_amount: 4000,
+              total_payable_amount: 154000,
+              checkout_url: channel === 'DANA' ? 'https://m.dana.id/s/Z9y8X7w6v5' : null,
+              payment_instructions: paymentInstructions,
+              currency: 'IDR',
+            }),
+          ),
+        );
+      }
+      return Promise.resolve(jsonResponse(envelope({})));
+    });
+
+    renderWithProviders(<BillingPage />);
+
+    // 1. Virtual Account BRI renders copyable VA number directly without external redirect
+    expect(await screen.findByText(/154\.000/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Create BeliBayar Invoice' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Proceed to BeliBayar' }));
+    expect(await screen.findByText('88089912345678')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Copy VA/i })).toBeInTheDocument();
+
+    // 2. QRIS renders local scannable SVG QR code
+    fireEvent.click(screen.getByRole('button', { name: /QRIS/i }));
+    expect(await screen.findByText(/151\.058/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Create BeliBayar Invoice' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Proceed to BeliBayar' }));
+    expect(await screen.findByRole('img', { name: /QRIS payment code for KWL-QRIS-1/i })).toBeInTheDocument();
+
+    // 3. e-Wallet DANA requires Indonesian phone before allowing checkout and forwards customer_phone
+    fireEvent.click(screen.getByRole('button', { name: /DANA/i }));
+    expect(await screen.findByText(/152\.285/)).toBeInTheDocument();
+    const createBtn = screen.getByRole('button', { name: 'Create BeliBayar Invoice' });
+    expect(createBtn).toBeDisabled();
+    fireEvent.change(screen.getByLabelText(/Nomor HP e-Wallet/i), {
+      target: { value: '081234567890' },
+    });
+    expect(createBtn).not.toBeDisabled();
+    fireEvent.click(createBtn);
+    fireEvent.click(await screen.findByRole('button', { name: 'Proceed to BeliBayar' }));
+    const ewLink = await screen.findByRole('link', { name: /Open BeliBayar Checkout/i });
+    expect(ewLink).toHaveAttribute('href', 'https://m.dana.id/s/Z9y8X7w6v5');
+    expect(submittedBodies[2]).toMatchObject({
+      channel_code: 'DANA',
+      customer_phone: '081234567890',
+    });
+  });
+
   it('hides Billing navigation and blocks Billing view for non-Owner/non-Admin roles', async () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
       const url = extractUrl(input);
