@@ -78,6 +78,15 @@ Tabel berikut mencatat riwayat perubahan repositori yang telah diselesaikan dan 
 | 9 Des 2026 14:32 WIB | OpenAI Codex (GPT-6) | `13-domain-clickjacking-remediation` | Implementasi remediasi Nginx per virtual host, pin public key saat enrollment, dan akses klien SSH dengan step-up MFA dan verifier Argon2id. | Backend, agent, SPA, OpenSpec Change 13, dan runbook | Backend 66, agent 13, frontend 18 tes lulus. Build SPA, cross-check musl x86_64/aarch64, dan OpenSpec 13/13 lulus. Uji live staging masih terbuka. |
 | 9 Des 2026 15:30 WIB | OpenAI Codex (GPT-6) | `13-domain-clickjacking-remediation` | Menambahkan pilihan domain pada perintah enrollment dan update agent, konfirmasi di TTY, pemeriksaan topologi, validasi dan rollback Nginx. | Installer, agent Rust, API, React, OpenSpec dan runbook | Backend 66 tes PostgreSQL 16.16, agent 14 tes, frontend 19 tes dan build. Cross-check musl serta sintaks Bash lulus. Validasi OpenSpec 13/13. |
 | 9 Des 2026 17:06 WIB | OpenAI Codex (GPT-6) | `13-domain-clickjacking-remediation` | Enrollment SSH terpadu dengan fingerprint public host key via mTLS, izin Nginx di installer, dan toggle Execute ber-MFA dengan pembatas paket. | Installer, agent, backend dan migrasi 19, dashboard, OpenSpec dan runbook | Backend 66, agent 14, frontend 20 tes lulus. Build SPA, cross-check Linux musl, Bash dan validasi OpenSpec 13/13 lulus. |
+| 9 Des 2026 17:40 WIB | OpenAI Codex (GPT-6) | `13-domain-clickjacking-remediation` | Mendukung pembacaan terbatas include TLS standar Certbot yang ditemukan pada lima virtual host di akarvana. | Parser Nginx agent, tes, runbook dan Change 13 | Agent 15 tes lulus, cross-check x86_64/aarch64 Linux musl dan validasi OpenSpec lulus. |
+
+### [2026-12-09 17:40 WIB] — OpenAI Codex (GPT-6)
+
+- **OpenSpec Change ID** `13-domain-clickjacking-remediation`.
+- **Ringkasan** Log operator mengonfirmasi agent `akarvana` telah diperbarui dengan mTLS tetap aktif. Pendaftaran origin terhenti karena konfigurasi Nginx aktif memuat include Certbot standar di luar `/etc/nginx`. Menambahkan akses baca terbatas pada satu path Certbot milik root dengan allowlist directive TLS. Direktori sertifikat dan opsi include lainnya tetap dilindungi. Pemeriksaan virtual host khusus satu hostname tetap berlaku.
+- **Berkas** Parser topologi lokal agent, tes topologi, runbook, design dan checklist Change 13, serta handoff.
+- **Verifikasi** Agent 15 tes lulus dan `cargo check --all-targets` lintas target Linux musl x86_64 dan aarch64 lulus. OpenSpec strict lulus. Pengujian layanan Nginx langsung pada host belum dilakukan.
+- **Blocker rilis** Publikasikan biner agent bertanda tangan dari revisi baru ke R2. Host masih harus memiliki virtual host HTTPS khusus `akarvana.com` sambil mempertahankan konfigurasi terpisah `www.akarvana.com`. Tidak ditemukan akses administrasi VPS dalam sesi ini.
 
 ### [2026-12-09 17:06 WIB] — OpenAI Codex (GPT-6)
 
@@ -739,7 +748,7 @@ Seluruh spesifikasi Fase 1 (`01` s.d. `06`) dan Fase 2 (`07` s.d. `10`) telah se
 
 ### 4.6 Remediasi Clickjacking Domain dan Akses SSH
 
-**[IMPLEMENTASI LOKAL TERVERIFIKASI — 15/18 TASK]** `13-domain-clickjacking-remediation` mencakup enrollment SSH terpadu dan toggle Execute sesuai paket serta izin lokal. Tugas 4.2, 4.3 dan 5.3 menunggu staging Linux dan klien nyata. Rilis ini memerlukan migrasi 19 serta installer dan biner baru di R2.
+**[IMPLEMENTASI LOKAL TERVERIFIKASI — 16/19 TASK]** `13-domain-clickjacking-remediation` mencakup enrollment SSH terpadu dan toggle Execute sesuai paket serta izin lokal. Tugas 4.2, 4.3 dan 5.3 menunggu staging Linux dan klien nyata. Migrasi 19 diperlukan pada rilis enrollment SSH; perbaikan Certbot hanya membutuhkan artefak agent baru di R2 dan pembaruan versi rilis di Control Plane.
 
 ## 5. Struktur Direktori Standar Backend Rust (Gaya Laravel)
 

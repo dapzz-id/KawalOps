@@ -14,10 +14,11 @@ use crate::safe_fs_reader::{denied, SafeFsReader};
 
 use super::{managed_path, valid_hostname, Framing, LocalTarget, MANAGED_DIRECTORY};
 
-use super::topology::{parse, safe_vhost, tokenize, Directive};
+use super::topology::{certbot_tls_options_only, parse, safe_vhost, tokenize, Directive};
 
 const NGINX_ROOT: &str = "/etc/nginx";
 const CONFIG: &str = "/etc/nginx/nginx.conf";
+const CERTBOT_TLS_OPTIONS: &str = "/etc/letsencrypt/options-ssl-nginx.conf";
 const HOSTS: &str = "/etc/kawalops-agent/nginx-hosts.conf";
 const EMPTY_SNIPPET: &[u8] = b"# KawalOps managed clickjacking defense\n";
 
@@ -55,13 +56,26 @@ impl ConfigReader<'_> {
         }
         self.files += 1;
         let canonical = file.canonicalize().map_err(|_| ())?;
+        let certbot_options = file == Path::new(CERTBOT_TLS_OPTIONS);
         if !self.visiting.insert(canonical.clone()) {
             return Err(());
         }
-        self.sources.insert(canonical.clone());
-        let current =
-            SafeFsReader::read_remediation_input(file, nginx_config_path, self.left, true)
-                .map_err(|_| ())?;
+        if !certbot_options {
+            self.sources.insert(canonical.clone());
+        }
+        let current = SafeFsReader::read_remediation_input(
+            file,
+            |candidate| {
+                if certbot_options {
+                    candidate == Path::new(CERTBOT_TLS_OPTIONS)
+                } else {
+                    nginx_config_path(candidate)
+                }
+            },
+            self.left,
+            true,
+        )
+        .map_err(|_| ())?;
         let bytes = self
             .prospective_file
             .filter(|(path, _)| *path == canonical.as_path())
@@ -73,7 +87,15 @@ impl ConfigReader<'_> {
         self.digest.update((bytes.len() as u64).to_be_bytes());
         self.digest.update(bytes);
         let tokens = tokenize(std::str::from_utf8(bytes).map_err(|_| ())?)?;
-        let result = self.expand(parse(&mut tokens.into_iter(), 0)?, depth)?;
+        let nodes = parse(&mut tokens.into_iter(), 0)?;
+        let result = if certbot_options {
+            if !certbot_tls_options_only(&nodes) {
+                return Err(());
+            }
+            nodes
+        } else {
+            self.expand(nodes, depth)?
+        };
         self.visiting.remove(&canonical);
         Ok(result)
     }
@@ -116,6 +138,9 @@ fn nginx_config_path(path: &Path) -> bool {
 }
 
 fn include_paths(pattern: &Path) -> Result<Vec<PathBuf>, ()> {
+    if pattern == Path::new(CERTBOT_TLS_OPTIONS) {
+        return Ok(vec![pattern.to_path_buf()]);
+    }
     let path = Path::new(NGINX_ROOT).join(pattern);
     if !nginx_config_path(&path) {
         return Err(());

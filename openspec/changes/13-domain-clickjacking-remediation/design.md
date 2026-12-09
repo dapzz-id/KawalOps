@@ -37,6 +37,7 @@
 - Dashboard hanya menerima pilihan ID aset Domain HTTPS terverifikasi di tenant yang sama. Backend mengonversinya ke hostname dan port, lalu menyertakannya pada perintah yang operator jalankan sendiri di host target.
 - Agent yang diunduh dan sudah diverifikasi menyediakan subperintah lokal untuk menyiapkan origin. Gunakan parser topologi yang sama dengan heartbeat, validasi ulang rencana setelah konfirmasi TTY, simpankan perubahan secara atomik, dan pulihkan konfigurasi jika uji atau reload gagal. Slot konfigurasi berasal dari konfigurasi Nginx aktif dan hanya menerima virtual host khusus hostname tersebut.
 - Jalur update menghasilkan URL rilis tanpa token enrollment baru, memeriksa identitas agent dan tenant di host, lalu mengganti biner bertanda tangan tanpa menulis ulang unit, mode, atau kredensial mTLS. Kegagalan setup Nginx dilaporkan terpisah dari hasil instalasi.
+- Pemeriksaan topologi boleh membaca include standar Certbot pada path tetap `/etc/letsencrypt/options-ssl-nginx.conf` jika file dimiliki root, memenuhi izin file yang aman dan hanya memuat directive TLS standar. File ini tidak menjadi kandidat perubahan dan tidak dapat menarik include lain. Path eksternal lain tetap ditolak.
 
 ## Enrollment SSH dan Gerbang Execute
 

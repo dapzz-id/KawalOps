@@ -14,6 +14,22 @@ impl Directive {
     }
 }
 
+pub(super) fn certbot_tls_options_only(nodes: &[Directive]) -> bool {
+    nodes.iter().all(|node| {
+        node.children.is_none()
+            && node.words.len() >= 2
+            && matches!(
+                node.words[0].as_str(),
+                "ssl_session_cache"
+                    | "ssl_session_timeout"
+                    | "ssl_session_tickets"
+                    | "ssl_protocols"
+                    | "ssl_prefer_server_ciphers"
+                    | "ssl_ciphers"
+            )
+    })
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Token {
     Word(String),
@@ -242,6 +258,28 @@ pub(super) fn managed_include_offsets<'a>(
 mod tests {
     use super::*;
     const INCLUDE: &str = "/etc/nginx/kawalops-managed/one.test.conf";
+
+    #[test]
+    fn certbot_options_cannot_expand_includes_or_change_header_topology() {
+        let validate = |configuration: &str| {
+            let tokens = tokenize(configuration).unwrap();
+            certbot_tls_options_only(&parse(&mut tokens.into_iter(), 0).unwrap())
+        };
+        assert!(validate(concat!(
+            "ssl_session_cache shared:TestSSL:2m;\n",
+            "ssl_session_timeout 20m;\n",
+            "ssl_session_tickets off;\n",
+            "ssl_protocols TLSv1.2 TLSv1.3;\n",
+            "ssl_prefer_server_ciphers on;\n",
+            "ssl_ciphers 'ECDHE-RSA-AES128-GCM-SHA256';\n",
+        )));
+        assert!(!validate("include /etc/nginx/unrelated.conf;"));
+        assert!(!validate(
+            "ssl_certificate_key /etc/letsencrypt/live/example/privkey.pem;"
+        ));
+        assert!(!validate("add_header X-Frame-Options DENY;"));
+        assert!(!validate("location / { ssl_session_tickets off; }"));
+    }
 
     #[test]
     fn finds_exact_server_name_lines_without_selecting_aliases_or_comments() {

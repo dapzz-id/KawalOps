@@ -35,3 +35,4 @@
 - [x] 6.1 Tambahkan enrollment passphrase dan MFA, verifier Argon2id terikat token, serta pembentukan profil dari fingerprint host publik yang dilaporkan mTLS.
 - [x] 6.2 Tambahkan persetujuan lokal pada installer dan gerbang Execute per server di backend serta dashboard. Cegah persetujuan dan dispatch pada paket tidak layak, mode lokal readonly, downgrade atau gerbang yang ditutup.
 - [x] 6.3 Verifikasi endpoint, RLS, MFA, observasi fingerprint, kontrol paket dan job pending, build frontend serta pemeriksaan agent. Perbarui runbook dan catat uji Linux yang masih terbuka.
+- [x] 6.4 Verifikasi agent dapat memeriksa include TLS standar Certbot tanpa menambah target tulis atau menerima include eksternal lain.
