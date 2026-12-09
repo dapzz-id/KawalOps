@@ -161,6 +161,26 @@ pub struct FileSecurityMetadata {
 }
 
 impl SafeFsReader {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn read_remediation_input(
+        path: &Path,
+        allowed: impl Fn(&Path) -> bool,
+        limit: usize,
+        root_owned: bool,
+    ) -> io::Result<Vec<u8>> {
+        use std::os::unix::fs::MetadataExt;
+        let file = Self::open(path, allowed)?;
+        let meta = file.metadata()?;
+        if (root_owned && meta.uid() != 0) || meta.mode() & 0o022 != 0 || meta.len() > limit as u64 {
+            return Err(violation());
+        }
+        let mut bytes = Vec::new();
+        file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > limit {
+            return Err(violation());
+        }
+        Ok(bytes)
+    }
     /// Only fixed collection inputs are eligible. Application files and customer data
     /// are outside this set regardless of their names or extensions.
     #[cfg(target_os = "linux")]

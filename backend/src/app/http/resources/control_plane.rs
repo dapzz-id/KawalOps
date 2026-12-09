@@ -32,6 +32,11 @@ impl ApiError {
         "mfa_required",
         Cow::Borrowed("Complete MFA before continuing"),
     );
+    pub const STEP_UP_FAILED: Self = Self(
+        StatusCode::FORBIDDEN,
+        "step_up_failed",
+        Cow::Borrowed("Verification failed. Check the credentials and use a fresh MFA code."),
+    );
     pub const NOT_FOUND: Self = Self(
         StatusCode::NOT_FOUND,
         "not_found",

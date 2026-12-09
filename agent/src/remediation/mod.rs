@@ -1,5 +1,6 @@
 pub mod playbooks;
 pub mod snapshot;
+pub mod nginx_clickjacking;
 
 use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
@@ -221,9 +222,21 @@ mod tests {
         fail_next_sshd_test: bool,
         fail_next_nginx_reload: bool,
         ssh_ports: Vec<u16>,
+        local_nginx_version: Option<String>,
+        origin_probes: std::collections::VecDeque<std::collections::BTreeMap<String, Vec<String>>>,
     }
 
     impl HostOps for MockHostOps {
+        fn nginx_target(&self, hostname: &str) -> Result<nginx_clickjacking::LocalTarget, String> {
+            assert_eq!(hostname, "example.test");
+            self.local_nginx_version.clone().map(|fingerprint| nginx_clickjacking::LocalTarget { fingerprint, port: 443 })
+                .ok_or_else(|| "missing authorization".into())
+        }
+
+        fn nginx_https_headers(&mut self, hostname: &str, port: u16) -> Result<std::collections::BTreeMap<String, Vec<String>>, String> {
+            assert_eq!((hostname, port), ("example.test", 443));
+            self.origin_probes.pop_front().ok_or_else(|| "no probe fixture".into())
+        }
         fn run_command(&mut self, bin: &str, args: &[&str]) -> Result<CommandOutput, String> {
             assert_ne!(bin, "sh", "shell interpreter MUST never be invoked");
             assert_ne!(bin, "bash", "shell interpreter MUST never be invoked");
@@ -283,6 +296,45 @@ mod tests {
                 self.ssh_ports.clone()
             }
         }
+    }
+
+    #[test]
+    fn domain_playbook_preserves_existing_csp_and_rolls_back_failed_origin_check() {
+        use std::collections::BTreeMap;
+        use nginx_clickjacking::{managed_path, ClickjackingParams, Framing};
+        let initial = b"# KawalOps managed clickjacking defense\n".to_vec();
+        let path = managed_path("example.test");
+        let version = "a".repeat(64);
+        let params = ClickjackingParams {
+            binding_id: Uuid::nil(), finding_id: Uuid::nil(),
+            hostname: "example.test".into(), config_fingerprint: version.clone(), framing: Framing::Deny,
+        };
+        let before = BTreeMap::from([("content-security-policy".into(), vec!["default-src 'self'".into()])]);
+        let after = BTreeMap::from([
+            ("content-security-policy".into(), vec!["default-src 'self'".into(), "frame-ancestors 'none'".into()]),
+            ("x-frame-options".into(), vec!["DENY".into()]),
+        ]);
+        let mut applied = MockHostOps {
+            local_nginx_version: Some(version.clone()),
+            origin_probes: [before.clone(), after].into(),
+            ..Default::default()
+        };
+        applied.files.insert(path.clone(), initial.clone());
+        let result = nginx_clickjacking::execute(&params, &mut applied);
+        assert_eq!(result.status, "completed");
+        assert!(String::from_utf8_lossy(&applied.files[&path]).contains("frame-ancestors 'none'"));
+        let mut failed = MockHostOps {
+            local_nginx_version: Some(version),
+            origin_probes: [before.clone(), BTreeMap::new(), before].into(),
+            ..Default::default()
+        };
+        failed.files.insert(path.clone(), initial.clone());
+        let result = nginx_clickjacking::execute(&params, &mut failed);
+        assert_eq!(result.status, "rolled_back");
+        assert_eq!(failed.files[&path], initial);
+        let mut stale = MockHostOps::default();
+        assert_eq!(nginx_clickjacking::execute(&params, &mut stale).status, "rejected");
+        assert!(stale.executed_commands.is_empty());
     }
 
     fn sign_fixture(

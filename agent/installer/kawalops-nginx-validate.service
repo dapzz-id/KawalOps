@@ -1,0 +1,10 @@
+[Unit]
+Description=Validate the default Nginx configuration for KawalOps
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/nginx -t -c /etc/nginx/nginx.conf
+TimeoutStartSec=15s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true

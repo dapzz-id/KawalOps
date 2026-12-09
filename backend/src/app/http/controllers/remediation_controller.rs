@@ -13,14 +13,13 @@ use uuid::Uuid;
 use crate::{
     app::{
         http::{
-            controllers::auth_controller::audit,
+            controllers::auth_controller::{audit, consume_fresh_totp},
             middleware::auth_jwt::AuthJwt,
             requests::remediation_request::{CreateRemediationRequest, RemediationFilter},
             resources::control_plane::{success, ApiError, ApiResult},
         },
         services::{
-            mfa_service::MfaService,
-            remediation_catalog_service::{encode_hex, RemediationCatalogService},
+            remediation_catalog_service::{encode_hex, PlaybookSpec, RemediationCatalogService},
             subscription_quota_guard::SubscriptionQuotaGuard,
         },
     },
@@ -32,6 +31,8 @@ struct AgentTargetRow {
     asset_id: Uuid,
     remediation_mode: String,
     revoked_at: Option<chrono::DateTime<Utc>>,
+    active: bool,
+    remediation_key_fingerprint: Option<String>,
 }
 
 pub async fn create(
@@ -48,7 +49,6 @@ pub async fn create(
 
     let tenant_id = session.claims.active_tenant_id;
     let actor = session.claims.sub;
-    let mfa = state.mfa.as_ref().ok_or(ApiError::UNAVAILABLE)?;
     let signer = state
         .remediation_signer
         .as_ref()
@@ -79,7 +79,9 @@ pub async fn create(
 
     // 2. Verify target server agent exists, is active, and opted-in locally to `--mode=remediate-allowlisted`
     let agent: AgentTargetRow = sqlx::query_as(
-        "SELECT sa.asset_id, sa.remediation_mode, sa.revoked_at
+        "SELECT sa.asset_id, sa.remediation_mode, sa.revoked_at, sa.remediation_key_fingerprint,
+                COALESCE(a.status = 'active' AND
+                sa.last_heartbeat_at > now() - sa.heartbeat_interval_seconds * interval '3 seconds', false) AS active
          FROM server_agents sa
          JOIN assets a ON (a.tenant_id, a.id) = (sa.tenant_id, sa.asset_id)
          WHERE sa.id = $1 AND a.status IS DISTINCT FROM 'revoked'
@@ -113,7 +115,26 @@ pub async fn create(
         ));
     }
 
-    if let Some(fid) = input.finding_id {
+    if let PlaybookSpec::NginxClickjacking(params) = &spec {
+        if !agent.active || agent.remediation_key_fingerprint.as_deref() != Some(signer.public_key_fingerprint().as_str()) {
+            return Err(ApiError::conflict("Agent heartbeat or remediation public key is not ready"));
+        }
+        if input.finding_id != Some(params.finding_id) {
+            return Err(ApiError::invalid("Domain remediation requires the approved finding"));
+        }
+        let request_id = input.request_id.ok_or_else(|| ApiError::invalid("request_id is required"))?;
+        super::domain_remediation_controller::validate_target(&mut session, input.agent_id, params).await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 131))")
+            .bind(format!("{tenant_id}:{request_id}")).execute(&mut *session.tx).await?;
+        if let Some((owner, target, previous_params, job)) = sqlx::query_as::<_, (Uuid, Uuid, Value, Value)>(
+            "SELECT j.approved_by_user_id, j.agent_id, j.params_json, to_jsonb(j) FROM remediation_jobs j WHERE j.request_id = $1",
+        ).bind(request_id).fetch_optional(&mut *session.tx).await? {
+            if owner != actor || target != input.agent_id || previous_params != spec.canonical_params_value() {
+                return Err(ApiError::conflict("request_id was already used"));
+            }
+            return success(job);
+        }
+    } else if let Some(fid) = input.finding_id {
         let valid_finding: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM findings WHERE id = $1 AND asset_id = $2)",
         )
@@ -147,30 +168,7 @@ pub async fn create(
     }
 
     // 4. Enforce fresh HITL TOTP MFA check before consuming quota or signing command
-    let factor: Option<(Vec<u8>, bool, Option<i64>)> = sqlx::query_as(
-        "SELECT secret_encrypted, enabled_at IS NOT NULL, last_used_step
-         FROM mfa_factors
-         WHERE user_id = $1
-         FOR UPDATE",
-    )
-    .bind(actor)
-    .fetch_optional(&mut *session.tx)
-    .await?;
-
-    let (secret_enc, mfa_enabled, prev_step) = factor.ok_or(ApiError::MFA_REQUIRED)?;
-    if !mfa_enabled {
-        return Err(ApiError::MFA_REQUIRED);
-    }
-    let mfa_ctx = format!("totp:{actor}");
-    let secret = mfa
-        .decrypt(&secret_enc, mfa_ctx.as_bytes())
-        .map_err(|_| ApiError::UNAVAILABLE)?;
-    let Some(verified_step) = MfaService::verify_totp(
-        &secret,
-        input.mfa_code.trim(),
-        Utc::now().timestamp() as u64,
-        prev_step.map(|s| s as u64),
-    ) else {
+    if !consume_fresh_totp(&state, &mut session, &input.mfa_code).await? {
         audit(
             &mut session.tx,
             tenant_id,
@@ -182,13 +180,7 @@ pub async fn create(
         .await?;
         session.tx.commit().await?;
         return Err(ApiError::UNAUTHORIZED);
-    };
-
-    sqlx::query("UPDATE mfa_factors SET last_used_step = $2 WHERE user_id = $1")
-        .bind(actor)
-        .bind(verified_step as i64)
-        .execute(&mut *session.tx)
-        .await?;
+    }
 
     SubscriptionQuotaGuard::consume_remediation_quota(&mut session.tx, tenant_id).await?;
 
@@ -213,8 +205,8 @@ pub async fn create(
 
     let job_row: Value = sqlx::query_scalar(
         "INSERT INTO remediation_jobs
-            (tenant_id, id, asset_id, finding_id, agent_id, playbook_id, params_json, nonce, signature_ed25519, expires_at, approved_by_user_id, status)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'pending')
+            (tenant_id, id, asset_id, finding_id, agent_id, playbook_id, params_json, nonce, signature_ed25519, expires_at, approved_by_user_id, request_id, status)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'pending')
          RETURNING to_jsonb(remediation_jobs.*)",
     )
     .bind(tenant_id)
@@ -228,6 +220,7 @@ pub async fn create(
     .bind(&signature_ed25519)
     .bind(expires_at)
     .bind(actor)
+    .bind(matches!(spec, PlaybookSpec::NginxClickjacking(_)).then_some(input.request_id).flatten())
     .fetch_one(&mut *session.tx)
     .await?;
 

@@ -8,6 +8,7 @@ import { AuthProvider, useAuth } from '../context/AuthContext';
 import { ToastProvider } from '../context/ToastContext';
 import { AuthPage } from '../pages/AuthPage';
 import { AgentOnboardingModal } from '../components/AgentOnboardingModal';
+import { ServerSshPanel } from '../components/ServerSshPanel';
 import { FindingsPage } from '../pages/FindingsPage';
 import { BillingPage } from '../pages/BillingPage';
 import { AppLayout } from '../components/AppLayout';
@@ -1284,6 +1285,41 @@ describe('KawalOps Web SPA UX & Security Guardrails', () => {
     await waitFor(() => {
       expect(writeText).toHaveBeenCalledWith(longCommand);
     });
+  });
+
+  it('keeps SSH connection details gated and exposes the direct client and strict fallback after verification', async () => {
+    const fingerprint = 'SHA256:fixtureForAnAlreadyTrustedHostKey';
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const url = extractUrl(input);
+      if (url.endsWith('/api/v1/auth/me')) return Promise.resolve(jsonResponse(envelope(createMe())));
+      if (url.endsWith('/ssh')) return Promise.resolve(jsonResponse(envelope({ configured: true, active: true, passphrase_set: true })));
+      if (url.endsWith('/ssh/open') && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body));
+        if (body.passphrase !== 'correct fixture passphrase') {
+          return Promise.resolve(jsonResponse({ success: false, error: { code: 'step_up_failed', message: 'Verification failed' } }, 403));
+        }
+        return Promise.resolve(jsonResponse(envelope({ host: '10.0.20.10', username: 'ops', port: 22, host_key_fingerprint: fingerprint })));
+      }
+      return Promise.resolve(jsonResponse(envelope({})));
+    });
+    renderWithProviders(<ServerSshPanel assetId="server-test" />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Verifikasi akses SSH' }));
+    expect(screen.queryByRole('link', { name: 'Buka di klien SSH' })).not.toBeInTheDocument();
+    const authorize = (passphrase: string) => {
+      fireEvent.change(screen.getByLabelText('Passphrase panel'), { target: { value: passphrase } });
+      fireEvent.change(screen.getByLabelText('Kode MFA baru'), { target: { value: '123456' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Buka profil koneksi' }));
+    };
+    authorize('incorrect fixture passphrase');
+    expect(await screen.findByRole('alert')).toHaveTextContent('Verification failed');
+    expect(screen.queryByText(fingerprint)).not.toBeInTheDocument();
+    authorize('correct fixture passphrase');
+    expect(await screen.findByRole('link', { name: 'Buka di klien SSH' })).toHaveAttribute('href', 'ssh://ops@10.0.20.10:22');
+    expect(screen.getByText(fingerprint)).toBeInTheDocument();
+    expect(screen.getByLabelText('Perintah untuk klien lokal')).toHaveValue('ssh -o StrictHostKeyChecking=yes -p 22 ops@10.0.20.10');
+    expect(fetchMock.mock.calls.filter(([input]) => extractUrl(input).endsWith('/ssh/open'))).toHaveLength(2);
+    fireEvent.click(screen.getByRole('button', { name: 'Tutup profil' }));
+    expect(screen.queryByText(fingerprint)).not.toBeInTheDocument();
   });
 
   it('shows QueryErrorState on FindingsPage error and logs out cleanly on non-MFA HTTP 401', async () => {

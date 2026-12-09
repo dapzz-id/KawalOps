@@ -3,6 +3,8 @@ import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { Check, Copy, Loader2, ShieldAlert, Terminal, X } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { useToast } from '../context/ToastContext';
+import { useAuth } from '../context/AuthContext';
+import { ServerSshPanel } from './ServerSshPanel';
 import type { AgentEnrollmentResponse, AssetRecord } from '../types/api';
 
 export function AgentOnboardingModal({
@@ -13,6 +15,7 @@ export function AgentOnboardingModal({
   onClose: () => void;
 }) {
   const { pushToast } = useToast();
+  const { hasPermission } = useAuth();
   const queryClient = useQueryClient();
   const [enrollment, setEnrollment] = useState<AgentEnrollmentResponse | null>(null);
   const [copied, setCopied] = useState(false);
@@ -93,6 +96,8 @@ export function AgentOnboardingModal({
             </p>
           </div>
 
+          {hasPermission('agent.revoke') && <ServerSshPanel key={asset.id} assetId={asset.id} enrollment />}
+
           {!enrollment ? (
             <div className="flex flex-col items-start gap-3 rounded border border-line bg-elevated p-4">
               <p className="leading-relaxed text-muted">
@@ -162,6 +167,11 @@ export function AgentOnboardingModal({
                   {enrollment.install.one_line_command}
                 </pre>
               </div>
+              {enrollment.install.remediation_key_fingerprint && (
+                <p className="break-all text-muted">
+                  Fingerprint public key remediasi <span className="font-mono text-ink">{enrollment.install.remediation_key_fingerprint}</span>
+                </p>
+              )}
 
               <div className="flex items-start gap-2 rounded border border-amber-500/30 bg-amber-500/10 p-2.5 text-[11px] text-amber-300">
                 <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />

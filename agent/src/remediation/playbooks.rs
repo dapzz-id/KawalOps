@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::remediation::snapshot::{capture_snapshot, restore_snapshot, HostOps};
+use super::nginx_clickjacking::{self, ClickjackingParams};
 
 pub const SSHD_HARDEN_PATH: &str = "/etc/ssh/sshd_config.d/99-kawalops.conf";
 pub const NGINX_HEADERS_PATH: &str = "/etc/nginx/conf.d/kawalops-security-headers.conf";
@@ -52,6 +53,7 @@ pub enum PlaybookSpec {
     PkgUpgrade(PkgUpgradeParams),
     SshHarden(SshHardenParams),
     NginxHeaders(NginxHeadersParams),
+    NginxClickjacking(ClickjackingParams),
     FirewallRule(FirewallRuleParams),
     ServiceRestart(ServiceRestartParams),
 }
@@ -61,7 +63,7 @@ impl PlaybookSpec {
         match self {
             Self::PkgUpgrade(_) => "pkg.upgrade",
             Self::SshHarden(_) => "ssh.harden",
-            Self::NginxHeaders(_) => "nginx.headers",
+            Self::NginxHeaders(_) | Self::NginxClickjacking(_) => "nginx.headers",
             Self::FirewallRule(_) => "firewall.rule",
             Self::ServiceRestart(_) => "service.restart",
         }
@@ -72,6 +74,7 @@ impl PlaybookSpec {
             Self::PkgUpgrade(p) => serde_json::to_string(p).expect("serializable"),
             Self::SshHarden(p) => serde_json::to_string(p).expect("serializable"),
             Self::NginxHeaders(p) => serde_json::to_string(p).expect("serializable"),
+            Self::NginxClickjacking(p) => serde_json::to_string(&serde_json::to_value(p).expect("serializable")).expect("serializable"),
             Self::FirewallRule(p) => serde_json::to_string(p).expect("serializable"),
             Self::ServiceRestart(p) => serde_json::to_string(p).expect("serializable"),
         }
@@ -121,6 +124,15 @@ pub fn parse_and_validate_playbook(playbook_id: &str, params: &Value) -> Result<
             Ok(PlaybookSpec::SshHarden(parsed))
         }
         "nginx.headers" => {
+            if params.get("binding_id").is_some() {
+                let parsed: ClickjackingParams = serde_json::from_value(params.clone())
+                    .map_err(|_| "invalid clickjacking parameters".to_string())?;
+                if !nginx_clickjacking::valid_hostname(&parsed.hostname)
+                    || !nginx_clickjacking::valid_fingerprint(&parsed.config_fingerprint) {
+                    return Err("invalid clickjacking target".into());
+                }
+                return Ok(PlaybookSpec::NginxClickjacking(parsed));
+            }
             let mut parsed: NginxHeadersParams = serde_json::from_value(params.clone())
                 .map_err(|e| format!("invalid nginx.headers params: {e}"))?;
             parsed.x_frame_options = parsed.x_frame_options.trim().to_ascii_uppercase();
@@ -184,6 +196,7 @@ pub fn execute_playbook_with_rollback(
     match spec {
         PlaybookSpec::SshHarden(p) => execute_ssh_harden(p, host),
         PlaybookSpec::NginxHeaders(p) => execute_nginx_headers(p, host),
+        PlaybookSpec::NginxClickjacking(p) => nginx_clickjacking::execute(p, host),
         PlaybookSpec::FirewallRule(p) => execute_firewall_rule(p, host),
         PlaybookSpec::PkgUpgrade(p) => execute_pkg_upgrade(p, host),
         PlaybookSpec::ServiceRestart(p) => execute_service_restart(p, host),

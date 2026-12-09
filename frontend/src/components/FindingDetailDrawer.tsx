@@ -10,6 +10,7 @@ import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { ConfirmActionDialog, SeverityBadge, StatusBadge, useDialogFocus } from './UiPrimitives';
 import { RemediationApprovalModal } from './RemediationApprovalModal';
+import { DomainRemediationPanel } from './DomainRemediationPanel';
 import type {
   AssetTelemetryResponse,
   CopilotResult,
@@ -101,9 +102,10 @@ export function FindingDetailDrawer({
   });
 
   const assetId = activeFinding?.asset_id;
+  const domainClickjacking = activeFinding?.fingerprint.startsWith('ext:http:missing-xfo:') === true;
   const telemetryQuery = useQuery({
     queryKey: ['asset', assetId, 'telemetry'],
-    enabled: Boolean(assetId),
+    enabled: Boolean(assetId) && !domainClickjacking,
     retry: false,
     queryFn: async () => {
       try {
@@ -434,6 +436,9 @@ export function FindingDetailDrawer({
           </section>
 
           {/* Safe 1-Click Allowlisted Agent Remediation (Local Opt-In Only + Pessimistic MFA) */}
+          {domainClickjacking ? (
+            hasPermission('remediation.read') && <DomainRemediationPanel key={activeFinding.id} findingId={activeFinding.id} />
+          ) : (
           <section className="rounded-lg border border-line bg-elevated p-4">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line pb-3">
               <div className="flex items-center gap-2">
@@ -518,10 +523,11 @@ export function FindingDetailDrawer({
               )}
             </div>
           </section>
+          )}
         </div>
       </div>
 
-      {hostAgent && (
+      {hostAgent && !domainClickjacking && (
         <RemediationApprovalModal
           open={remediationOpen}
           agentId={hostAgent.id}

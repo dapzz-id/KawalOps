@@ -1,4 +1,6 @@
-use std::path::{Path, PathBuf};
+use std::{collections::BTreeMap, path::{Path, PathBuf}};
+
+use super::nginx_clickjacking::LocalTarget;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandOutput {
@@ -24,6 +26,21 @@ pub trait HostOps: Send + Sync {
     fn write_file_atomic(&mut self, path: &Path, content: &[u8]) -> Result<(), String>;
     fn remove_file_if_exists(&mut self, path: &Path) -> Result<(), String>;
     fn detect_ssh_ports(&self) -> Vec<u16>;
+    fn nginx_target(&self, _hostname: &str) -> Result<LocalTarget, String> {
+        Err("no local Nginx target".into())
+    }
+    fn lock_nginx_config(&self) -> Result<Option<std::fs::File>, String> {
+        Ok(None)
+    }
+    fn nginx_https_headers(&mut self, _hostname: &str, _port: u16) -> Result<BTreeMap<String, Vec<String>>, String> {
+        Err("cannot probe Nginx target".into())
+    }
+    fn nginx_validate(&mut self) -> bool {
+        self.run_command("systemctl", &["start", "kawalops-nginx-validate.service"]).is_ok_and(|out| out.success)
+    }
+    fn nginx_reload(&mut self) -> bool {
+        self.run_command("systemctl", &["reload", "nginx.service"]).is_ok_and(|out| out.success)
+    }
 }
 
 pub fn capture_snapshot(host: &dyn HostOps, path: &Path) -> Result<FileSnapshot, String> {
@@ -57,6 +74,27 @@ pub struct SystemHostOps;
 
 #[cfg(target_os = "linux")]
 impl HostOps for SystemHostOps {
+    fn lock_nginx_config(&self) -> Result<Option<std::fs::File>, String> {
+        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+        let file = std::fs::OpenOptions::new().write(true).create(true).mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open("/var/lib/kawalops-agent/.nginx-remediation.lock")
+            .map_err(|_| "Cannot open Nginx remediation lock".to_string())?;
+        // The descriptor remains open until the playbook returns.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err("Nginx remediation lock is held".into());
+        }
+        Ok(Some(file))
+    }
+    fn nginx_target(&self, hostname: &str) -> Result<LocalTarget, String> {
+        super::nginx_clickjacking::local::targets().remove(hostname)
+            .ok_or_else(|| "Nginx local binding is unavailable".into())
+    }
+
+    fn nginx_https_headers(&mut self, hostname: &str, port: u16) -> Result<BTreeMap<String, Vec<String>>, String> {
+        super::nginx_clickjacking::local::probe(hostname, port)
+    }
+
     fn run_command(&mut self, bin: &str, args: &[&str]) -> Result<CommandOutput, String> {
         // Reject any binary outside the hardcoded OS binary set
         if !matches!(
@@ -84,6 +122,9 @@ impl HostOps for SystemHostOps {
     }
 
     fn read_file_bytes(&self, path: &Path) -> Result<Option<Vec<u8>>, String> {
+        if path.parent() == Some(Path::new(super::nginx_clickjacking::MANAGED_DIRECTORY)) {
+            return super::nginx_clickjacking::local::read_snippet(path).map(Some);
+        }
         if crate::safe_fs_reader::denied(path) {
             return Err("Blocked by hardcoded file deny-list".to_string());
         }
@@ -95,6 +136,9 @@ impl HostOps for SystemHostOps {
     }
 
     fn write_file_atomic(&mut self, path: &Path, content: &[u8]) -> Result<(), String> {
+        if path.parent() == Some(Path::new(super::nginx_clickjacking::MANAGED_DIRECTORY)) {
+            return super::nginx_clickjacking::local::write_snippet(path, content);
+        }
         if crate::safe_fs_reader::denied(path) {
             return Err("Blocked write by hardcoded file deny-list".to_string());
         }

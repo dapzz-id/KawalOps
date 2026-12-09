@@ -21,6 +21,7 @@ use crate::{
         },
         services::{
             agent_mtls_service as mtls,
+            remediation_catalog_service::valid_fingerprint,
             subscription_quota_guard::SubscriptionQuotaGuard,
         },
     },
@@ -34,6 +35,11 @@ pub async fn issue_token(
 ) -> ApiResult<Value> {
     session.require("agent.enroll")?;
     ensure_writable(&mut session).await?;
+    let signer = state.remediation_signer.as_ref().ok_or_else(|| {
+        ApiError::conflict("Agent enrollment requires the remediation signing key on the control plane")
+    })?;
+    let remediation_public_key = signer.public_key_hex();
+    let remediation_key_fingerprint = signer.public_key_fingerprint();
     let token = mtls::issue_enrollment_token(&mut session.tx, asset)
         .await?
         .ok_or(ApiError::NOT_FOUND)?;
@@ -98,7 +104,7 @@ pub async fn issue_token(
         .unwrap_or_default();
 
     let one_line_command = format!(
-        "curl -fsSL '{installer_url}' | sudo KAWALOPS_ORIGIN='{origin}' KAWALOPS_TENANT_ID='{tenant}' KAWALOPS_ENROLLMENT_TOKEN='{token}' KAWALOPS_X86_64_BINARY_URL='{}' KAWALOPS_X86_64_SHA256_URL='{}' KAWALOPS_X86_64_SIG_URL='{}' KAWALOPS_AARCH64_BINARY_URL='{}' KAWALOPS_AARCH64_SHA256_URL='{}' KAWALOPS_AARCH64_SIG_URL='{}'{pubkey_env_segment} bash -s -- --mode=readonly",
+        "curl -fsSL '{installer_url}' | sudo KAWALOPS_ORIGIN='{origin}' KAWALOPS_TENANT_ID='{tenant}' KAWALOPS_ENROLLMENT_TOKEN='{token}' KAWALOPS_REMEDIATION_PUBLIC_KEY='{remediation_public_key}' KAWALOPS_REMEDIATION_KEY_FINGERPRINT='{remediation_key_fingerprint}' KAWALOPS_X86_64_BINARY_URL='{}' KAWALOPS_X86_64_SHA256_URL='{}' KAWALOPS_X86_64_SIG_URL='{}' KAWALOPS_AARCH64_BINARY_URL='{}' KAWALOPS_AARCH64_SHA256_URL='{}' KAWALOPS_AARCH64_SIG_URL='{}'{pubkey_env_segment} bash -s -- --mode=readonly",
         x86_64_urls["binary_url"].as_str().unwrap_or(""),
         x86_64_urls["sha256_url"].as_str().unwrap_or(""),
         x86_64_urls["sig_url"].as_str().unwrap_or(""),
@@ -117,6 +123,7 @@ pub async fn issue_token(
             "origin": origin,
             "installer_url": installer_url,
             "ed25519_pubkey_pem": ed25519_pubkey_pem,
+            "remediation_key_fingerprint": remediation_key_fingerprint,
             "arch_urls": {
                 "x86_64": x86_64_urls,
                 "aarch64": aarch64_urls,
@@ -141,6 +148,10 @@ pub async fn revoke(mut session: AuthJwt, Path(asset): Path<Uuid>) -> ApiResult<
         asset,
     )
     .await?;
+    sqlx::query("DELETE FROM server_ssh_profiles WHERE asset_id = $1")
+        .bind(asset)
+        .execute(&mut *session.tx)
+        .await?;
     sqlx::query(
         "UPDATE assets SET status = 'revoked', updated_at = now()
          WHERE id = $1 AND status IN ('active', 'offline')",
@@ -352,6 +363,10 @@ pub struct Heartbeat {
     services_healthy: bool,
     #[serde(default)]
     remediation_mode: Option<String>,
+    #[serde(default)]
+    remediation_key_fingerprint: Option<String>,
+    #[serde(default)]
+    nginx_targets: std::collections::BTreeMap<String, String>,
 }
 
 pub async fn heartbeat(
@@ -368,6 +383,14 @@ pub async fn heartbeat(
         .trim();
     if !matches!(reported_mode, "readonly" | "remediate_allowlisted") {
         return Err(ApiError::invalid("Invalid agent remediation_mode"));
+    }
+    if input.remediation_key_fingerprint.as_deref().is_some_and(|fingerprint| !valid_fingerprint(fingerprint)) {
+        return Err(ApiError::invalid("Invalid remediation key fingerprint"));
+    }
+    if input.nginx_targets.len() > 24 || input.nginx_targets.iter().any(|(host, fingerprint)| {
+        !super::server_ssh_controller::valid_hostname(host) || !valid_fingerprint(fingerprint)
+    }) {
+        return Err(ApiError::invalid("Invalid Nginx target report"));
     }
     if !(30..=60).contains(&input.interval_seconds)
         || [
@@ -388,13 +411,17 @@ pub async fn heartbeat(
         "UPDATE server_agents
          SET last_heartbeat_at = now(),
              heartbeat_interval_seconds = $2,
-             remediation_mode = $3
+             remediation_mode = $3,
+             remediation_key_fingerprint = $4,
+             nginx_targets = $5
          WHERE id = $1
          RETURNING asset_id",
     )
     .bind(agent)
     .bind(input.interval_seconds)
     .bind(reported_mode)
+    .bind(&input.remediation_key_fingerprint)
+    .bind(json!(input.nginx_targets))
     .fetch_one(&mut *tx)
     .await?;
     sqlx::query("UPDATE assets SET status = 'active', updated_at = now() WHERE id = $1 AND status = 'offline'")
@@ -417,6 +444,30 @@ pub async fn heartbeat(
     .bind(agent)
     .execute(&mut *tx)
     .await?;
+
+    let key_matches = state.remediation_signer.as_ref().is_some_and(|signer| {
+        input.remediation_key_fingerprint.as_deref() ==
+            Some(signer.public_key_fingerprint().as_str())
+    });
+    sqlx::query(
+        "UPDATE remediation_jobs j SET status = 'rejected', updated_at = now(),
+             error_message = 'domain_target_no_longer_authorized'
+         WHERE j.agent_id = $1 AND j.status = 'pending' AND j.params_json ? 'binding_id'
+           AND (NOT $2 OR NOT EXISTS (
+             SELECT 1 FROM domain_remediation_targets b
+             JOIN findings f ON (f.tenant_id, f.asset_id) = (b.tenant_id, b.domain_id)
+             JOIN assets d ON (d.tenant_id, d.id) = (b.tenant_id, b.domain_id)
+             JOIN server_agents s ON (s.tenant_id, s.id) = (b.tenant_id, b.agent_id)
+             WHERE b.id::text = j.params_json->>'binding_id' AND b.revoked_at IS NULL
+               AND b.agent_id = j.agent_id AND j.finding_id = f.id
+               AND d.verification_status = 'verified' AND d.status IS DISTINCT FROM 'revoked'
+               AND d.identifier = b.domain_identifier
+               AND f.fingerprint = 'ext:http:missing-xfo:' || b.hostname
+               AND f.status IN ('open', 'in_progress')
+               AND b.config_fingerprint = j.params_json->>'config_fingerprint'
+               AND b.config_fingerprint = s.nginx_targets->>b.hostname))",
+    ).bind(agent).bind(key_matches && reported_mode == "remediate_allowlisted")
+        .execute(&mut *tx).await?;
 
     let mut pending_remediations: Vec<Value> = Vec::new();
     if reported_mode == "remediate_allowlisted" {
@@ -468,6 +519,7 @@ pub async fn heartbeat(
     tx.commit().await?;
     success(json!({
         "accepted": true,
+        "remediation_key_ready": key_matches,
         "server_time_unix": chrono::Utc::now().timestamp(),
         "pending_remediations": pending_remediations,
     }))

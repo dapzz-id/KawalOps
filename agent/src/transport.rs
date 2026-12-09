@@ -18,6 +18,7 @@ use kawalops_agent::{
 use reqwest::{tls::Version, Client, Identity, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
@@ -198,7 +199,10 @@ pub async fn run() -> Result<()> {
     let remediation_pubkey_hex = env::var("KAWALOPS_AGENT_REMEDIATION_PUBKEY")
         .ok()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .filter(|s| s.len() == 64 && s.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let remediation_key_fingerprint = remediation_pubkey_hex
+        .as_ref()
+        .map(|key| format!("{:x}", Sha256::digest(key.to_ascii_lowercase())));
 
     let origin = Url::parse(&env::var("KAWALOPS_AGENT_ORIGIN")?)?;
     if origin.scheme() != "https"
@@ -318,6 +322,11 @@ pub async fn run() -> Result<()> {
                 let mut hb_payload = serde_json::to_value(&metrics)?;
                 if let Some(obj) = hb_payload.as_object_mut() {
                     obj.insert("remediation_mode".to_string(), json!(mode.as_str()));
+                    obj.insert("remediation_key_fingerprint".to_string(), json!(remediation_key_fingerprint));
+                    let targets: std::collections::BTreeMap<_, _> =
+                        kawalops_agent::remediation::nginx_clickjacking::local::targets()
+                            .into_iter().map(|(hostname, target)| (hostname, target.fingerprint)).collect();
+                    obj.insert("nginx_targets".to_string(), json!(targets));
                 }
                 match post::<serde_json::Value>(
                     &transport,
@@ -336,6 +345,14 @@ pub async fn run() -> Result<()> {
                                     .map(|d| d.as_secs() as i64)
                                     .unwrap_or(0)
                             });
+                        if reply.get("remediation_key_ready").and_then(|value| value.as_bool()) == Some(true) {
+                            if let Some(fingerprint) = &remediation_key_fingerprint {
+                                let readiness_path = directory.join("remediation-key-ready.json");
+                                if load::<String>(&readiness_path, 128).ok().flatten().as_ref() != Some(fingerprint) {
+                                    let _ = save(&readiness_path, fingerprint);
+                                }
+                            }
+                        }
 
                         if let Some(jobs) = reply.get("pending_remediations").and_then(|v| v.as_array()) {
                             for raw_job in jobs {

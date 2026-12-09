@@ -118,6 +118,7 @@ export interface AssetTelemetryResponse {
     heartbeat_interval_seconds: number;
     revoked_at: string | null;
     remediation_mode?: 'readonly' | 'remediate_allowlisted';
+    remediation_key_fingerprint?: string | null;
   } | null;
   sbom_package_count: number;
   latest: TelemetryPoint | null;
@@ -133,6 +134,7 @@ export interface AgentEnrollmentResponse {
     version: string;
     origin: string;
     installer_url: string;
+    remediation_key_fingerprint?: string;
     one_line_command: string;
   };
 }

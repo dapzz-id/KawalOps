@@ -32,6 +32,39 @@ fn private_auth_response(data: impl Serialize) -> Result<impl IntoResponse, ApiE
     Ok(([(header::CACHE_CONTROL, "no-store")], success(data)?))
 }
 
+pub(crate) async fn consume_fresh_totp(
+    state: &AppState,
+    session: &mut AuthJwt,
+    code: &str,
+) -> Result<bool, ApiError> {
+    let actor = session.claims.sub;
+    let mfa = state.mfa.as_ref().ok_or(ApiError::UNAVAILABLE)?;
+    let factor: Option<(Vec<u8>, bool, Option<i64>)> = sqlx::query_as(
+        "SELECT secret_encrypted, enabled_at IS NOT NULL, last_used_step
+         FROM mfa_factors WHERE user_id = $1 FOR UPDATE",
+    )
+    .bind(actor)
+    .fetch_optional(&mut *session.tx)
+    .await?;
+    let (encrypted, enabled, previous) = factor.ok_or(ApiError::MFA_REQUIRED)?;
+    if !enabled {
+        return Err(ApiError::MFA_REQUIRED);
+    }
+    let secret = mfa.decrypt(&encrypted, format!("totp:{actor}").as_bytes())
+        .map_err(|_| ApiError::UNAVAILABLE)?;
+    let Some(step) = MfaService::verify_totp(
+        &secret, code.trim(), Utc::now().timestamp() as u64, previous.map(|s| s as u64),
+    ) else {
+        return Ok(false);
+    };
+    sqlx::query("UPDATE mfa_factors SET last_used_step = $2 WHERE user_id = $1")
+        .bind(actor)
+        .bind(step as i64)
+        .execute(&mut *session.tx)
+        .await?;
+    Ok(true)
+}
+
 pub async fn register(
     State(state): State<AppState>,
     Json(input): Json<Register>,

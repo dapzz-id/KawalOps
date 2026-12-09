@@ -8,7 +8,7 @@ use crate::{
         asset_controller, auth_controller, billing_controller, copilot_controller,
         external_scan_controller, finding_controller, health_controller, mobile_device_controller,
         mobile_scan_controller, notification_controller, remediation_controller, report_controller,
-        team_controller,
+        domain_remediation_controller, server_ssh_controller, team_controller,
     },
     bootstrap::app_state::AppState,
 };
@@ -16,6 +16,10 @@ use crate::{
 /// Control Plane REST API routes (`/api/v1/*`).
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route("/api/v1/assets/:id/ssh", get(server_ssh_controller::status).put(server_ssh_controller::configure))
+        .route("/api/v1/assets/:id/ssh/open", post(server_ssh_controller::open))
+        .route("/api/v1/assets/:id/ssh/revoke", post(server_ssh_controller::revoke))
+        .route("/api/v1/findings/:id/domain-remediation", get(domain_remediation_controller::targets).put(domain_remediation_controller::change_binding))
         .route(
             "/api/v1/assets/:id/agent/enrollment-token",
             post(crate::app::http::controllers::agent_controller::issue_token),

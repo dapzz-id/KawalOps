@@ -524,7 +524,10 @@ async fn control_plane_http_enforces_mfa_roles_and_tenant_rls() {
     let pool = connect_lazy_pool(&config.database).unwrap();
     let mut state = AppState::new(config, Some(pool.clone()))
         .unwrap()
-        .with_control_plane(&[2; 32], &[3; 32]);
+        .with_control_plane(&[2; 32], &[3; 32])
+        .with_remediation_signer(
+            kawalops_backend::app::services::remediation_catalog_service::RemediationSigner::from_seed(&[4; 32]).unwrap(),
+        );
     let mailbox = Arc::new(Mailbox::default());
     state.notification = Some(mailbox.clone());
     let auth = state.auth.clone().unwrap();
@@ -698,6 +701,7 @@ async fn control_plane_http_enforces_mfa_roles_and_tenant_rls() {
     assert!(!enroll_resp["data"]["token"].as_str().unwrap().is_empty());
     assert_eq!(enroll_resp["data"]["expires_in_seconds"], 900);
     assert_eq!(enroll_resp["data"]["install"]["mode"], "readonly");
+    assert_eq!(enroll_resp["data"]["install"]["remediation_key_fingerprint"].as_str().unwrap().len(), 64);
     assert!(enroll_resp["data"]["install"]["installer_url"]
         .as_str()
         .unwrap()
@@ -4140,6 +4144,111 @@ async fn remediation_allowlisted_mfa_rbac_quota_mtls_dispatch_and_rollback_audit
     assert_eq!(mfa_rej_cnt, 1);
     assert_eq!(rb_cnt, 1);
     tx_aud.rollback().await.unwrap();
+
+    async fn fresh_code(pool: &sqlx::PgPool, tenant: Uuid, actor: Uuid, secret: &[u8]) -> String {
+        let mut tx = begin_tenant_rls_transaction(pool, tenant).await.unwrap();
+        sqlx::query("UPDATE mfa_factors SET last_used_step = NULL WHERE user_id = $1")
+            .bind(actor).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        totp_for_unix(secret, Utc::now().timestamp() as u64)
+    }
+
+    let tenant = claims.active_tenant_id;
+    let mut tx = begin_tenant_rls_transaction(&pool, tenant).await.unwrap();
+    let domain: Uuid = sqlx::query_scalar(
+        "INSERT INTO assets (tenant_id, name, identifier, asset_type, environment, verification_status)
+         VALUES ($1, 'Remediation test', 'remediation.example.test', 'domain', 'Production', 'verified') RETURNING id",
+    ).bind(tenant).fetch_one(&mut *tx).await.unwrap();
+    let finding: Uuid = sqlx::query_scalar(
+        "INSERT INTO findings (tenant_id, asset_id, title, source_severity, exposure, contextual_risk_score, severity, fingerprint)
+         VALUES ($1, $2, 'External clickjacking', 'low', 'public_exposed', 3, 'low', 'ext:http:missing-xfo:remediation.example.test')
+         RETURNING id",
+    ).bind(tenant).bind(domain).fetch_one(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let version = "b".repeat(64);
+    let heartbeat = json!({
+        "interval_seconds": 30, "cpu_usage_pct": 14.0, "ram_usage_pct": 42.0, "disk_usage_pct": 35.0,
+        "disk_read_bps": 100, "disk_write_bps": 200, "load_avg_1m": 0.25, "services_healthy": true,
+        "remediation_mode": "remediate_allowlisted", "remediation_key_fingerprint": signer.public_key_fingerprint(),
+        "nginx_targets": {"remediation.example.test": version}
+    });
+    let heartbeat_path = hb_path;
+    let (status, hb) = agent_call(&app, &heartbeat_path, &proxy_secret, Some(&client_cert_pem), heartbeat.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{hb}");
+    assert_eq!(hb["data"]["remediation_key_ready"], true);
+    let target_path = format!("/api/v1/findings/{finding}/domain-remediation");
+    let (status, before_bind) = authed(&app, "GET", &target_path, Some(&owner_token), None).await;
+    assert_eq!(status, StatusCode::OK, "{before_bind}");
+    assert_eq!(before_bind["data"]["targets"][0]["agent_id"], agent_id.to_string());
+    assert!(before_bind["data"]["targets"][0]["binding_id"].is_null());
+    let mfa = fresh_code(&pool, tenant, claims.sub, &totp_secret).await;
+    let (status, binding) = authed(&app, "PUT", &target_path, Some(&owner_token),
+        Some(json!({"agent_id": agent_id, "config_fingerprint": version, "mfa_code": mfa}))).await;
+    assert_eq!(status, StatusCode::OK, "{binding}");
+    let (_, preview) = authed(&app, "GET", &target_path, Some(&owner_token), None).await;
+    let binding_id = preview["data"]["targets"][0]["binding_id"].clone();
+    let mfa = fresh_code(&pool, tenant, claims.sub, &totp_secret).await;
+    let approval = json!({
+        "agent_id": agent_id, "finding_id": finding, "playbook_id": "nginx.headers",
+        "request_id": Uuid::new_v4(), "confirm_pessimistic": true, "mfa_code": mfa,
+        "params": {"finding_id": finding, "hostname": "remediation.example.test", "binding_id": binding_id,
+            "config_fingerprint": version, "framing": "DENY"}
+    });
+    let (status, job) = authed(&app, "POST", "/api/v1/remediations", Some(&owner_token), Some(approval.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{job}");
+    let (status, repeated) = authed(&app, "POST", "/api/v1/remediations", Some(&owner_token), Some(approval)).await;
+    assert_eq!(status, StatusCode::OK, "{repeated}");
+    assert_eq!(repeated["data"]["id"], job["data"]["id"]);
+
+    let mut changed = heartbeat.clone();
+    changed["nginx_targets"] = json!({"remediation.example.test": "c".repeat(64)});
+    let (status, stale) = agent_call(&app, &heartbeat_path, &proxy_secret, Some(&client_cert_pem), changed).await;
+    assert_eq!(status, StatusCode::OK, "{stale}");
+    assert_eq!(stale["data"]["pending_remediations"], json!([]));
+    let (_, history) = authed(&app, "GET", &target_path, Some(&owner_token), None).await;
+    assert_eq!(history["data"]["jobs"][0]["status"], "rejected");
+
+    let ssh_path = format!("/api/v1/assets/{server_asset_id}/ssh");
+    let passphrase = "independent SSH panel fixture";
+    let fingerprint = format!("SHA256:{}", "A".repeat(43));
+    let mfa = fresh_code(&pool, tenant, claims.sub, &totp_secret).await;
+    let (status, setup) = authed(&app, "PUT", &ssh_path, Some(&owner_token),
+        Some(json!({"passphrase": passphrase, "mfa_code": mfa,
+            "profile": {"host": "10.0.20.10", "username": "ops", "port": 22, "host_key_fingerprint": fingerprint}}))).await;
+    assert_eq!(status, StatusCode::OK, "{setup}");
+    let mut tx = begin_tenant_rls_transaction(&pool, tenant).await.unwrap();
+    let hash: String = sqlx::query_scalar("SELECT passphrase_hash FROM server_ssh_verifiers WHERE asset_id = $1")
+        .bind(server_asset_id).fetch_one(&mut *tx).await.unwrap();
+    assert!(hash.starts_with("$argon2id$"));
+    assert!(!hash.contains(passphrase));
+    tx.rollback().await.unwrap();
+    let mut other = begin_tenant_rls_transaction(&pool, Uuid::new_v4()).await.unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM server_ssh_profiles WHERE asset_id = $1")
+        .bind(server_asset_id).fetch_one(&mut *other).await.unwrap();
+    assert_eq!(count, 0);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM domain_remediation_targets WHERE domain_id = $1")
+        .bind(domain).fetch_one(&mut *other).await.unwrap();
+    assert_eq!(count, 0);
+    other.rollback().await.unwrap();
+    let open = format!("{ssh_path}/open");
+    let mfa = fresh_code(&pool, tenant, claims.sub, &totp_secret).await;
+    let (status, denied) = authed(&app, "POST", &open, Some(&owner_token),
+        Some(json!({"passphrase": "incorrect test passphrase", "mfa_code": mfa}))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    assert!(denied["data"].is_null());
+    let mfa = fresh_code(&pool, tenant, claims.sub, &totp_secret).await;
+    let (status, connected) = authed(&app, "POST", &open, Some(&owner_token),
+        Some(json!({"passphrase": passphrase, "mfa_code": mfa}))).await;
+    assert_eq!(status, StatusCode::OK, "{connected}");
+    assert_eq!(connected["data"]["host_key_fingerprint"], fingerprint);
+    assert!(!connected.to_string().contains(passphrase));
+    let mfa = fresh_code(&pool, tenant, claims.sub, &totp_secret).await;
+    let (status, revoked) = authed(&app, "POST", &format!("{ssh_path}/revoke"), Some(&owner_token),
+        Some(json!({"mfa_code": mfa}))).await;
+    assert_eq!(status, StatusCode::OK, "{revoked}");
+    let (_, after_revoke) = authed(&app, "GET", &ssh_path, Some(&owner_token), None).await;
+    assert_eq!(after_revoke["data"]["configured"], false);
 }
 
 #[tokio::test]

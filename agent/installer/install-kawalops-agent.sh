@@ -13,12 +13,15 @@ AGENT_BIN="/usr/local/bin/kawalops-agent"
 STATE_DIR="/var/lib/kawalops-agent"
 CONF_DIR="/etc/kawalops-agent"
 ENV_FILE="${CONF_DIR}/agent.env"
+REMEDIATION_KEY_FILE="${CONF_DIR}/remediation-public.env"
 SERVICE_FILE="/etc/systemd/system/kawalops-agent.service"
 
 ORIGIN="${KAWALOPS_ORIGIN:-https://api.kwo.neuracakrawira.asia}"
 TENANT_ID="${KAWALOPS_TENANT_ID:-}"
 ENROLLMENT_TOKEN="${KAWALOPS_ENROLLMENT_TOKEN:-}"
 PUBKEY_PEM="${KAWALOPS_RELEASE_PUBKEY_PEM:-}"
+REMEDIATION_PUBLIC_KEY="${KAWALOPS_REMEDIATION_PUBLIC_KEY:-}"
+REMEDIATION_KEY_FINGERPRINT="${KAWALOPS_REMEDIATION_KEY_FINGERPRINT:-}"
 BINARY_URL="${KAWALOPS_BINARY_URL:-}"
 SHA256_URL="${KAWALOPS_SHA256_URL:-}"
 SIG_URL="${KAWALOPS_SIG_URL:-}"
@@ -50,12 +53,33 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+if [[ ! "${REMEDIATION_PUBLIC_KEY}" =~ ^[a-f0-9]{64}$ || ! "${REMEDIATION_KEY_FINGERPRINT}" =~ ^[a-f0-9]{64}$ ]] ||
+   [ "$(printf '%s' "${REMEDIATION_PUBLIC_KEY}" | sha256sum | awk '{print $1}')" != "${REMEDIATION_KEY_FINGERPRINT}" ]; then
+  echo "[ERROR] Public key remediasi tidak cocok dengan fingerprint dari dashboard." >&2
+  exit 1
+fi
+
+REMEDIATION_KEY_LINE="KAWALOPS_AGENT_REMEDIATION_PUBKEY=${REMEDIATION_PUBLIC_KEY}"
+if [ -f "${ENV_FILE}" ]; then
+  LEGACY_PIN="$(grep '^KAWALOPS_AGENT_REMEDIATION_PUBKEY=' "${ENV_FILE}" || true)"
+  if [ -n "${LEGACY_PIN}" ] && [ "${LEGACY_PIN}" != "${REMEDIATION_KEY_LINE}" ]; then
+    echo "[ERROR] Pin remediasi lama berbeda. Rotasi key secara lokal sebelum melanjutkan." >&2
+    exit 1
+  fi
+fi
+if [ -L "${REMEDIATION_KEY_FILE}" ] ||
+   { [ -e "${REMEDIATION_KEY_FILE}" ] &&
+     { [ ! -f "${REMEDIATION_KEY_FILE}" ] || [ "$(cat "${REMEDIATION_KEY_FILE}")" != "${REMEDIATION_KEY_LINE}" ]; }; }; then
+  echo "[ERROR] Pin remediasi sudah berbeda. Rotasi key secara lokal sebelum melanjutkan." >&2
+  exit 1
+fi
+
 if [ "$(id -u)" -ne 0 ]; then
   echo "[ERROR] Jalankan installer sebagai root (sudo)." >&2
   exit 1
 fi
 
-for cmd in curl sha256sum openssl systemctl install mktemp; do
+for cmd in curl sha256sum openssl systemctl install mktemp runuser; do
   if ! command -v "${cmd}" >/dev/null 2>&1; then
     echo "[ERROR] Utilitas sistem '${cmd}' tidak ditemukan." >&2
     exit 1
@@ -150,6 +174,17 @@ fi
 
 install -d -m 0700 -o "${AGENT_USER}" -g "${AGENT_USER}" "${STATE_DIR}"
 install -d -m 0750 -o root -g "${AGENT_USER}" "${CONF_DIR}"
+if [ ! -e "${REMEDIATION_KEY_FILE}" ]; then
+  KEY_TMP="$(mktemp "${CONF_DIR}/.remediation-public.XXXXXX")"
+  printf '%s\n' "${REMEDIATION_KEY_LINE}" > "${KEY_TMP}"
+  chmod 0600 "${KEY_TMP}"
+  if ! ln -T "${KEY_TMP}" "${REMEDIATION_KEY_FILE}"; then
+    rm -f "${KEY_TMP}"
+    echo "[ERROR] Pin remediasi berubah selama instalasi." >&2
+    exit 1
+  fi
+  rm -f "${KEY_TMP}"
+fi
 install -m 0755 -o root -g root "${TMP_DIR}/kawalops-agent" "${AGENT_BIN}"
 
 umask 0077
@@ -175,6 +210,7 @@ Type=simple
 User=kawalops-agent
 Group=kawalops-agent
 EnvironmentFile=/etc/kawalops-agent/agent.env
+EnvironmentFile=/etc/kawalops-agent/remediation-public.env
 ExecStart=/usr/local/bin/kawalops-agent --mode=readonly
 Restart=always
 RestartSec=10
@@ -204,11 +240,14 @@ chmod 0644 "${SERVICE_FILE}"
 
 echo "[5/5] Mengaktifkan layanan dan memverifikasi enrollment mTLS..."
 systemctl daemon-reload
-systemctl enable --now kawalops-agent.service
+systemctl enable kawalops-agent.service
+rm -f "${STATE_DIR}/remediation-key-ready.json"
+systemctl restart kawalops-agent.service
 
 ENROLLED=0
-for _ in $(seq 1 20); do
-  if [ -s "${STATE_DIR}/identity.json" ]; then
+for _ in $(seq 1 45); do
+  if [ -s "${STATE_DIR}/identity.json" ] &&
+     [ "$(runuser -u "${AGENT_USER}" -- cat "${STATE_DIR}/remediation-key-ready.json" 2>/dev/null || true)" = "\"${REMEDIATION_KEY_FINGERPRINT}\"" ]; then
     ENROLLED=1
     break
   fi
@@ -218,7 +257,8 @@ done
 if [ "${ENROLLED}" -eq 1 ]; then
   # Hapus token enrollment sekali pakai dari berkas env setelah sertifikat mTLS terpasang.
   sed -i '/^KAWALOPS_AGENT_ENROLLMENT_TOKEN=/d' "${ENV_FILE}"
-  echo "[OK] kawalops-agent aktif (--mode=readonly) dan mTLS enrollment berhasil."
+  echo "[OK] Agent readonly, enrollment mTLS, dan fingerprint remediasi dikonfirmasi backend."
 else
-  echo "[WARN] Service berjalan, tetapi identity.json belum terbentuk dalam 20 detik. Periksa: journalctl -u kawalops-agent -n 50" >&2
+  echo "[ERROR] Enrollment dan fingerprint remediasi belum dikonfirmasi. Periksa: journalctl -u kawalops-agent -n 50" >&2
+  exit 1
 fi

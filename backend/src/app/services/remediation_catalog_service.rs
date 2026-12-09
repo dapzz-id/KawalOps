@@ -42,6 +42,23 @@ pub struct NginxHeadersParams {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+pub struct NginxClickjackingParams {
+    pub binding_id: Uuid,
+    pub finding_id: Uuid,
+    pub hostname: String,
+    pub config_fingerprint: String,
+    pub framing: Framing,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum Framing {
+    Deny,
+    SameOrigin,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct FirewallRuleParams {
     pub action: String,
     pub port: u16,
@@ -59,6 +76,7 @@ pub enum PlaybookSpec {
     PkgUpgrade(PkgUpgradeParams),
     SshHarden(SshHardenParams),
     NginxHeaders(NginxHeadersParams),
+    NginxClickjacking(NginxClickjackingParams),
     FirewallRule(FirewallRuleParams),
     ServiceRestart(ServiceRestartParams),
 }
@@ -68,7 +86,7 @@ impl PlaybookSpec {
         match self {
             Self::PkgUpgrade(_) => "pkg.upgrade",
             Self::SshHarden(_) => "ssh.harden",
-            Self::NginxHeaders(_) => "nginx.headers",
+            Self::NginxHeaders(_) | Self::NginxClickjacking(_) => "nginx.headers",
             Self::FirewallRule(_) => "firewall.rule",
             Self::ServiceRestart(_) => "service.restart",
         }
@@ -79,6 +97,7 @@ impl PlaybookSpec {
             Self::PkgUpgrade(p) => serde_json::to_value(p).expect("serializable"),
             Self::SshHarden(p) => serde_json::to_value(p).expect("serializable"),
             Self::NginxHeaders(p) => serde_json::to_value(p).expect("serializable"),
+            Self::NginxClickjacking(p) => serde_json::to_value(p).expect("serializable"),
             Self::FirewallRule(p) => serde_json::to_value(p).expect("serializable"),
             Self::ServiceRestart(p) => serde_json::to_value(p).expect("serializable"),
         }
@@ -133,6 +152,15 @@ impl RemediationCatalogService {
                 Ok(PlaybookSpec::SshHarden(parsed))
             }
             "nginx.headers" => {
+                if params.get("binding_id").is_some() {
+                    let parsed: NginxClickjackingParams = serde_json::from_value(params.clone())
+                        .map_err(|_| ApiError::invalid("Invalid domain clickjacking parameters"))?;
+                    if !crate::app::http::controllers::server_ssh_controller::valid_hostname(&parsed.hostname)
+                        || !valid_fingerprint(&parsed.config_fingerprint) {
+                        return Err(ApiError::invalid("Invalid domain clickjacking target"));
+                    }
+                    return Ok(PlaybookSpec::NginxClickjacking(parsed));
+                }
                 let mut parsed: NginxHeadersParams = serde_json::from_value(params.clone())
                     .map_err(|_| ApiError::invalid("Invalid `nginx.headers` parameters"))?;
                 let xfo = parsed.x_frame_options.trim().to_ascii_uppercase();
@@ -242,6 +270,11 @@ impl RemediationSigner {
         encode_hex(&self.public_key_bytes)
     }
 
+    pub fn public_key_fingerprint(&self) -> String {
+        use sha2::{Digest, Sha256};
+        encode_hex(&Sha256::digest(self.public_key_hex().as_bytes()))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn sign_job(
         &self,
@@ -319,6 +352,10 @@ pub fn canonical_signing_message(
 
 pub fn encode_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn valid_fingerprint(input: &str) -> bool {
+    input.len() == 64 && input.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 pub fn decode_hex(input: &str) -> Result<Vec<u8>, String> {

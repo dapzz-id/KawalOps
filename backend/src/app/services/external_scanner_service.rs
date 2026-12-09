@@ -28,6 +28,10 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Selective non-destructive external port set (`concurrency = 1`, lightweight footprint).
 pub const PROBED_SERVICE_PORTS: &[u16] = &[22, 80, 443, 3306, 5432, 6379, 8080, 8443, 9200];
 
+pub fn clickjacking_fingerprint(host: &str) -> String {
+    format!("ext:http:missing-xfo:{host}")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExternalFindingCandidate {
     pub title: String,
@@ -662,6 +666,7 @@ impl ExternalScannerService {
                 "detected_services": detected_services.into_iter().collect::<Vec<_>>(),
                 "tls": tls_summary,
                 "http_status": root_resp.status_code,
+                "clickjacking_policy": verified_framing_policy(&root_resp, &host, port),
                 "html_surface": html_surface,
             }),
         })
@@ -729,6 +734,37 @@ fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a s
         .map(|(_, v)| v.as_str())
 }
 
+fn verified_framing_policy(response: &HttpProbeResponse, host: &str, port: u16) -> &'static str {
+    let trusted_destination = reqwest::Url::parse(&response.final_url).is_ok_and(|url| {
+        url.scheme() == "https" && url.host_str() == Some(host) && url.port_or_known_default() == Some(port)
+    });
+    if !trusted_destination || !(200..300).contains(&response.status_code) {
+        return "unverified";
+    }
+    let mut xfo = response.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("x-frame-options"));
+    let Some((_, protection)) = xfo.next() else { return "unverified" };
+    if xfo.next().is_some() { return "unverified"; }
+    let (policy, source) = match protection.trim() {
+        p if p.eq_ignore_ascii_case("DENY") => ("DENY", "'none'"),
+        p if p.eq_ignore_ascii_case("SAMEORIGIN") => ("SAMEORIGIN", "'self'"),
+        _ => return "unverified",
+    };
+    let mut ancestors = response.headers.iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-security-policy"))
+        .flat_map(|(_, value)| value.split([',', ';']))
+        .filter_map(|directive| {
+            let mut tokens = directive.split_ascii_whitespace();
+            tokens.next().filter(|name| name.eq_ignore_ascii_case("frame-ancestors")).map(|_| tokens)
+        });
+    let Some(mut values) = ancestors.next() else { return "unverified" };
+    if values.next().is_some_and(|token| token.eq_ignore_ascii_case(source))
+        && values.next().is_none() && ancestors.next().is_none()
+    {
+        return policy;
+    }
+    "unverified"
+}
+
 fn inspect_http_response_headers(
     host: &str,
     scheme: &str,
@@ -783,7 +819,7 @@ fn inspect_http_response_headers(
     if !has_frame_ancestors && header_value(&resp.headers, "x-frame-options").is_none() {
         findings.push(ExternalFindingCandidate {
             title: format!("Missing clickjacking defense (`X-Frame-Options` / CSP `frame-ancestors`) on `{host}`"),
-            fingerprint: format!("ext:http:missing-xfo:{host}"),
+            fingerprint: clickjacking_fingerprint(host),
             base_cvss: Some(3.5),
             source_severity: Severity::Low,
             description: "Page can be embedded in cross-origin frames without clickjacking protection.".to_string(),
@@ -971,3 +1007,18 @@ mod tests {
         assert_eq!(outcome.metrics["headless_browser"], json!(false));
     }
 }
+    #[test]
+    fn public_confirmation_requires_matching_https_response_and_both_headers() {
+        let mut response = HttpProbeResponse {
+            final_url: "https://example.test/".into(), status_code: 200, body: String::new(),
+            headers: vec![
+                ("x-frame-options".into(), "DENY".into()),
+                ("content-security-policy".into(), "default-src 'self'".into()),
+                ("content-security-policy".into(), "frame-ancestors 'none'".into()),
+            ],
+        };
+        assert_eq!(verified_framing_policy(&response, "example.test", 443), "DENY");
+        assert_eq!(verified_framing_policy(&response, "other.example.test", 443), "unverified");
+        response.headers.pop();
+        assert_eq!(verified_framing_policy(&response, "example.test", 443), "unverified");
+    }

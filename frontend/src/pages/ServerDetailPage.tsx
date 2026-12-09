@@ -14,6 +14,7 @@ import {
   TableRowsSkeleton,
 } from '../components/UiPrimitives';
 import type { AssetTelemetryResponse } from '../types/api';
+import { ServerSshPanel } from '../components/ServerSshPanel';
 
 export function ServerDetailPage() {
   const { id } = useParams<{ id: string }>();
@@ -54,6 +55,12 @@ export function ServerDetailPage() {
                   ).toLocaleString()}`
                 : 'No active mTLS agent enrolled'}
             </p>
+            {data?.agent && !data.agent.revoked_at && (
+              <p className="mt-1 text-xs text-muted">
+                Remediasi {data.agent.remediation_mode === 'remediate_allowlisted' ? 'diaktifkan secara lokal' : 'read-only'}
+                {' · '}{data.agent.remediation_key_fingerprint ? 'Public key dilaporkan oleh agent' : 'Public key belum dilaporkan'}
+              </p>
+            )}
           </div>
         </div>
 
@@ -68,6 +75,10 @@ export function ServerDetailPage() {
           </button>
         )}
       </div>
+
+      {id && data?.agent && !data.agent.revoked_at && hasPermission('agent.enroll') && (
+        <ServerSshPanel key={id} assetId={id} />
+      )}
 
       <SectionErrorBoundary sectionName="Host Metrics Summary">
         {telemetryQuery.isLoading ? (

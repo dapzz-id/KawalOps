@@ -10,5 +10,7 @@ pub mod mobile_device_controller;
 pub mod mobile_scan_controller;
 pub mod notification_controller;
 pub mod remediation_controller;
+pub mod domain_remediation_controller;
+pub mod server_ssh_controller;
 pub mod report_controller;
 pub mod team_controller;
