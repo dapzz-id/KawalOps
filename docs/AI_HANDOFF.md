@@ -79,6 +79,16 @@ Tabel berikut mencatat riwayat perubahan repositori yang telah diselesaikan dan 
 | 9 Des 2026 15:30 WIB | OpenAI Codex (GPT-6) | `13-domain-clickjacking-remediation` | Menambahkan pilihan domain pada perintah enrollment dan update agent, konfirmasi di TTY, pemeriksaan topologi, validasi dan rollback Nginx. | Installer, agent Rust, API, React, OpenSpec dan runbook | Backend 66 tes PostgreSQL 16.16, agent 14 tes, frontend 19 tes dan build. Cross-check musl serta sintaks Bash lulus. Validasi OpenSpec 13/13. |
 | 9 Des 2026 17:06 WIB | OpenAI Codex (GPT-6) | `13-domain-clickjacking-remediation` | Enrollment SSH terpadu dengan fingerprint public host key via mTLS, izin Nginx di installer, dan toggle Execute ber-MFA dengan pembatas paket. | Installer, agent, backend dan migrasi 19, dashboard, OpenSpec dan runbook | Backend 66, agent 14, frontend 20 tes lulus. Build SPA, cross-check Linux musl, Bash dan validasi OpenSpec 13/13 lulus. |
 | 9 Des 2026 17:40 WIB | OpenAI Codex (GPT-6) | `13-domain-clickjacking-remediation` | Mendukung pembacaan terbatas include TLS standar Certbot yang ditemukan pada lima virtual host di akarvana. | Parser Nginx agent, tes, runbook dan Change 13 | Agent 15 tes lulus, cross-check x86_64/aarch64 Linux musl dan validasi OpenSpec lulus. |
+| 9 Des 2026 20:40 WIB | OpenAI Codex (GPT-6) | `15-server-domain-management` | Proposal inventaris dan pengelolaan virtual host Nginx/Apache, verifikasi HTTPS berbasis agent, serta urutan rilis. | Artefak OpenSpec Change 15 dan handoff. | 4/4 artefak perencanaan lengkap, OpenSpec strict 14/14 lulus pada cabang proposal. |
+
+#### Proposal Change 15 — 9 Des 2026 20:40 WIB
+
+- **Agent & model** OpenAI Codex (GPT-6), `15-server-domain-management`.
+- **Perubahan** Proposal untuk mendeteksi virtual host aktif, mengimpor dan mengedit domain terkelola, dan membuktikan jalur publik HTTPS untuk pemindaian pada domain tenant yang sama.
+- **Berkas** `proposal.md`, `design.md`, `tasks.md`, `specs/server-domain-management/spec.md` dan metadata OpenSpec, serta handoff.
+- **Verifikasi** OpenSpec menemukan keempat artefak dan strict validate lulus 14/14 pada cabang yang berbasis Change 13. Tidak ada kode aplikasi, migrasi, artefak produksi, atau build yang dibuat pada sesi perencanaan ini.
+- **Blocker** Review Owner atas daftar operasi awal dan bukti HTTPS untuk topologi CDN/reverse proxy sebelum implementasi. Pekerjaan Change 14 masih di checkout sebelumnya dan pengujian runtime Linux Change 14 tetap tercatat di sana.
+
 
 ### [2026-12-09 17:40 WIB] — OpenAI Codex (GPT-6)
 
@@ -750,6 +760,11 @@ Seluruh spesifikasi Fase 1 (`01` s.d. `06`) dan Fase 2 (`07` s.d. `10`) telah se
 
 **[IMPLEMENTASI LOKAL TERVERIFIKASI — 16/19 TASK]** `13-domain-clickjacking-remediation` mencakup enrollment SSH terpadu dan toggle Execute sesuai paket serta izin lokal. Tugas 4.2, 4.3 dan 5.3 menunggu staging Linux dan klien nyata. Migrasi 19 diperlukan pada rilis enrollment SSH; perbaikan Certbot hanya membutuhkan artefak agent baru di R2 dan pembaruan versi rilis di Control Plane.
 
+
+### 4.7 Inventaris dan Pengelolaan Domain Server
+
+**[PROPOSAL TERVALIDASI — MENUNGGU REVIEW OWNER]** `15-server-domain-management`. Tinjau batas perubahan Nginx/Apache, pembuktian HTTPS dari agent, serta urutan rilis pada `design.md`. Gunakan cabang proposal ini untuk review. Selaraskan implementasi dengan lifecycle Change 14 ketika perubahan itu tersedia pada basis rilis.
+
 ## 5. Struktur Direktori Standar Backend Rust (Gaya Laravel)
 
 Semua AI Coding Agent **WAJIB** mematuhi penataan struktur folder berikut pada direktori `backend/` guna mencegah fragmentasi struktur arsitektur:
@@ -804,3 +819,4 @@ Berikut adalah daftar pertanyaan teknis yang memerlukan keputusan dari Project O
 15. **Tarif Biaya Admin Kanal BeliBayar & Mode `fee_bearer` (`04-billing-belibayar-dynamic`):** Endpoint `GET /direct/v1[/sandbox]/channels` BeliBayar hanya mengembalikan `code`, `name`, `method`, dan `logo_url` tanpa struktur tarif, sehingga kanal baru hasil sinkronisasi (`BRI`, `BCA`, `BNI`, `MANDIRI`, `BNC`, `BSI`, `CIMB`, `PERMATA`) memiliki `fee_percent_ppm = 0` dan `fee_flat_idr = 0`. Dari observasi webhook Sandbox aktual akun merchant (`fee_bearer: "merchant"`): **`BNC` dikenai `merchant_fee = 3500`**, sedangkan **`QRIS` Rp 302.115 dikenai `merchant_fee = 2145`** (~0,71%, menyebabkan `net_credit = 299970` pada setelan `QRIS` `70_000` ppm saat ini). Menunggu konfirmasi *Project Owner*: apakah tarif persentase/flat (`r`/`F`) di tabel `payment_channels` mau diisi sesuai daftar tarif resmi akun BeliBayar Anda (`gross_up` vs `pass_through`) untuk seluruh kanal aktif tersebut.
 
 16. **[DISETUJUI — 9 Des 2026] Panel SSH dan pengikatan host (Change 13).** Persetujuan Owner mencakup panel pembuka klien lokal, pin key saat enrollment, dan remediasi domain pada virtual host yang diotorisasi lokal. Verifikasi staging masih memerlukan origin HTTPS terverifikasi, signer Control Plane, serta host dan jalur SSH yang sudah diizinkan.
+17. **[REVIEW CHANGE 15]** Daftar operasi awal yang diusulkan mencakup hostname dan alias eksplisit, redirect HTTPS pada host yang sama, dan pilihan tetap header keamanan. Verifikasi otomatis di belakang CDN mensyaratkan bukti HTTPS mencapai virtual host yang dipilih. Jika gagal, gunakan DNS TXT/HTTP yang tersedia. Owner meninjau batas ini sebelum implementasi.
