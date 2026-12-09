@@ -59,7 +59,7 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
 
   const navItems: NavItem[] = [
     {
-      to: '/',
+      to: '/dashboard',
       label: 'Ringkasan',
       icon: LayoutDashboard,
       visible: true,
@@ -124,7 +124,7 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
         title: 'Organisasi diganti',
         message: 'Data organisasi aktif telah dimuat ulang.',
       });
-      navigate('/');
+      navigate('/dashboard');
     } catch (err) {
       pushToast({
         variant: 'error',
@@ -215,7 +215,7 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
               <NavLink
                 key={item.to}
                 to={item.to}
-                end={item.to === '/'}
+                end={item.to === '/dashboard'}
                 onClick={mobile ? closeMenu : undefined}
                 className={({ isActive }) =>
                   `flex items-center gap-2.5 rounded-lg px-3 py-2.5 text-base font-medium transition-colors ${

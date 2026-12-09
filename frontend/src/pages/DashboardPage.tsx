@@ -60,12 +60,12 @@ export function DashboardPage() {
   );
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-line bg-surface p-5 sm:p-7">
+    <div className="operations-dashboard space-y-6">
+      <header className="operations-summary flex flex-wrap items-end justify-between gap-4 rounded-xl p-5 sm:p-7">
         <div>
           <h1 className="text-lg font-bold tracking-tight text-ink">Ringkasan keamanan</h1>
-          <p className="text-xs text-muted">
-            Pantau kesehatan server dan temuan yang perlu ditangani.
+          <p className="text-xs">
+            Pantau kondisi server dan tinjau risiko yang paling mendesak.
           </p>
         </div>
 
@@ -74,7 +74,7 @@ export function DashboardPage() {
             <button
               type="button"
               onClick={() => setOnboardingAsset(pendingServers[0])}
-              className="inline-flex items-center gap-1.5 rounded-md border border-signal/40 bg-signal/15 px-3 py-1.5 text-xs font-semibold text-signal hover:bg-signal/25"
+              className="operations-primary inline-flex items-center gap-2 rounded-md px-4 py-2 font-semibold"
             >
               <Plus className="h-3.5 w-3.5" />
               Pasang agen
@@ -82,13 +82,13 @@ export function DashboardPage() {
           )}
           <Link
             to="/servers"
-            className="inline-flex items-center gap-1.5 rounded-md border border-line bg-elevated px-3 py-1.5 text-xs font-medium text-ink hover:border-signal/50"
+            className="operations-secondary inline-flex items-center gap-2 rounded-md border px-4 py-2 font-semibold"
           >
-            <Server className="h-3.5 w-3.5 text-signal" />
+            <Server className="h-4 w-4" />
             Kelola server
           </Link>
         </div>
-      </div>
+      </header>
 
       {/* KPI Strip with fixed-height Skeleton Shimmer */}
       <SectionErrorBoundary sectionName="KPI Telemetry Strip">
@@ -102,19 +102,6 @@ export function DashboardPage() {
           />
         ) : kpi ? (
           <div className="dashboard-metrics">
-            <div className="dashboard-metric dashboard-metric--priority">
-              <p className="text-base font-semibold text-ink">
-                Kesehatan server
-              </p>
-              <div className="mt-2 flex flex-wrap items-baseline gap-x-2 gap-y-1 tabular-nums">
-                <span className="text-3xl font-bold text-emerald-400">{kpi.servers.active}</span>
-                <span className="text-xs text-muted">Aktif</span>
-                <span className="text-lg font-semibold text-rose-400">{kpi.servers.offline}</span>
-                <span className="text-xs text-muted">Offline</span>
-              </div>
-              <p className="mt-1.5 text-[11px] text-muted">Status koneksi agen melalui mTLS</p>
-            </div>
-
             <div className="dashboard-metric dashboard-metric--priority">
               <p className="text-base font-semibold text-ink">
                 Temuan terbuka
@@ -164,84 +151,110 @@ export function DashboardPage() {
         ) : null}
       </SectionErrorBoundary>
 
-      {/* Priority Findings Table */}
-      <SectionErrorBoundary sectionName="Priority Risk Queue">
-        <div className="space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <ShieldAlert className="h-4 w-4 text-signal" />
-              <h2 className="text-sm font-semibold text-ink">Temuan yang perlu ditinjau</h2>
+      <div className="operations-detail-grid">
+        <SectionErrorBoundary sectionName="Priority Risk Queue">
+          <section className="operations-panel min-w-0 space-y-4" aria-labelledby="findings-priority">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <ShieldAlert className="h-4 w-4 text-signal" />
+                <h2 id="findings-priority" className="font-semibold text-ink">Temuan yang perlu ditinjau</h2>
+              </div>
+              <Link
+                to="/findings"
+                className="inline-flex items-center gap-1 text-xs font-medium text-signal hover:underline"
+              >
+                Lihat semua temuan
+                <ArrowRight className="h-3 w-3" />
+              </Link>
             </div>
-            <Link
-              to="/findings"
-              className="inline-flex items-center gap-1 text-xs font-medium text-signal hover:underline"
-            >
-              Lihat semua temuan
-              <ArrowRight className="h-3 w-3" />
-            </Link>
-          </div>
 
-          {findingsQuery.isLoading ? (
-            <TableRowsSkeleton rows={5} columns={5} />
-          ) : findingsQuery.isError ? (
-            <QueryErrorState
-              title="Temuan aktif gagal dimuat"
-              error={findingsQuery.error}
-              onRetry={() => void findingsQuery.refetch()}
-            />
-          ) : openFindings.length === 0 ? (
-            <ActionableEmptyState
-              title="Belum ada temuan terbuka"
-              description="Daftarkan agen Linux atau verifikasi domain untuk mulai memantau data keamanan dan temuan CVE."
-              actionLabel={hasPermission('asset.write') ? 'Daftarkan server' : undefined}
-              onAction={
-                hasPermission('asset.write') ? () => navigate('/servers') : undefined
-              }
-            />
-          ) : (
-            <div role="region" aria-label="Temuan yang perlu ditinjau" tabIndex={0} className="overflow-x-auto rounded-lg border border-line bg-surface">
-              <table className="w-full border-collapse text-left text-xs">
-                <thead className="border-b border-line bg-elevated text-[11px] uppercase tracking-wider text-muted">
-                  <tr>
-                    <th className="px-4 py-2.5">Keparahan</th>
-                    <th className="px-4 py-2.5">Temuan</th>
-                    <th className="px-4 py-2.5">Risiko</th>
-                    <th className="px-4 py-2.5">Status</th>
-                    <th className="px-4 py-2.5">Terakhir terlihat</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-line">
-                  {openFindings.map((finding) => (
-                    <tr
-                      key={finding.id}
-                      onClick={() => setSelectedFinding(finding)}
-                      className="h-12 cursor-pointer transition-colors hover:bg-elevated/70"
-                    >
-                      <td className="px-4 py-2">
-                        <SeverityBadge severity={finding.severity} />
-                      </td>
-                      <td className="max-w-md px-4 py-2">
-                        <button type="button" className="text-left font-semibold text-ink hover:text-signal">
-                          {finding.title}
-                        </button>
-                      </td>
-                      <td className="px-4 py-2 font-mono tabular-nums text-ink">
-                        {finding.contextual_risk_score.toFixed(1)}
-                      </td>
-                      <td className="px-4 py-2">
-                        <StatusBadge status={finding.status} />
-                      </td>
-                      <td className="px-4 py-2 font-mono text-muted">
-                        {new Date(finding.last_seen_at).toLocaleDateString()}
-                      </td>
+            {findingsQuery.isLoading ? (
+              <TableRowsSkeleton rows={5} columns={5} />
+            ) : findingsQuery.isError ? (
+              <QueryErrorState
+                title="Temuan aktif gagal dimuat"
+                error={findingsQuery.error}
+                onRetry={() => void findingsQuery.refetch()}
+              />
+            ) : openFindings.length === 0 ? (
+              <ActionableEmptyState
+                title="Belum ada temuan terbuka"
+                description="Daftarkan agen Linux atau verifikasi domain untuk mulai memantau data keamanan dan temuan CVE."
+                actionLabel={hasPermission('asset.write') ? 'Daftarkan server' : undefined}
+                onAction={
+                  hasPermission('asset.write') ? () => navigate('/servers') : undefined
+                }
+              />
+            ) : (
+              <div role="region" aria-label="Temuan yang perlu ditinjau" tabIndex={0} className="overflow-x-auto rounded-lg border border-line bg-surface">
+                <table className="w-full border-collapse text-left text-xs">
+                  <thead className="border-b border-line bg-elevated text-[11px] uppercase tracking-wider text-muted">
+                    <tr>
+                      <th className="px-4 py-2.5">Keparahan</th>
+                      <th className="px-4 py-2.5">Temuan</th>
+                      <th className="px-4 py-2.5">Risiko</th>
+                      <th className="px-4 py-2.5">Status</th>
+                      <th className="px-4 py-2.5">Terakhir terlihat</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody className="divide-y divide-line">
+                    {openFindings.map((finding) => (
+                      <tr
+                        key={finding.id}
+                        onClick={() => setSelectedFinding(finding)}
+                        className="h-12 cursor-pointer transition-colors hover:bg-elevated/70"
+                      >
+                        <td className="px-4 py-2">
+                          <SeverityBadge severity={finding.severity} />
+                        </td>
+                        <td className="max-w-md px-4 py-2">
+                          <button type="button" className="text-left font-semibold text-ink hover:text-signal">
+                            {finding.title}
+                          </button>
+                        </td>
+                        <td className="px-4 py-2 font-mono tabular-nums text-ink">
+                          {finding.contextual_risk_score.toFixed(1)}
+                        </td>
+                        <td className="px-4 py-2">
+                          <StatusBadge status={finding.status} />
+                        </td>
+                        <td className="px-4 py-2 font-mono text-muted">
+                          {new Date(finding.last_seen_at).toLocaleDateString()}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        </SectionErrorBoundary>
+
+        <section className="operations-panel min-w-0 space-y-4" aria-labelledby="server-health">
+          <div className="flex items-center gap-2.5">
+            <Server className="h-5 w-5 shrink-0 text-signal" aria-hidden="true" />
+            <h2 id="server-health" className="font-semibold text-ink">Kesehatan server</h2>
+          </div>
+          {kpi ? (
+            <>
+              <dl className="operations-server-list">
+                <div><dt>Server aktif</dt><dd className="text-emerald-400">{kpi.servers.active}</dd></div>
+                <div><dt>Server offline</dt><dd className="text-rose-400">{kpi.servers.offline}</dd></div>
+              </dl>
+              <p className="text-sm text-muted">Status koneksi agen melalui mTLS.</p>
+              {hasPermission('asset.read') && (
+                <Link to="/servers" className="inline-flex min-h-11 items-center gap-2 font-semibold text-signal hover:underline">
+                  Lihat daftar server <ArrowRight size={16} aria-hidden="true" />
+                </Link>
+              )}
+            </>
+          ) : kpiQuery.isLoading ? (
+            <div className="skeleton-shimmer h-28 rounded-lg" aria-hidden="true" />
+          ) : (
+            <p className="text-sm text-muted">Status server belum tersedia.</p>
           )}
-        </div>
-      </SectionErrorBoundary>
+        </section>
+      </div>
 
       <AgentOnboardingModal asset={onboardingAsset} onClose={() => setOnboardingAsset(null)} />
       <FindingDetailDrawer finding={selectedFinding} onClose={() => setSelectedFinding(null)} />

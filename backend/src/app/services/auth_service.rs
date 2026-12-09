@@ -26,8 +26,20 @@ pub struct SessionClaims {
     pub sid: Uuid,
     pub role: String,
     pub mfa: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<SessionPurpose>,
     pub exp: i64,
     pub iss: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionPurpose {
+    Session,
+    Verify,
+    Enroll,
+    Recover,
+    EmailLink,
 }
 
 impl AuthService {

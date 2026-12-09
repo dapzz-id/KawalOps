@@ -1,4 +1,4 @@
-use axum::{body::Bytes, extract::State, Json};
+use axum::{body::Bytes, extract::State, http::header, response::IntoResponse, Json};
 use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -8,15 +8,14 @@ use uuid::Uuid;
 use crate::{
     app::{
         http::{
-            middleware::{
-                auth_jwt::AuthJwt, rbac_guard, tenant_rls::begin_tenant_rls_transaction,
-            },
+            middleware::{auth_jwt::AuthJwt, rbac_guard, tenant_rls::begin_tenant_rls_transaction},
             requests::control_plane_auth::{Login, Register, SwitchTenant, VerifyMfa},
             resources::control_plane::{success, ApiError, ApiResult},
         },
         services::{
-            auth_service::{AuthService, SessionClaims},
+            auth_service::{AuthService, SessionClaims, SessionPurpose},
             mfa_service::MfaService,
+            notification_service::NotificationSender,
         },
     },
     bootstrap::app_state::AppState,
@@ -26,12 +25,17 @@ use crate::{
 pub struct LoginToken {
     token: String,
     mfa_required: bool,
+    mfa_step: Option<SessionPurpose>,
+}
+
+fn private_auth_response(data: impl Serialize) -> Result<impl IntoResponse, ApiError> {
+    Ok(([(header::CACHE_CONTROL, "no-store")], success(data)?))
 }
 
 pub async fn register(
     State(state): State<AppState>,
     Json(input): Json<Register>,
-) -> ApiResult<LoginToken> {
+) -> Result<impl IntoResponse, ApiError> {
     let email = input.login.email()?;
     let name = input.organization_name.trim();
     let slug = &input.organization_slug;
@@ -85,15 +89,24 @@ pub async fn register(
         json!({}),
     )
     .await?;
-    let token = issue_session(&mut tx, auth, tenant_id, user_id, "owner", 0, false).await?;
+    let token = issue_session(
+        &mut tx,
+        auth,
+        tenant_id,
+        user_id,
+        "owner",
+        0,
+        SessionPurpose::Enroll,
+    )
+    .await?;
     tx.commit().await?;
-    success(token)
+    private_auth_response(token)
 }
 
 pub async fn login(
     State(state): State<AppState>,
     Json(input): Json<Login>,
-) -> ApiResult<LoginToken> {
+) -> Result<impl IntoResponse, ApiError> {
     let email = input.email()?;
     let auth = auth_service(&state)?;
     if !state.auth_rate_limit.allow(format!("login:{email}")) {
@@ -126,7 +139,13 @@ pub async fn login(
         if lock_user(&mut tx, user_id).await? != version {
             return Err(ApiError::UNAUTHORIZED);
         }
-        let token = issue_session(&mut tx, auth, tenant_id, user_id, &role, version, false).await?;
+        let purpose = if has_active_factor(&mut tx, user_id).await? {
+            SessionPurpose::Verify
+        } else {
+            SessionPurpose::Recover
+        };
+        let token =
+            issue_session(&mut tx, auth, tenant_id, user_id, &role, version, purpose).await?;
         audit(
             &mut tx,
             tenant_id,
@@ -137,14 +156,20 @@ pub async fn login(
         )
         .await?;
         tx.commit().await?;
-        return success(token);
+        return private_auth_response(token);
     }
     Err(ApiError::UNAUTHORIZED)
 }
 
-pub async fn setup_mfa(State(state): State<AppState>, mut session: AuthJwt) -> ApiResult<Value> {
+pub async fn setup_mfa(
+    State(state): State<AppState>,
+    mut session: AuthJwt,
+) -> Result<impl IntoResponse, ApiError> {
     if session.claims.mfa {
         return Err(ApiError::conflict("MFA is already active"));
+    }
+    if session.claims.purpose != Some(SessionPurpose::Enroll) {
+        return Err(ApiError::FORBIDDEN);
     }
     let user_id = session.claims.sub;
     let tenant_id = session.claims.active_tenant_id;
@@ -172,14 +197,141 @@ pub async fn setup_mfa(State(state): State<AppState>, mut session: AuthJwt) -> A
     )
     .await?;
     session.tx.commit().await?;
-    success(json!({"totp_secret": data_encoding::BASE32_NOPAD.encode(&secret)}))
+    private_auth_response(json!({"totp_secret": data_encoding::BASE32_NOPAD.encode(&secret)}))
+}
+
+pub async fn send_mfa_recovery_link(
+    State(state): State<AppState>,
+    mut session: AuthJwt,
+) -> ApiResult<Value> {
+    if session.claims.purpose != Some(SessionPurpose::Recover) {
+        return Err(ApiError::FORBIDDEN);
+    }
+    let user = session.claims.sub;
+    if !state.auth_rate_limit.allow(format!("mfa-recovery:{user}")) {
+        return Err(ApiError::RATE_LIMITED);
+    }
+    let sender = state.notification.as_ref().ok_or(ApiError::UNAVAILABLE)?;
+    let tenant = session.claims.active_tenant_id;
+    let version = lock_user(&mut session.tx, user).await?;
+    check_challenge(&mut session).await?;
+    if has_active_factor(&mut session.tx, user).await? {
+        return Err(ApiError::FORBIDDEN);
+    }
+    let email: String = sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
+        .bind(user)
+        .fetch_one(&mut *session.tx)
+        .await?;
+    let link_token = issue_session(
+        &mut session.tx,
+        auth_service(&state)?,
+        tenant,
+        user,
+        &session.claims.role,
+        version,
+        SessionPurpose::EmailLink,
+    )
+    .await?;
+    audit(
+        &mut session.tx,
+        tenant,
+        user,
+        "auth.mfa_recovery_requested",
+        None,
+        json!({}),
+    )
+    .await?;
+    session.tx.commit().await?;
+
+    let origin = state.config.app.frontend_url.trim_end_matches('/');
+    let link = format!("{origin}/pemulihan-mfa#{}", link_token.token);
+    let body = format!("Buka tautan ini untuk menyiapkan MFA KawalOps. Tautan berlaku 10 menit dan hanya dapat dipakai sekali.\n\n{link}\n\nJika Anda tidak meminta tautan ini, abaikan email ini.");
+    sender
+        .send_email(&email, "Lanjutkan penyiapan MFA KawalOps", &body)
+        .await
+        .map_err(|_| ApiError::UNAVAILABLE)?;
+    success(json!({"sent": true}))
+}
+
+#[derive(Deserialize)]
+pub struct MfaRecoveryLink {
+    token: String,
+}
+
+pub async fn exchange_mfa_recovery_link(
+    State(state): State<AppState>,
+    Json(input): Json<MfaRecoveryLink>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = auth_service(&state)?;
+    let claims = auth
+        .verify(&input.token)
+        .map_err(|_| ApiError::UNAUTHORIZED)?;
+    if claims.purpose != Some(SessionPurpose::EmailLink) || claims.mfa {
+        return Err(ApiError::UNAUTHORIZED);
+    }
+    let user = claims.sub;
+    let tenant = claims.active_tenant_id;
+    let pool = state.db_pool.as_ref().ok_or(ApiError::UNAVAILABLE)?;
+    let mut tx = begin_tenant_rls_transaction(pool, tenant).await?;
+    let version = lock_user(&mut tx, user).await?;
+    let role = membership_role(&mut tx, user)
+        .await?
+        .ok_or(ApiError::UNAUTHORIZED)?;
+    if role != claims.role || has_active_factor(&mut tx, user).await? {
+        return Err(ApiError::UNAUTHORIZED);
+    }
+    let consumed = sqlx::query(
+        "UPDATE user_sessions SET revoked_at = now()
+         WHERE id = $1 AND tenant_id = $2 AND user_id = $3 AND session_version = $4
+           AND revoked_at IS NULL AND expires_at > now() AND mfa_verified_at IS NULL",
+    )
+    .bind(claims.sid)
+    .bind(tenant)
+    .bind(user)
+    .bind(version)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if consumed != 1 {
+        return Err(ApiError::UNAUTHORIZED);
+    }
+    sqlx::query(
+        "UPDATE user_sessions SET revoked_at = now()
+         WHERE tenant_id = $1 AND user_id = $2 AND mfa_verified_at IS NULL
+           AND revoked_at IS NULL AND expires_at > now()",
+    )
+    .bind(tenant)
+    .bind(user)
+    .execute(&mut *tx)
+    .await?;
+    let token = issue_session(
+        &mut tx,
+        auth,
+        tenant,
+        user,
+        &role,
+        version,
+        SessionPurpose::Enroll,
+    )
+    .await?;
+    audit(
+        &mut tx,
+        tenant,
+        user,
+        "auth.mfa_recovery_confirmed",
+        None,
+        json!({}),
+    )
+    .await?;
+    tx.commit().await?;
+    private_auth_response(token)
 }
 
 pub async fn verify_mfa(
     State(state): State<AppState>,
     mut session: AuthJwt,
     Json(input): Json<VerifyMfa>,
-) -> ApiResult<Value> {
+) -> Result<impl IntoResponse, ApiError> {
     if session.claims.mfa || input.code.len() > 64 {
         return Err(ApiError::invalid("Invalid MFA challenge"));
     }
@@ -196,6 +348,14 @@ pub async fn verify_mfa(
         "SELECT secret_encrypted, recovery_codes_encrypted, enabled_at IS NOT NULL, last_used_step FROM mfa_factors WHERE user_id = $1 FOR UPDATE",
     ).bind(user_id).fetch_optional(&mut *session.tx).await?;
     let (encrypted, recovery, active, previous_step) = factor.ok_or(ApiError::MFA_REQUIRED)?;
+    let expected = if active {
+        SessionPurpose::Verify
+    } else {
+        SessionPurpose::Enroll
+    };
+    if session.claims.purpose != Some(expected) && !(active && session.claims.purpose.is_none()) {
+        return Err(ApiError::FORBIDDEN);
+    }
     let secret = service
         .decrypt(&encrypted, &mfa_context(user_id, "totp"))
         .map_err(|_| ApiError::UNAVAILABLE)?;
@@ -253,7 +413,7 @@ pub async fn verify_mfa(
         user_id,
         &session.claims.role,
         version,
-        true,
+        SessionPurpose::Session,
     )
     .await?;
     audit(
@@ -270,7 +430,7 @@ pub async fn verify_mfa(
     )
     .await?;
     session.tx.commit().await?;
-    success(if active {
+    private_auth_response(if active {
         json!(token)
     } else {
         json!({"token": token.token, "mfa_required": false, "recovery_codes": codes})
@@ -320,7 +480,7 @@ pub async fn switch_tenant(
         user,
         &role,
         version,
-        true,
+        SessionPurpose::Session,
     )
     .await?;
     tx.commit().await?;
@@ -367,7 +527,12 @@ pub async fn me(mut session: AuthJwt) -> ApiResult<Value> {
 
 pub async fn logout(mut session: AuthJwt, body: Bytes) -> ApiResult<Value> {
     if let Ok(Some(input)) = serde_json::from_slice::<Option<LogoutInput>>(&body) {
-        if let Some(token) = input.device_token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(token) = input
+            .device_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             sqlx::query(
                 "UPDATE mobile_devices SET revoked_at = now(), updated_at = now()
                  WHERE user_id = $1 AND device_token = $2 AND revoked_at IS NULL",
@@ -415,10 +580,16 @@ async fn issue_session(
     user: Uuid,
     role: &str,
     version: i64,
-    mfa: bool,
+    purpose: SessionPurpose,
 ) -> Result<LoginToken, ApiError> {
     let now = Utc::now();
-    let expires = now + Duration::minutes(if mfa { 60 } else { 5 });
+    let mfa = purpose == SessionPurpose::Session;
+    let expires = now
+        + Duration::minutes(match purpose {
+            SessionPurpose::Session => 60,
+            SessionPurpose::EmailLink => 10,
+            _ => 5,
+        });
     let sid: Uuid = sqlx::query_scalar("INSERT INTO user_sessions (tenant_id, user_id, session_version, mfa_verified_at, expires_at) VALUES ($1, $2, $3, $4, $5) RETURNING id")
         .bind(tenant).bind(user).bind(version).bind(mfa.then_some(now)).bind(expires).fetch_one(&mut **tx).await?;
     let claims = SessionClaims {
@@ -427,6 +598,7 @@ async fn issue_session(
         sid,
         role: role.to_owned(),
         mfa,
+        purpose: Some(purpose),
         exp: expires.timestamp(),
         iss: AuthService::ISSUER.to_owned(),
     };
@@ -434,7 +606,20 @@ async fn issue_session(
     Ok(LoginToken {
         token,
         mfa_required: !mfa,
+        mfa_step: (!mfa).then_some(purpose),
     })
+}
+
+async fn has_active_factor(
+    tx: &mut Transaction<'_, Postgres>,
+    user: Uuid,
+) -> Result<bool, ApiError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM mfa_factors WHERE user_id = $1 AND enabled_at IS NOT NULL)",
+    )
+    .bind(user)
+    .fetch_one(&mut **tx)
+    .await?)
 }
 
 async fn membership_role(

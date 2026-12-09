@@ -410,6 +410,7 @@ async fn agent_mtls_enrollment_rotation_and_revocation() {
             sid: Uuid::new_v4(),
             role: "owner".into(),
             mfa: true,
+            purpose: None,
             exp: chrono::Utc::now().timestamp() + 300,
             iss: AuthService::ISSUER.into(),
         },
@@ -443,11 +444,27 @@ async fn control_plane_http_enforces_mfa_roles_and_tenant_rls() {
     use kawalops_backend::{
         app::{
             http::middleware::tenant_rls::begin_tenant_rls_transaction,
-            services::auth_service::SessionClaims,
+            services::{auth_service::SessionClaims, notification_service::NotificationSender},
         },
         bootstrap::database::connect_lazy_pool,
     };
     use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct Mailbox(Mutex<Vec<(String, String)>>);
+
+    #[axum::async_trait]
+    impl NotificationSender for Mailbox {
+        async fn send_email(&self, to: &str, _: &str, body: &str) -> Result<(), &'static str> {
+            self.0.lock().unwrap().push((to.to_owned(), body.to_owned()));
+            Ok(())
+        }
+
+        async fn send_slack(&self, _: &str, _: &str) -> Result<(), &'static str> {
+            Err("not used")
+        }
+    }
 
     async fn request(
         app: &axum::Router,
@@ -489,24 +506,58 @@ async fn control_plane_http_enforces_mfa_roles_and_tenant_rls() {
         format!("{:06}", value % 1_000_000)
     }
 
+    async fn recovery_link(app: &axum::Router, mailbox: &Mailbox, challenge: &str, recipient: &str) -> String {
+        let (status, response) = request(app, "POST", "/api/v1/auth/mfa/recovery/email", Some(challenge), Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["data"], json!({"sent": true}));
+        let (to, body) = mailbox.0.lock().unwrap().pop().unwrap();
+        assert_eq!(to, recipient);
+        body.lines()
+            .find_map(|line| line.strip_prefix("https://kawalops.neuracakrawira.asia/pemulihan-mfa#"))
+            .expect("recovery email token in URL fragment")
+            .to_owned()
+    }
+
     let mut config = sample_test_config();
     config.database.url =
         std::env::var("KAWALOPS_TEST_DATABASE_URL").expect("migrated test database URL");
     let pool = connect_lazy_pool(&config.database).unwrap();
-    let state = AppState::new(config, Some(pool.clone()))
+    let mut state = AppState::new(config, Some(pool.clone()))
         .unwrap()
         .with_control_plane(&[2; 32], &[3; 32]);
+    let mailbox = Arc::new(Mailbox::default());
+    state.notification = Some(mailbox.clone());
     let auth = state.auth.clone().unwrap();
     let app = build_router(state);
     let suffix = Uuid::new_v4();
-    let (status, registered) = request(&app, "POST", "/api/v1/auth/register", None, json!({"email": format!("a-{suffix}@example.test"), "password": "integration test password", "organization_name": "Test A", "organization_slug": format!("a-{suffix}")})).await;
+    let email = format!("a-{suffix}@example.test");
+    let credentials = json!({"email": email, "password": "integration test password"});
+    let (status, registered) = request(&app, "POST", "/api/v1/auth/register", None, json!({"email": email, "password": "integration test password", "organization_name": "Test A", "organization_slug": format!("a-{suffix}")})).await;
     assert_eq!(status, StatusCode::OK, "{registered}");
+    assert_eq!(registered["data"]["mfa_step"], "enroll");
     let challenge = registered["data"]["token"].as_str().unwrap();
+    let (status, interrupted) = request(&app, "POST", "/api/v1/auth/login", None, credentials.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(interrupted["data"]["mfa_step"], "recover");
+    let interrupted = interrupted["data"]["token"].as_str().unwrap();
+    let (status, blocked) = request(&app, "POST", "/api/v1/auth/mfa/setup", Some(interrupted), Value::Null).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{blocked}");
+    assert!(blocked["data"]["totp_secret"].is_null());
     for path in ["/api/v1/assets", "/api/v1/findings", "/api/v1/audit-logs"] {
         let (status, response) = request(&app, "GET", path, Some(challenge), Value::Null).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(response["error"]["code"], "mfa_required");
     }
+    let link = recovery_link(&app, &mailbox, interrupted, &email).await;
+    let (status, _) = request(&app, "GET", "/api/v1/auth/me", Some(&link), Value::Null).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let exchange = "/api/v1/auth/mfa/recovery/exchange";
+    let (status, enrollment) = request(&app, "POST", exchange, None, json!({"token": link})).await;
+    assert_eq!(status, StatusCode::OK, "{enrollment}");
+    assert_eq!(enrollment["data"]["mfa_step"], "enroll");
+    let (status, _) = request(&app, "POST", exchange, None, json!({"token": link})).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let challenge = enrollment["data"]["token"].as_str().unwrap();
     let (status, setup) = request(
         &app,
         "POST",
@@ -533,6 +584,17 @@ async fn control_plane_http_enforces_mfa_roles_and_tenant_rls() {
     let token = verified["data"]["token"].as_str().unwrap();
     let owner = auth.verify(token).unwrap();
     assert_eq!(owner.role, "owner");
+    let (status, login) = request(&app, "POST", "/api/v1/auth/login", None, credentials.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(login["data"]["mfa_step"], "verify");
+    let login_challenge = login["data"]["token"].as_str().unwrap();
+    let (status, _) = request(&app, "POST", "/api/v1/auth/mfa/setup", Some(login_challenge), Value::Null).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = request(
+        &app, "POST", "/api/v1/auth/mfa/verify", Some(login_challenge),
+        json!({"code": verified["data"]["recovery_codes"][0]}),
+    ).await;
+    assert_eq!(status, StatusCode::OK);
 
     let tenant_b = Uuid::new_v4();
     let asset_b = Uuid::new_v4();
@@ -679,6 +741,7 @@ async fn control_plane_http_enforces_mfa_roles_and_tenant_rls() {
             sid,
             role: role.to_owned(),
             mfa: true,
+            purpose: None,
             exp: (Utc::now() + Duration::hours(1)).timestamp(),
             ..owner.clone()
         };
@@ -786,6 +849,26 @@ async fn control_plane_http_enforces_mfa_roles_and_tenant_rls() {
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
+
+    let (status, recovery) = request(&app, "POST", "/api/v1/auth/login", None, credentials).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(recovery["data"]["mfa_step"], "recover");
+    let recovery = recovery["data"]["token"].as_str().unwrap();
+    let link = recovery_link(&app, &mailbox, recovery, &email).await;
+    let mut expired = auth.verify(&link).unwrap();
+    expired.exp = (Utc::now() - Duration::seconds(1)).timestamp();
+    let expired = auth.issue(&expired).unwrap();
+    let (status, _) = request(&app, "POST", exchange, None, json!({"token": expired})).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, enrollment) = request(&app, "POST", exchange, None, json!({"token": link})).await;
+    assert_eq!(status, StatusCode::OK, "{enrollment}");
+    let enrollment = enrollment["data"]["token"].as_str().unwrap();
+    let (status, setup) = request(&app, "POST", "/api/v1/auth/mfa/setup", Some(enrollment), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{setup}");
+    let code = totp(setup["data"]["totp_secret"].as_str().unwrap());
+    let (status, session) = request(&app, "POST", "/api/v1/auth/mfa/verify", Some(enrollment), json!({"code": code})).await;
+    assert_eq!(status, StatusCode::OK, "{session}");
+    assert_eq!(session["data"]["recovery_codes"].as_array().unwrap().len(), 10);
 }
 
 fn sample_test_config() -> Config {
@@ -1400,6 +1483,7 @@ async fn belibayar_checkout_webhook_idempotency_mobile_guard_and_quota_provision
             sid: analyst_sid,
             role: "security_analyst".to_string(),
             mfa: true,
+            purpose: None,
             ..owner_claims.clone()
         })
         .unwrap();
@@ -2176,6 +2260,7 @@ async fn ai_copilot_enforces_dlp_semantic_cache_anti_injection_and_quotas() {
                 sid: aud_sid,
                 role: "read_only_auditor".to_string(),
                 mfa: true,
+                purpose: None,
                 ..claims_a.clone()
             })
             .unwrap();
@@ -4106,6 +4191,7 @@ async fn compliance_pdf_reports_trial_lock_generation_r2_presign_and_rls_audit()
                 sid,
                 role: role.to_string(),
                 mfa: true,
+                purpose: None,
                 ..claims_a.clone()
             })
             .unwrap();

@@ -1,6 +1,6 @@
 import 'package:material_ui/material_ui.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+
 import '../config/app_config.dart';
 import '../state/auth_controller.dart';
 import '../theme/kawalops_theme.dart';
@@ -55,14 +55,12 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                             width: 40,
                             height: 40,
                             decoration: BoxDecoration(
-                              color: Theme.of(
-                                context,
-                              ).colorScheme.primary.withValues(alpha: 0.14),
+                              color: Theme.of(context).colorScheme.primary
+                                  .withValues(alpha: 0.14),
                               borderRadius: BorderRadius.circular(8),
                               border: Border.all(
-                                color: Theme.of(
-                                  context,
-                                ).colorScheme.primary.withValues(alpha: 0.4),
+                                color: Theme.of(context).colorScheme.primary
+                                    .withValues(alpha: 0.4),
                               ),
                             ),
                             child: Icon(
@@ -196,52 +194,9 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                           ),
                         ),
                         const SizedBox(height: 10),
-                        if (auth.totpSecret != null) ...[
-                          Container(
-                            padding: const EdgeInsets.all(10),
-                            decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(8),
-                              border: Border.all(
-                                color: Theme.of(context).dividerColor,
-                              ),
-                            ),
-                            child: Row(
-                              children: [
-                                Expanded(
-                                  child: SelectableText(
-                                    'TOTP Secret: ${auth.totpSecret}',
-                                    style: const TextStyle(
-                                      fontFamily: 'monospace',
-                                      fontSize: 12,
-                                    ),
-                                  ),
-                                ),
-                                IconButton(
-                                  tooltip: 'Copy TOTP secret',
-                                  onPressed: () {
-                                    Clipboard.setData(
-                                      ClipboardData(text: auth.totpSecret!),
-                                    );
-                                  },
-                                  icon: const Icon(Icons.copy, size: 18),
-                                ),
-                              ],
-                            ),
-                          ),
-                          const SizedBox(height: 10),
-                        ] else ...[
-                          TextButton(
-                            onPressed: auth.busy
-                                ? null
-                                : controller.requestTotpSetup,
-                            child: const Text(
-                              'Need TOTP enrollment? Generate setup secret',
-                            ),
-                          ),
-                        ],
                         TextField(
                           controller: _mfaCtrl,
-                          keyboardType: TextInputType.number,
+                          autofillHints: const [AutofillHints.oneTimeCode],
                           decoration: const InputDecoration(
                             labelText: '6-digit TOTP or recovery code',
                             border: OutlineInputBorder(),

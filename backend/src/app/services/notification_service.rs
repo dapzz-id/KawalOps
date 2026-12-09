@@ -1,4 +1,4 @@
-use std::{env, time::Duration};
+use std::{env, sync::Arc, time::Duration};
 
 use lettre::{
     message::Mailbox, transport::smtp::authentication::Credentials, AsyncSmtpTransport,
@@ -18,6 +18,17 @@ pub struct NotificationService {
 pub trait NotificationSender: Send + Sync {
     async fn send_slack(&self, webhook: &str, text: &str) -> Result<(), &'static str>;
     async fn send_email(&self, to: &str, subject: &str, body: &str) -> Result<(), &'static str>;
+}
+
+#[axum::async_trait]
+impl<T: NotificationSender + ?Sized> NotificationSender for Arc<T> {
+    async fn send_slack(&self, webhook: &str, text: &str) -> Result<(), &'static str> {
+        self.as_ref().send_slack(webhook, text).await
+    }
+
+    async fn send_email(&self, to: &str, subject: &str, body: &str) -> Result<(), &'static str> {
+        self.as_ref().send_email(to, subject, body).await
+    }
 }
 
 #[derive(Clone)]

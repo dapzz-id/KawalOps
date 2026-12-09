@@ -121,6 +121,7 @@ class FakeKawalOpsApiClient implements KawalOpsApiClient {
   final registeredFcmTokens = <String>[];
   final revokedFcmTokens = <String>[];
   bool logoutCalled = false;
+  String? mfaStep;
 
   Future<SecurityFinding> Function(String findingId, String status)?
   onUpdateFindingStatus;
@@ -145,11 +146,12 @@ class FakeKawalOpsApiClient implements KawalOpsApiClient {
     required String email,
     required String password,
   }) async {
-    return const AuthTokenResult(token: 'mfa-challenge-jwt', mfaRequired: true);
+    return AuthTokenResult(
+      token: 'mfa-challenge-jwt',
+      mfaRequired: true,
+      mfaStep: mfaStep,
+    );
   }
-
-  @override
-  Future<String> setupTotp({required String token}) async => 'BASE32SECRET';
 
   @override
   Future<AuthTokenResult> verifyMfa({
@@ -560,6 +562,7 @@ void main() {
         find.text('Step 2 — Authenticator Verification (MFA)'),
         findsOneWidget,
       );
+      expect(find.textContaining('Generate setup secret'), findsNothing);
 
       await tester.enterText(
         find.widgetWithText(TextField, '6-digit TOTP or recovery code'),
@@ -584,6 +587,21 @@ void main() {
       expect(api.logoutCalled, isTrue);
       expect(store.token, isNull);
       expect(store.fcmToken, isNull);
+
+      api.mfaStep = 'recover';
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Work Email'),
+        'oncall@kawalops.id',
+      );
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Password'),
+        'VeryStrongPass#2026',
+      );
+      await tester.tap(find.widgetWithText(FilledButton, 'Sign In'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Complete authenticator setup on the KawalOps website'), findsOneWidget);
+      expect(find.text('Verify MFA'), findsNothing);
+      expect(store.token, isNull);
     },
   );
 

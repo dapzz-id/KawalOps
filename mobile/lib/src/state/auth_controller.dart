@@ -1,5 +1,7 @@
 import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+
 import '../config/app_config.dart';
 import '../models/api_models.dart';
 import '../services/api_client.dart';
@@ -18,7 +20,6 @@ class AuthState {
     required this.phase,
     this.token,
     this.pendingToken,
-    this.totpSecret,
     this.recoveryCodes = const [],
     this.me,
     this.biometricEnabled = false,
@@ -32,7 +33,6 @@ class AuthState {
   final AuthPhase phase;
   final String? token;
   final String? pendingToken;
-  final String? totpSecret;
   final List<String> recoveryCodes;
   final AuthMe? me;
   final bool biometricEnabled;
@@ -48,8 +48,6 @@ class AuthState {
     bool clearToken = false,
     String? pendingToken,
     bool clearPendingToken = false,
-    String? totpSecret,
-    bool clearTotpSecret = false,
     List<String>? recoveryCodes,
     AuthMe? me,
     bool clearMe = false,
@@ -68,7 +66,6 @@ class AuthState {
       pendingToken: clearPendingToken
           ? null
           : (pendingToken ?? this.pendingToken),
-      totpSecret: clearTotpSecret ? null : (totpSecret ?? this.totpSecret),
       recoveryCodes: recoveryCodes ?? this.recoveryCodes,
       me: clearMe ? null : (me ?? this.me),
       biometricEnabled: biometricEnabled ?? this.biometricEnabled,
@@ -239,11 +236,17 @@ class AuthController extends Notifier<AuthState> {
       final res = await api.login(email: email, password: password);
       ref.read(connectivityProvider.notifier).markHealthyResponse();
 
-      if (res.mfaRequired) {
+      if (res.mfaStep == 'recover') {
+        state = state.copyWith(
+          phase: AuthPhase.unauthenticated,
+          clearPendingToken: true,
+          busy: false,
+          errorMessage: 'Complete authenticator setup on the KawalOps website, then sign in here.',
+        );
+      } else if (res.mfaRequired) {
         state = state.copyWith(
           phase: AuthPhase.mfaRequired,
           pendingToken: res.token,
-          clearTotpSecret: true,
           busy: false,
         );
       } else {
@@ -262,18 +265,6 @@ class AuthController extends Notifier<AuthState> {
     }
   }
 
-  Future<void> requestTotpSetup() async {
-    final pending = state.pendingToken;
-    if (pending == null) return;
-    state = state.copyWith(busy: true, clearError: true);
-    try {
-      final secret = await ref.read(apiClientProvider).setupTotp(token: pending);
-      state = state.copyWith(busy: false, totpSecret: secret);
-    } on ApiException catch (e) {
-      state = state.copyWith(busy: false, errorMessage: e.message);
-    }
-  }
-
   Future<void> verifyMfa(String code) async {
     final pending = state.pendingToken;
     if (pending == null) return;
@@ -287,7 +278,6 @@ class AuthController extends Notifier<AuthState> {
       await store.writeToken(res.token);
       state = state.copyWith(
         clearPendingToken: true,
-        clearTotpSecret: true,
         recoveryCodes: res.recoveryCodes,
       );
       await _hydrateAuthenticatedSession(
@@ -304,7 +294,6 @@ class AuthController extends Notifier<AuthState> {
     state = state.copyWith(
       phase: AuthPhase.unauthenticated,
       clearPendingToken: true,
-      clearTotpSecret: true,
       clearError: true,
     );
   }
@@ -318,9 +307,7 @@ class AuthController extends Notifier<AuthState> {
     state = state.copyWith(busy: true, clearError: true);
     final ok = await ref
         .read(biometricServiceProvider)
-        .authenticate(
-          reason: 'Unlock KawalOps Security Posture Companion',
-        );
+        .authenticate(reason: 'Unlock KawalOps Security Posture Companion');
     if (!ok) {
       state = state.copyWith(
         busy: false,

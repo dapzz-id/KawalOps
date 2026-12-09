@@ -2,11 +2,13 @@ class AuthTokenResult {
   const AuthTokenResult({
     required this.token,
     required this.mfaRequired,
+    this.mfaStep,
     this.recoveryCodes = const [],
   });
 
   final String token;
   final bool mfaRequired;
+  final String? mfaStep;
   final List<String> recoveryCodes;
 
   factory AuthTokenResult.fromJson(Map<String, dynamic> json) {
@@ -16,6 +18,7 @@ class AuthTokenResult {
     return AuthTokenResult(
       token: (json['token'] as String?) ?? '',
       mfaRequired: (json['mfa_required'] as bool?) ?? false,
+      mfaStep: json['mfa_step'] as String?,
       recoveryCodes: codes,
     );
   }

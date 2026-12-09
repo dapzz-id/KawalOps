@@ -65,6 +65,36 @@ Tabel berikut mencatat riwayat perubahan repositori yang telah diselesaikan dan 
 
 | 9 Des 2026 01:43 WIB | OpenAI Codex (GPT-6) | `11-web-frontend-visual-refresh` | Menerapkan tampilan responsif Web SPA dan memperbaiki kegagalan saat membuka detail temuan dari daftar. | `frontend/index.html`, `frontend/src/`, checklist Change 11, dan `docs/AI_HANDOFF.md` | 13 tes lulus, build Vite lulus, verifikasi Chrome dua tema lulus, dan validasi OpenSpec ketat lulus. |
 
+| 9 Des 2026 02:25 WIB | OpenAI Codex (GPT-6) | `12-public-web-and-mfa-flow` | Menyusun proposal landing page, perombakan layar akun dan dasbor, serta pemisahan aktivasi MFA dari verifikasi login. | `openspec/changes/12-public-web-and-mfa-flow/`, `docs/AI_HANDOFF.md` | Validasi OpenSpec ketat lulus. Menunggu review dan keputusan alur penyiapan ulang MFA. |
+
+| 9 Des 2026 02:43 WIB | OpenAI Codex (GPT-6) | `12-public-web-and-mfa-flow` | Menerapkan landing page, layar akun, dan tata letak dasbor baru. Memisahkan verifikasi login dari aktivasi MFA serta menambah pemulihan email sekali pakai. | Backend autentikasi dan email, Web SPA, kompatibilitas Flutter, checklist Change 12, dan `docs/AI_HANDOFF.md` | 16 tes web, build Vite, pemeriksaan Chrome, pengujian autentikasi PostgreSQL, dan 6 tes Flutter lulus. |
+
+| 9 Des 2026 02:48 WIB | OpenAI Codex (GPT-6) | `12-public-web-and-mfa-flow` | Menjadikan demo interaktif sebagai fokus landing page dan menambah pertanyaan umum yang dapat dibuka. | `frontend/src/pages/{LandingPage.tsx,product-web.css}`, artefak Change 12, dan `docs/AI_HANDOFF.md` | 16 tes web, build Vite, validasi OpenSpec, dan pemeriksaan interaksi Chrome lulus. |
+
+### [2026-12-09 02:48 WIB] — OpenAI Codex (GPT-6)
+
+- **OpenSpec Change ID:** `12-public-web-and-mfa-flow`.
+- **Ringkasan Perubahan:** Landing page menawarkan tombol **Coba demo** dengan tiga skenario data contoh. Pengunjung dapat mengganti server, mengubah status temuan ilustratif, dan memilih kerangka laporan. Pertanyaan umum menjelaskan agen, verifikasi aset, dan akses laporan.
+- **File Dibuat / Diubah:** `frontend/src/pages/LandingPage.tsx`, `frontend/src/pages/product-web.css`, artefak perencanaan Change 12, dan `docs/AI_HANDOFF.md`.
+- **Hasil Uji & Build:** `npm run test` 16/16 lulus, `npm run build` lulus, dan validasi OpenSpec ketat lulus. Chrome memverifikasi demo serta pertanyaan umum dengan keyboard, tanpa permintaan API atau gulir horizontal, pada 320, 768, dan 1440 CSS px serta padanan zoom 200 persen pada desktop.
+- **Kendala / Catatan Penting (Blockers):** Belum dipush atau dipublikasikan. Pengiriman email pemulihan melalui penyedia produksi masih perlu diverifikasi saat rilis.
+
+### [2026-12-09 02:43 WIB] — OpenAI Codex (GPT-6)
+
+- **OpenSpec Change ID:** `12-public-web-and-mfa-flow`.
+- **Ringkasan Perubahan:** Landing page di `/`, masuk di `/masuk`, pendaftaran di `/daftar`, dan ringkasan di `/dashboard`. Tautan operasional dipertahankan dan tujuan kembali setelah login dibatasi ke rute internal. Tantangan login hanya memverifikasi faktor aktif melalui kode autentikator atau pemulihan. Pendaftaran dan penukaran tautan email satu kali menerbitkan izin aktivasi terpisah. Flutter mengarahkan pengguna yang perlu aktivasi ke web. Kunci dan token sensitif dalam respons autentikasi terkait diberi `Cache-Control: no-store`.
+- **File Dibuat / Diubah:** `frontend/src/{App.tsx,components/AppLayout.tsx,index.css,pages/{LandingPage.tsx,product-web.css,AuthPage.tsx,DashboardPage.tsx},test/ui_guardrails.test.tsx}`, controller autentikasi, middleware JWT, layanan autentikasi dan notifikasi, state dan rute backend, `backend/tests/foundation_integration_test.rs`, model/API/state/layar autentikasi dan tes Flutter, artefak Change 12, serta `docs/AI_HANDOFF.md`.
+- **Hasil Uji & Build:** `npm run test` lulus 16/16, `npm run build` lulus, dan Chrome memeriksa landing page, tautan langsung, verifikasi tanpa QR, pendaftaran dan pemulihan dengan QR, serta dasbor pada 320, 768, dan 1440 CSS px dan padanan zoom 200 persen dengan data uji. `cargo check --all-targets` lulus dan tes `control_plane_http_enforces_mfa_roles_and_tenant_rls` lulus pada PostgreSQL lokal 18.2 sebagai `kawalops_app` dengan pengiriman email yang ditangkap fixture. `flutter analyze --no-pub` dan `flutter test` 6/6 lulus. Validasi OpenSpec ketat lulus.
+- **Kendala / Catatan Penting (Blockers):** Belum dipush atau dipublikasikan. Rilis memerlukan build backend dan frontend yang kompatibel serta uji pengiriman melalui penyedia email produksi yang sudah dikonfigurasi. Kode memakai penyimpanan sesi yang sudah ada.
+
+### [2026-12-09 02:25 WIB] — OpenAI Codex (GPT-6)
+
+- **OpenSpec Change ID:** `12-public-web-and-mfa-flow`.
+- **Ringkasan Perubahan:** Memeriksa alur MFA Web SPA dan API bersama Flutter. Backend menolak setup ulang untuk faktor aktif, sementara tantangan login dan registrasi belum dibedakan untuk izin setup. Rancangan mencakup pemisahan tantangan, landing page publik, dan komposisi akun serta dasbor baru.
+- **File Dibuat / Diubah:** `openspec/changes/12-public-web-and-mfa-flow/` dan `docs/AI_HANDOFF.md`.
+- **Hasil Uji & Build:** `openspec validate 12-public-web-and-mfa-flow --strict --no-interactive` lulus dan 4/4 artefak perencanaan tersedia. Tidak ada perubahan kode aplikasi pada tahap ini.
+- **Kendala / Catatan Penting (Blockers):** Implementasi memerlukan persetujuan eksplisit berdasarkan `AGENTS.md` §2.2. Alur melanjutkan penyiapan MFA setelah pendaftaran terputus atau reset memerlukan keputusan Project Owner pada Bagian 6.
+
 ### [2026-12-09 01:43 WIB] — OpenAI Codex (GPT-6)
 
 - **OpenSpec Change ID:** `11-web-frontend-visual-refresh`.
@@ -606,6 +636,10 @@ Seluruh spesifikasi Fase 1 (`01` s.d. `06`) dan Fase 2 (`07` s.d. `10`) telah se
 
 **[SELESAI & TERVERIFIKASI LOKAL — 6/6 Tasks]** `11-web-frontend-visual-refresh` lulus tes, build, validasi OpenSpec, dan pemeriksaan Chrome dengan data uji. Publikasi build statis melalui proses VPS dan verifikasi URL produksi merupakan tahap rilis.
 
+### 4.5 Halaman Publik dan Pemisahan Alur MFA
+
+**[SELESAI & TERVERIFIKASI LOKAL — 5/5 Tasks]** `12-public-web-and-mfa-flow` mencakup demo landing page yang sudah diperiksa pada ponsel, tablet, dan desktop. Saat rilis, gunakan build backend dan frontend yang sesuai dan uji penerimaan email pemulihan dengan penyedia produksi.
+
 ## 5. Struktur Direktori Standar Backend Rust (Gaya Laravel)
 
 Semua AI Coding Agent **WAJIB** mematuhi penataan struktur folder berikut pada direktori `backend/` guna mencegah fragmentasi struktur arsitektur:
@@ -654,3 +688,5 @@ Berikut adalah daftar pertanyaan teknis yang memerlukan keputusan dari Project O
 12. **Migrasi dependensi frontend:** Apakah Project Owner menyetujui change OpenSpec untuk migrasi React Router v6 ke v7 serta pembaruan Vitest yang ditandai audit?
 
 13. **[TERJAWAB — 9 Des 2026] Persetujuan penyegaran tampilan Web SPA.** Project Owner meminta agar implementasi `11-web-frontend-visual-refresh` dipush untuk dilihat setelah deployment.
+
+14. **[TERJAWAB — 9 Des 2026] Otorisasi penyiapan MFA di luar login reguler.** Project Owner menyetujui tautan email satu kali ke alamat akun setelah kata sandi diverifikasi untuk registrasi yang terputus atau akun setelah reset sah. Verifikasi pengiriman langsung dari VPS memerlukan penyedia email transaksional produksi yang aktif. Change terkait `12-public-web-and-mfa-flow`.

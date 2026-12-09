@@ -30,6 +30,14 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/auth/mfa/setup", post(auth_controller::setup_mfa))
         .route("/api/v1/auth/mfa/verify", post(auth_controller::verify_mfa))
         .route(
+            "/api/v1/auth/mfa/recovery/email",
+            post(auth_controller::send_mfa_recovery_link),
+        )
+        .route(
+            "/api/v1/auth/mfa/recovery/exchange",
+            post(auth_controller::exchange_mfa_recovery_link),
+        )
+        .route(
             "/api/v1/auth/switch-tenant",
             post(auth_controller::switch_tenant),
         )

@@ -23,7 +23,7 @@ use crate::app::{
         external_scanner_service::{NetworkTlsProbe, RustlsNetworkProbe},
         fcm_service::FcmClient,
         mfa_service::MfaService,
-        notification_service::NotificationService,
+        notification_service::NotificationSender,
         r2_presign_service::{HttpR2ObjectClient, R2ObjectClient, R2PresignError, R2PresignService},
         remediation_catalog_service::RemediationSigner,
         ssrf_guard_service::{DnsResolver, HttpScannerFetcher, SsrfProtectedHttpFetcher, SystemDnsResolver},
@@ -50,7 +50,7 @@ pub struct AppState {
     pub mfa: Option<MfaService>,
     pub remediation_signer: Option<RemediationSigner>,
     pub auth_rate_limit: RateLimiter,
-    pub notification: Option<NotificationService>,
+    pub notification: Option<Arc<dyn NotificationSender>>,
 }
 
 impl AppState {

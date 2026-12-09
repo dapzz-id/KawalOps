@@ -32,8 +32,6 @@ abstract class KawalOpsApiClient {
     required String password,
   });
 
-  Future<String> setupTotp({required String token});
-
   Future<AuthTokenResult> verifyMfa({
     required String token,
     required String code,
@@ -253,15 +251,6 @@ class DioKawalOpsApiClient implements KawalOpsApiClient {
     '/api/v1/auth/login',
     data: {'email': email.trim(), 'password': password},
     parser: (d) => AuthTokenResult.fromJson(d as Map<String, dynamic>),
-  );
-
-  @override
-  Future<String> setupTotp({required String token}) => _request(
-    'POST',
-    '/api/v1/auth/mfa/setup',
-    token: token,
-    data: const <String, dynamic>{},
-    parser: (d) => ((d as Map<String, dynamic>)['totp_secret'] as String?) ?? '',
   );
 
   @override

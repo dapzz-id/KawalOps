@@ -58,7 +58,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db_pool = connect_lazy_pool(&config.database)?;
     let mut state = AppState::new(config.clone(), Some(db_pool))?
         .with_control_plane(&signing_key, &encryption_key);
-    state.notification = Some(NotificationService::from_env()?);
+    state.notification = Some(std::sync::Arc::new(NotificationService::from_env()?));
     if let Some(fcm) = kawalops_backend::app::services::fcm_service::FcmHttpV1Client::from_env()? {
         state = state.with_fcm_client(std::sync::Arc::new(fcm));
     }

@@ -5,7 +5,10 @@ use axum::{
 use sqlx::{Postgres, Transaction};
 
 use crate::{
-    app::{http::resources::control_plane::ApiError, services::auth_service::SessionClaims},
+    app::{
+        http::resources::control_plane::ApiError,
+        services::auth_service::{SessionClaims, SessionPurpose},
+    },
     bootstrap::app_state::AppState,
 };
 
@@ -44,6 +47,9 @@ impl FromRequestParts<AppState> for AuthJwt {
             .ok_or(ApiError::UNAUTHORIZED)?;
         let service = state.auth.as_ref().ok_or(ApiError::UNAVAILABLE)?;
         let claims = service.verify(jwt).map_err(|_| ApiError::UNAUTHORIZED)?;
+        if claims.purpose == Some(SessionPurpose::EmailLink) {
+            return Err(ApiError::UNAUTHORIZED);
+        }
         let pool = state.db_pool.as_ref().ok_or(ApiError::UNAVAILABLE)?;
         let mut tx = begin_tenant_rls_transaction(pool, claims.active_tenant_id).await?;
         let valid: bool = sqlx::query_scalar(

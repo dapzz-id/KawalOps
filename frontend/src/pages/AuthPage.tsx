@@ -1,418 +1,323 @@
-import { useMemo, useState } from 'react';
-import { Check, Copy, Loader2, Lock, QrCode, ShieldCheck } from 'lucide-react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { ArrowLeft, Check, Copy, Loader2 } from 'lucide-react';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { apiRequest } from '../lib/api';
 import { buildQrSvgPath, buildTotpOtpAuthUri, encodeQrMatrix } from '../lib/qr';
 import { useAuth } from '../context/AuthContext';
-import { useToast } from '../context/ToastContext';
+import { ProductBrand } from './LandingPage';
+import './product-web.css';
+
+type AuthMode = 'login' | 'register' | 'recovery';
+type MfaStep = 'verify' | 'enroll' | 'recover';
 
 interface AuthTokenResponse {
   token: string;
   mfa_required: boolean;
+  mfa_step?: MfaStep | null;
   recovery_codes?: string[];
 }
 
-export function AuthPage() {
-  const { setSessionToken } = useAuth();
-  const { pushToast } = useToast();
+const pageTitles = {
+  login: 'Masuk ke KawalOps',
+  register: 'Daftar organisasi',
+  recovery: 'Lanjutkan penyiapan MFA',
+} satisfies Record<AuthMode, string>;
 
-  const [mode, setMode] = useState<'login' | 'register'>('login');
+export function AuthPage({ mode = 'login', returnTo = '/dashboard' }: { mode?: AuthMode; returnTo?: string }) {
+  const { setSessionToken } = useAuth();
+  const location = useLocation();
+  const navigate = useNavigate();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [orgName, setOrgName] = useState('');
-  const [orgSlug, setOrgSlug] = useState('');
+  const [organizationName, setOrganizationName] = useState('');
+  const [organizationSlug, setOrganizationSlug] = useState('');
   const [submitting, setSubmitting] = useState(false);
-
-  // MFA challenge state after password verification when mfa_required=true or TOTP setup is requested
-  const [pendingToken, setPendingToken] = useState<string | null>(null);
+  const [error, setError] = useState('');
+  const [challenge, setChallenge] = useState<{ step: MfaStep; token: string } | null>(null);
   const [mfaCode, setMfaCode] = useState('');
   const [totpSecret, setTotpSecret] = useState<string | null>(null);
-  const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
+  const [codes, setCodes] = useState<{ token: string; values: string[] } | null>(null);
   const [copiedSecret, setCopiedSecret] = useState(false);
+  const [emailSent, setEmailSent] = useState(false);
+  const [emailLink, setEmailLink] = useState(mode === 'recovery' ? location.hash.slice(1) : '');
 
-  const otpauthUri = useMemo(() => {
+  useEffect(() => {
+    if (mode === 'recovery' && location.hash) {
+      navigate({ pathname: location.pathname, search: location.search, hash: '' }, { replace: true });
+    }
+  }, [mode, location.hash, location.pathname, location.search, navigate]);
+
+  const qr = useMemo(() => {
     if (!totpSecret) return null;
-    return buildTotpOtpAuthUri({
-      email,
-      secret: totpSecret,
-      issuer: 'KawalOps',
-    });
-  }, [email, totpSecret]);
-
-  const qrSvg = useMemo(() => {
-    if (!otpauthUri) return null;
     try {
-      return buildQrSvgPath(encodeQrMatrix(otpauthUri), 4);
+      const uri = buildTotpOtpAuthUri({ email, secret: totpSecret, issuer: 'KawalOps' });
+      return buildQrSvgPath(encodeQrMatrix(uri), 4);
     } catch {
       return null;
     }
-  }, [otpauthUri]);
+  }, [email, totpSecret]);
 
-  async function requestTotpEnrollment(challengeToken: string): Promise<boolean> {
+  async function run(action: () => Promise<void>, failure: string) {
+    setSubmitting(true);
+    setError('');
     try {
-      const setup = await apiRequest<{ totp_secret: string }>('/api/v1/auth/mfa/setup', {
+      await action();
+    } catch {
+      setError(failure);
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  function finish(token: string) {
+    setSessionToken(token);
+    navigate(returnTo, { replace: true });
+  }
+
+  async function fetchSetup(token: string) {
+    const result = await apiRequest<{ totp_secret: string }>('/api/v1/auth/mfa/setup', {
+      method: 'POST',
+      body: {},
+      token,
+    });
+    setTotpSecret(result.totp_secret);
+    setCopiedSecret(false);
+  }
+
+  function submitCredentials(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const registering = mode === 'register';
+    void run(async () => {
+      const login = { email: email.trim(), password };
+      const result = await apiRequest<AuthTokenResponse>(
+        registering ? '/api/v1/auth/register' : '/api/v1/auth/login',
+        {
+          method: 'POST',
+          body: registering
+            ? { ...login, organization_name: organizationName.trim(), organization_slug: organizationSlug.trim().toLowerCase() }
+            : login,
+          token: null,
+        },
+      );
+      setPassword('');
+      if (!result.mfa_required) {
+        finish(result.token);
+        return;
+      }
+
+      if (registering && result.mfa_step !== 'enroll') throw new Error('Invalid enrollment authorization');
+      const step = registering ? 'enroll' : result.mfa_step === 'recover' ? 'recover' : 'verify';
+      setChallenge({ token: result.token, step });
+      if (step === 'enroll') {
+        try {
+          await fetchSetup(result.token);
+        } catch {
+          setError('Kode QR belum tersedia. Coba kembali atau lanjutkan lewat login dan email jika sesi sudah kedaluwarsa.');
+        }
+      }
+    }, registering
+      ? 'Organisasi belum dapat dibuat. Periksa informasi Anda. Jika akun sudah terdaftar, masuk untuk melanjutkan.'
+      : 'Gagal masuk. Periksa email dan kata sandi, lalu coba lagi.');
+  }
+
+  function submitCode(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!challenge || challenge.step === 'recover') return;
+    void run(async () => {
+      const result = await apiRequest<AuthTokenResponse>('/api/v1/auth/mfa/verify', {
+        method: 'POST',
+        body: { code: mfaCode.trim() },
+        token: challenge.token,
+      });
+      setTotpSecret(null);
+      setMfaCode('');
+      if (result.recovery_codes?.length) {
+        setCodes({ token: result.token, values: result.recovery_codes });
+      } else {
+        finish(result.token);
+      }
+    }, 'Kode tidak dapat diverifikasi. Periksa kodenya atau mulai masuk lagi jika sesi sudah kedaluwarsa.');
+  }
+
+  function sendRecoveryEmail() {
+    if (challenge?.step !== 'recover') return;
+    void run(async () => {
+      await apiRequest('/api/v1/auth/mfa/recovery/email', {
         method: 'POST',
         body: {},
-        token: challengeToken,
+        token: challenge.token,
       });
-      setTotpSecret(setup.totp_secret);
-      setCopiedSecret(false);
-      return true;
-    } catch (err) {
-      pushToast({
-        variant: 'error',
-        title: 'MFA setup unavailable',
-        message: err instanceof Error ? err.message : 'Unable to start TOTP enrollment',
-      });
-      return false;
-    }
+      setEmailSent(true);
+    }, 'Email belum dapat dikirim. Coba lagi atau hubungi pengelola KawalOps.');
   }
 
-  async function handleCredentialSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    setSubmitting(true);
-    try {
-      const path = mode === 'login' ? '/api/v1/auth/login' : '/api/v1/auth/register';
-      const body =
-        mode === 'login'
-          ? { email: email.trim(), password }
-          : {
-              email: email.trim(),
-              password,
-              organization_name: orgName.trim(),
-              organization_slug: orgSlug.trim().toLowerCase(),
-            };
-
-      const res = await apiRequest<AuthTokenResponse>(path, { method: 'POST', body, token: null });
-      if (res.mfa_required) {
-        setPendingToken(res.token);
-        if (mode === 'register') {
-          const setupOk = await requestTotpEnrollment(res.token);
-          if (setupOk) {
-            pushToast({
-              variant: 'info',
-              title: 'Kode QR siap dipindai',
-              message: 'Pindai kode QR, lalu masukkan kode 6 digit.',
-            });
-          }
-        } else {
-          pushToast({
-            variant: 'info',
-            title: 'MFA verification required',
-            message: 'Enter your 6-digit authenticator code or setup TOTP to complete login.',
-          });
-        }
-      } else {
-        setSessionToken(res.token);
-        pushToast({
-          variant: 'success',
-          title: mode === 'login' ? 'Signed in to KawalOps' : 'Workspace initialized',
-          message: 'Active RLS tenant session established.',
-        });
+  function exchangeRecoveryLink() {
+    if (!emailLink) return;
+    void run(async () => {
+      const result = await apiRequest<AuthTokenResponse>('/api/v1/auth/mfa/recovery/exchange', {
+        method: 'POST',
+        body: { token: emailLink },
+        token: null,
+      });
+      setEmailLink('');
+      if (result.mfa_step !== 'enroll') throw new Error('Invalid enrollment authorization');
+      setChallenge({ token: result.token, step: 'enroll' });
+      try {
+        await fetchSetup(result.token);
+      } catch {
+        setError('Kode QR belum tersedia. Coba kembali atau mulai ulang melalui halaman masuk jika sesi sudah kedaluwarsa.');
       }
-    } catch (err) {
-      pushToast({
-        variant: 'error',
-        title: 'Authentication rejected',
-        message: err instanceof Error ? err.message : 'Invalid credentials or workspace parameters',
-      });
-    } finally {
-      setSubmitting(false);
-    }
+    }, 'Tautan tidak dapat digunakan. Masuk lagi untuk meminta tautan baru.');
   }
 
-  async function handleSetupTotp() {
-    if (!pendingToken) return;
-    setSubmitting(true);
-    try {
-      await requestTotpEnrollment(pendingToken);
-    } finally {
-      setSubmitting(false);
-    }
+  function goBack() {
+    setChallenge(null);
+    setTotpSecret(null);
+    setMfaCode('');
+    setEmailSent(false);
+    setError('');
+    if (mode !== 'login') navigate('/masuk', { replace: true });
   }
 
-  async function handleCopySecret() {
-    if (!totpSecret || typeof navigator === 'undefined' || !navigator.clipboard) return;
+  async function copySecret() {
+    if (!totpSecret) return;
     try {
       await navigator.clipboard.writeText(totpSecret);
       setCopiedSecret(true);
-      setTimeout(() => setCopiedSecret(false), 2000);
     } catch {
-      // Clipboard unavailable in restricted context
+      setError('Salin kunci secara manual dari panel penyiapan.');
     }
   }
 
-  async function handleVerifyMfa(e: React.FormEvent) {
-    e.preventDefault();
-    if (!pendingToken) return;
-    setSubmitting(true);
-    try {
-      const res = await apiRequest<AuthTokenResponse>('/api/v1/auth/mfa/verify', {
-        method: 'POST',
-        body: { code: mfaCode.trim() },
-        token: pendingToken,
-      });
-      if (res.recovery_codes && res.recovery_codes.length > 0) {
-        setRecoveryCodes(res.recovery_codes);
-      } else {
-        setSessionToken(res.token);
-      }
-    } catch (err) {
-      pushToast({
-        variant: 'error',
-        title: 'MFA verification failed',
-        message: err instanceof Error ? err.message : 'Invalid TOTP or recovery code',
-      });
-    } finally {
-      setSubmitting(false);
-    }
-  }
+  const heading = codes ? 'Simpan kode pemulihan'
+    : challenge?.step === 'enroll' ? 'Siapkan autentikator'
+    : challenge?.step === 'verify' ? 'Verifikasi dua langkah'
+    : challenge?.step === 'recover' ? 'Lanjutkan penyiapan MFA'
+    : pageTitles[mode];
+
+  const nextLabel = submitting ? <><Loader2 className="animate-spin" size={17} aria-hidden="true" /> Memproses</> : null;
 
   return (
-    <main className="auth-shell grid min-h-dvh place-items-center px-3 py-6 text-ink sm:px-6 sm:py-12">
-      <div className="w-full min-w-0 max-w-lg rounded-2xl border border-line bg-surface p-4 shadow-xl sm:p-8">
-        <div className="flex items-center gap-3 border-b border-line pb-4">
-          <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl border border-signal/40 bg-signal/10 text-signal">
-            <ShieldCheck className="h-5 w-5" />
-          </div>
-          <div>
-            <h1 className="text-base font-bold tracking-tight text-ink">KawalOps</h1>
-            <p className="text-xs text-muted">
-              Pantau kesehatan server dan temuan keamanan.
-            </p>
-          </div>
+    <main className="auth-shell product-auth product-auth-layout text-ink">
+      <aside className="product-auth-aside">
+        <ProductBrand />
+        <div className="product-auth-aside-copy">
+          <p>Pusat pemantauan keamanan Anda.</p>
+          <p>Pantau server dan tangani temuan dari satu ruang kerja.</p>
         </div>
+      </aside>
+      <div className="product-auth-main">
+        {!challenge && !codes && <Link to="/" className="mb-5 inline-flex min-h-11 items-center gap-2 font-semibold text-signal"><ArrowLeft size={16} aria-hidden="true" /> Beranda</Link>}
+        <h1>{heading}</h1>
+        {error && <p role="alert" className="mt-4 rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-rose-300">{error}</p>}
 
-        {recoveryCodes ? (
-          <div className="mt-5 space-y-4 text-xs">
-            <div className="rounded border border-amber-500/40 bg-amber-500/10 p-3 text-amber-300">
-              Simpan kode pemulihan sekali pakai ini di tempat aman sebelum membuka dasbor.
-            </div>
-            <div className="grid grid-cols-2 gap-2 rounded border border-line bg-elevated p-3 font-mono text-[11px] text-ink">
-              {recoveryCodes.map((c) => (
-                <div key={c} className="break-all">{c}</div>
-              ))}
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                setSessionToken(pendingToken);
-                setPendingToken(null);
-              }}
-              className="w-full rounded-md bg-signal py-2 text-xs font-semibold text-slate-950 hover:opacity-90"
-            >
-              Buka dasbor
-            </button>
+        {codes ? (
+          <div className="mt-4 space-y-4">
+            <p className="text-muted">Simpan kode sekali pakai ini di tempat aman. Anda bisa memakainya jika perangkat autentikator hilang.</p>
+            <ul className="grid grid-cols-2 gap-2 rounded-lg border border-line bg-elevated p-3 font-mono text-sm">
+              {codes.values.map((code) => <li key={code} className="break-all">{code}</li>)}
+            </ul>
+            <button type="button" className="product-button product-button-primary" onClick={() => finish(codes.token)}>Buka dasbor</button>
           </div>
-        ) : pendingToken ? (
-          <form onSubmit={(e) => void handleVerifyMfa(e)} className="mt-5 space-y-4 text-xs">
-            <div className="flex items-center gap-2 text-ink">
-              <Lock className="h-4 w-4 text-signal" />
-              <span className="font-semibold">
-                {totpSecret
-                  ? 'Pindai kode QR untuk menyiapkan MFA'
-                  : 'Verifikasi dua langkah (MFA)'}
-              </span>
-            </div>
-
-            {totpSecret ? (
-              <div className="space-y-3 rounded-md border border-line bg-elevated p-3.5">
-                {qrSvg && (
-                  <div className="flex flex-col items-center gap-2">
-                    <div className="max-w-full rounded-lg bg-white p-2.5 shadow-sm">
-                      <svg
-                        role="img"
-                        aria-label="TOTP Authenticator QR Code"
-                        className="h-auto max-w-full"
-                        width={184}
-                        height={184}
-                        viewBox={`0 0 ${qrSvg.viewBoxSize} ${qrSvg.viewBoxSize}`}
-                        shapeRendering="crispEdges"
+        ) : challenge?.step === 'recover' ? (
+          <div className="mt-4 space-y-4">
+            <p className="text-muted">Kami akan mengirim tautan sekali pakai ke email akun Anda. Tautan berlaku 10 menit.</p>
+            {emailSent && <p role="status" className="rounded-lg border border-line bg-elevated p-3">Periksa kotak masuk dan folder spam, lalu buka tautan untuk menyiapkan autentikator.</p>}
+            <button type="button" className="product-button product-button-primary" onClick={sendRecoveryEmail} disabled={submitting}>
+              {nextLabel ?? (emailSent ? 'Kirim ulang tautan' : 'Kirim tautan ke email')}
+            </button>
+            <button type="button" className="product-button product-button-outline" onClick={goBack} disabled={submitting}>Kembali</button>
+          </div>
+        ) : challenge ? (
+          <>
+            <p className="text-muted">{challenge.step === 'verify'
+              ? 'Masukkan kode dari aplikasi autentikator Anda atau salah satu kode pemulihan.'
+              : 'Pindai kode QR menggunakan aplikasi autentikator, lalu masukkan kode 6 digit.'}</p>
+            {challenge.step === 'enroll' && (
+              totpSecret ? (
+                <div className="mt-5 grid gap-4 rounded-xl border border-line bg-elevated p-4">
+                  {qr && (
+                    <svg role="img" aria-label="Kode QR autentikator" width={184} height={184} viewBox={'0 0 ' + qr.viewBoxSize + ' ' + qr.viewBoxSize} shapeRendering="crispEdges" className="mx-auto h-auto max-w-full rounded bg-white">
+                      <rect width={qr.viewBoxSize} height={qr.viewBoxSize} fill="#fff" />
+                      <path d={qr.pathData} fill="#090d16" />
+                    </svg>
+                  )}
+                  <div className="rounded-lg border border-line bg-surface p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold">Kunci pengaturan manual</span>
+                      <button
+                        type="button"
+                        className="inline-flex items-center gap-2 rounded-lg border border-line px-3 text-signal"
+                        onClick={() => void copySecret()}
                       >
-                        <rect
-                          width={qrSvg.viewBoxSize}
-                          height={qrSvg.viewBoxSize}
-                          fill="#ffffff"
-                        />
-                        <path d={qrSvg.pathData} fill="#090d16" />
-                      </svg>
+                        {copiedSecret ? <Check size={16} aria-hidden="true" /> : <Copy size={16} aria-hidden="true" />}
+                        {copiedSecret ? 'Tersalin' : 'Salin'}
+                      </button>
                     </div>
-                    <p className="text-center text-[11px] text-muted">
-                      Pindai dengan Google Authenticator, Authy, atau 2FAS ({email.trim().toLowerCase() || 'KawalOps'})
-                    </p>
+                    <p className="mt-2 select-all break-all font-mono text-signal">{totpSecret}</p>
                   </div>
-                )}
-
-                <div className="rounded border border-line/80 bg-surface p-2.5 font-mono text-[11px] text-ink">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-sans text-[10px] text-muted">
-                      Kunci pengaturan manual
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => void handleCopySecret()}
-                      className="inline-flex shrink-0 items-center gap-1.5 rounded border border-line px-3 py-1 font-sans text-xs text-signal hover:bg-elevated"
-                    >
-                      {copiedSecret ? (
-                        <>
-                          <Check className="h-3 w-3" />
-                          Tersalin
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="h-3 w-3" />
-                          Salin
-                        </>
-                      )}
-                    </button>
-                  </div>
-                  <p className="mt-1 select-all break-all text-signal">{totpSecret}</p>
                 </div>
-              </div>
-            ) : (
-              <button
-                type="button"
-                disabled={submitting}
-                onClick={() => void handleSetupTotp()}
-                className="inline-flex items-center gap-1.5 text-left font-medium text-signal hover:underline"
-              >
-                <QrCode className="h-3.5 w-3.5" />
-                Tampilkan kode QR untuk menyiapkan MFA
-              </button>
+              ) : (
+                <button type="button" disabled={submitting} className="product-button product-button-outline mt-4"
+                  onClick={() => void run(() => fetchSetup(challenge.token), 'Sesi penyiapan mungkin telah berakhir. Mulai lagi melalui halaman masuk.')}>
+                  {nextLabel ?? 'Muat ulang kode QR'}
+                </button>
+              )
             )}
-
-            <div>
-              <label htmlFor="mfa-code" className="block font-medium text-ink">
-                Kode 6 digit atau kode pemulihan
-              </label>
-              <input
-                id="mfa-code"
-                required
-                autoFocus
-                inputMode="numeric"
-                value={mfaCode}
-                onChange={(e) => setMfaCode(e.target.value)}
-                placeholder="123456"
-                className="mt-1 w-full rounded border border-line bg-elevated px-3 py-2 font-mono text-sm text-ink focus:border-signal focus:outline-none"
-              />
-            </div>
-
-            <div className="flex gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setPendingToken(null);
-                  setTotpSecret(null);
-                  setMfaCode('');
-                  setCopiedSecret(false);
-                }}
-                className="rounded-md border border-line bg-elevated px-3 py-2 text-xs font-medium text-muted hover:text-ink"
-              >
-                Kembali
+            <form onSubmit={submitCode}>
+              <div>
+                <label htmlFor="mfa-code">{challenge.step === 'verify' ? 'Kode 6 digit atau kode pemulihan' : 'Kode 6 digit'}</label>
+                <input id="mfa-code" required autoFocus={challenge.step === 'verify'} autoComplete="one-time-code" inputMode={challenge.step === 'enroll' ? 'numeric' : 'text'}
+                  maxLength={64} value={mfaCode} onChange={(event) => setMfaCode(event.target.value)} />
+              </div>
+              <button className="product-button product-button-primary" type="submit" disabled={submitting || (challenge.step === 'enroll' && !totpSecret)}>
+                {nextLabel ?? 'Verifikasi dan masuk'}
               </button>
-              <button
-                type="submit"
-                disabled={submitting}
-                className="inline-flex flex-1 items-center justify-center gap-2 rounded-md bg-signal px-3 py-2 text-xs font-semibold text-slate-950 hover:opacity-90 disabled:opacity-50"
-              >
-                {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                Verifikasi dan masuk
-              </button>
-            </div>
-          </form>
+              <button className="product-button product-button-outline" type="button" onClick={goBack} disabled={submitting}>Kembali</button>
+            </form>
+          </>
+        ) : mode === 'recovery' ? (
+          <div className="mt-4 space-y-4">
+            <p className="text-muted">{emailLink
+              ? 'Lanjutkan untuk menukar tautan email Anda dengan kode QR penyiapan.'
+              : 'Buka tautan dari email KawalOps, atau masuk untuk meminta tautan baru.'}</p>
+            {emailLink && <button type="button" className="product-button product-button-primary" disabled={submitting} onClick={exchangeRecoveryLink}>{nextLabel ?? 'Lanjutkan penyiapan'}</button>}
+            <Link to="/masuk" className="product-button product-button-outline">Ke halaman masuk</Link>
+          </div>
         ) : (
           <>
-            <div className="mt-4 grid grid-cols-2 rounded-md border border-line bg-elevated p-1 text-xs">
-              <button
-                type="button"
-                onClick={() => setMode('login')}
-                className={`rounded py-1.5 font-semibold transition-colors ${
-                  mode === 'login' ? 'bg-surface text-ink shadow-sm' : 'text-muted hover:text-ink'
-                }`}
-              >
-                Masuk
-              </button>
-              <button
-                type="button"
-                onClick={() => setMode('register')}
-                className={`rounded py-1.5 font-semibold transition-colors ${
-                  mode === 'register' ? 'bg-surface text-ink shadow-sm' : 'text-muted hover:text-ink'
-                }`}
-              >
-                Daftar organisasi
-              </button>
-            </div>
-
-            <form onSubmit={(e) => void handleCredentialSubmit(e)} className="mt-5 space-y-3.5 text-xs">
+            <p className="text-muted">{mode === 'register'
+              ? 'Buat ruang kerja untuk tim Anda, lalu aktifkan verifikasi dua langkah.'
+              : 'Gunakan email kerja dan kata sandi akun KawalOps Anda.'}</p>
+            <form onSubmit={submitCredentials}>
               {mode === 'register' && (
                 <>
                   <div>
-                    <label htmlFor="org-name" className="block font-medium text-ink">
-                      Nama organisasi
-                    </label>
-                    <input
-                      id="org-name"
-                      required
-                      value={orgName}
-                      onChange={(e) => setOrgName(e.target.value)}
-                      placeholder="PT Nusantara Digital"
-                      className="mt-1 w-full rounded border border-line bg-elevated px-3 py-2 text-ink focus:border-signal focus:outline-none"
-                    />
+                    <label htmlFor="org-name">Nama organisasi</label>
+                    <input id="org-name" required maxLength={160} placeholder="PT Nusantara Digital" value={organizationName} onChange={(event) => setOrganizationName(event.target.value)} />
                   </div>
                   <div>
-                    <label htmlFor="org-slug" className="block font-medium text-ink">
-                      ID organisasi
-                    </label>
-                    <input
-                      id="org-slug"
-                      required
-                      value={orgSlug}
-                      onChange={(e) => setOrgSlug(e.target.value)}
-                      placeholder="nusantara-sec"
-                      className="mt-1 w-full rounded border border-line bg-elevated px-3 py-2 font-mono text-ink focus:border-signal focus:outline-none"
-                    />
+                    <label htmlFor="org-slug">ID organisasi</label>
+                    <input id="org-slug" required maxLength={63} placeholder="nusantara-digital" value={organizationSlug}
+                      aria-describedby="org-slug-hint" onChange={(event) => setOrganizationSlug(event.target.value)} />
+                    <p id="org-slug-hint" className="mt-1 text-sm text-muted">Gunakan huruf kecil, angka, dan tanda hubung.</p>
                   </div>
                 </>
               )}
-
               <div>
-                <label htmlFor="auth-email" className="block font-medium text-ink">
-                  Email kerja
-                </label>
-                <input
-                  id="auth-email"
-                  type="email"
-                  required
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="secops@company.id"
-                  className="mt-1 w-full rounded border border-line bg-elevated px-3 py-2 text-ink focus:border-signal focus:outline-none"
-                />
+                <label htmlFor="auth-email">Email kerja</label>
+                <input id="auth-email" type="email" autoComplete="username" required value={email} onChange={(event) => setEmail(event.target.value)} />
               </div>
-
               <div>
-                <label htmlFor="auth-password" className="block font-medium text-ink">
-                  Kata sandi (minimal 12 karakter)
-                </label>
-                <input
-                  id="auth-password"
-                  type="password"
-                  required
-                  minLength={12}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  className="mt-1 w-full rounded border border-line bg-elevated px-3 py-2 text-ink focus:border-signal focus:outline-none"
-                />
+                <label htmlFor="auth-password">Kata sandi (minimal 12 karakter)</label>
+                <input id="auth-password" type="password" autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
+                  required minLength={12} value={password} onChange={(event) => setPassword(event.target.value)} />
               </div>
-
-              <button
-                type="submit"
-                disabled={submitting}
-                className="inline-flex w-full items-center justify-center gap-2 rounded-md bg-signal px-3.5 py-2.5 text-xs font-semibold text-slate-950 hover:opacity-90 disabled:opacity-50"
-              >
-                {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                {mode === 'login' ? 'Masuk ke KawalOps' : 'Buat organisasi dan lanjutkan'}
+              <button className="product-button product-button-primary" type="submit" disabled={submitting}>
+                {nextLabel ?? (mode === 'register' ? 'Buat organisasi dan lanjutkan' : 'Masuk')}
               </button>
             </form>
+            <p className="product-auth-switch">{mode === 'register' ? <>Sudah punya akun? <Link to="/masuk">Masuk</Link></> : <>Organisasi baru? <Link to="/daftar">Daftar organisasi</Link></>}</p>
           </>
         )}
       </div>

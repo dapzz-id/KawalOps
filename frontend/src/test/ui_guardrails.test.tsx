@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
+import { workspaceDestination } from '../App';
 import { AuthProvider, useAuth } from '../context/AuthContext';
 import { ToastProvider } from '../context/ToastContext';
 import { AuthPage } from '../pages/AuthPage';
@@ -851,7 +852,7 @@ describe('KawalOps Web SPA UX & Security Guardrails', () => {
 
       if (url.endsWith('/api/v1/auth/register') && init?.method === 'POST') {
         return Promise.resolve(
-          jsonResponse(envelope({ token: 'challenge-reg-jwt', mfa_required: true })),
+          jsonResponse(envelope({ token: 'challenge-reg-jwt', mfa_required: true, mfa_step: 'enroll' })),
         );
       }
       if (url.endsWith('/api/v1/auth/mfa/setup') && init?.method === 'POST') {
@@ -881,14 +882,13 @@ describe('KawalOps Web SPA UX & Security Guardrails', () => {
         <ToastProvider>
           <AuthProvider>
             <MemoryRouter>
-              <AuthPage />
+              <AuthPage mode="register" />
             </MemoryRouter>
           </AuthProvider>
         </ToastProvider>
       </QueryClientProvider>,
     );
 
-    fireEvent.click(screen.getByRole('button', { name: 'Daftar organisasi' }));
     fireEvent.change(screen.getByLabelText('Nama organisasi'), {
       target: { value: 'PT Neura Cakrawira' },
     });
@@ -905,7 +905,7 @@ describe('KawalOps Web SPA UX & Security Guardrails', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Buat organisasi dan lanjutkan' }));
 
     // Immediately displays QR Code SVG + fallback manual secret without an extra Generate click
-    const qrImg = await screen.findByRole('img', { name: 'TOTP Authenticator QR Code' });
+    const qrImg = await screen.findByRole('img', { name: 'Kode QR autentikator' });
     expect(qrImg).toBeInTheDocument();
     expect(qrImg.querySelector('path')?.getAttribute('d')).toContain('M');
     expect(screen.getByText('QCLFC4KW7VKOV2APAELXFLILP6ONDDMI')).toBeInTheDocument();
@@ -925,12 +925,45 @@ describe('KawalOps Web SPA UX & Security Guardrails', () => {
     expect(mat.modules[mat.size - 1][0]).toBe(true);
     expect(buildQrSvgPath(mat).pathData.length).toBeGreaterThan(50);
 
-    fireEvent.change(screen.getByLabelText('Kode 6 digit atau kode pemulihan'), {
+    fireEvent.change(screen.getByLabelText('Kode 6 digit'), {
       target: { value: '654321' },
     });
     fireEvent.click(screen.getByRole('button', { name: 'Verifikasi dan masuk' }));
 
     expect(await screen.findByText('REC-1111-2222')).toBeInTheDocument();
+  });
+
+  it.each(['verify', 'recover'] as const)('keeps MFA setup off the %s login step', async (step) => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = extractUrl(input);
+      if (url.endsWith('/api/v1/auth/login')) {
+        return jsonResponse(envelope({ token: 'login-challenge', mfa_required: true, mfa_step: step }));
+      }
+      if (url.endsWith('/api/v1/auth/mfa/recovery/email')) return jsonResponse(envelope({ sent: true }));
+      return jsonResponse(envelope(createMe()));
+    });
+
+    renderWithProviders(<AuthPage />);
+    fireEvent.change(screen.getByLabelText('Email kerja'), { target: { value: 'owner@example.test' } });
+    fireEvent.change(screen.getByLabelText(/Kata sandi/), { target: { value: 'test password 1234' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Masuk' }));
+
+    if (step === 'verify') {
+      expect(await screen.findByLabelText('Kode 6 digit atau kode pemulihan')).toBeInTheDocument();
+    } else {
+      fireEvent.click(await screen.findByRole('button', { name: 'Kirim tautan ke email' }));
+      expect(await screen.findByRole('status')).toHaveTextContent('Periksa kotak masuk');
+    }
+    expect(screen.queryByRole('img', { name: 'Kode QR autentikator' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /kode QR|salin/i })).not.toBeInTheDocument();
+    expect(fetchMock.mock.calls.some(([input]) => extractUrl(input).endsWith('/api/v1/auth/mfa/setup'))).toBe(false);
+  });
+
+  it('restores workspace deep links and keeps account redirects on trusted routes', () => {
+    expect(workspaceDestination('/servers/demo?tab=metrics')).toBe('/servers/demo?tab=metrics');
+    for (const invalid of ['//example.test', '/\\example.test', '/\t/example.test', 'https://example.test', '/pemulihan-mfa']) {
+      expect(workspaceDestination(invalid)).toBe('/dashboard');
+    }
   });
 
   it('keeps AgentOnboardingModal viewport-bounded with clean origin display and scrollable installer box', async () => {
