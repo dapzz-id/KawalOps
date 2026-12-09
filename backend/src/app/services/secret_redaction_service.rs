@@ -548,18 +548,24 @@ fn redact_high_entropy_tokens(input: &str, count: &mut usize) -> String {
             let mut end = i;
             while end < bytes.len()
                 && !bytes[end].is_ascii_whitespace()
-                && !matches!(bytes[end], b',' | b';' | b'"' | b'\'' | b'(' | b')' | b'{' | b'}' | b'<' | b'>')
+                && !matches!(
+                    bytes[end],
+                    b',' | b';' | b'"' | b'\'' | b'`' | b'*' | b'(' | b')' | b'{' | b'}' | b'<' | b'>'
+                )
             {
                 end += 1;
             }
-            let token = &input[i..end];
+            let raw_token = &input[i..end];
+            let trimmed_len = raw_token.trim_end_matches([':', '.', '?', '!']).len();
+            let token_end = if trimmed_len > 0 { i + trimmed_len } else { end };
+            let token = &input[i..token_end];
             if is_high_entropy_secret_token(token) {
                 out.push_str(REDACTED_SECRET);
                 *count += 1;
-                i = end;
+                i = token_end;
                 continue;
             }
-            out.push_str(token);
+            out.push_str(raw_token);
             i = end;
             continue;
         }
@@ -590,7 +596,7 @@ fn is_high_entropy_secret_token(token: &str) -> bool {
     {
         return false;
     }
-    if token.contains("://") {
+    if token.contains("://") || is_hyphenated_technical_label(token) {
         return false;
     }
 
@@ -619,6 +625,28 @@ fn is_high_entropy_secret_token(token: &str) -> bool {
     } else {
         entropy >= 3.6
     }
+}
+
+/// Preserves standard hyphenated HTTP header & config names (e.g. `Strict-Transport-Security`,
+/// `Access-Control-Allow-Credentials`, `Cross-Origin-Opener-Policy`) while still flagging random
+/// mixed-case or alphanumeric secrets.
+fn is_hyphenated_technical_label(token: &str) -> bool {
+    let mut seg_count = 0usize;
+    for seg in token.split('-') {
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return false;
+        }
+        let mut chars = seg.chars();
+        let first = chars.next().expect("non-empty segment");
+        let is_title = first.is_ascii_uppercase() && chars.all(|c| c.is_ascii_lowercase());
+        let is_lower = seg.bytes().all(|b| b.is_ascii_lowercase());
+        let is_short_upper = seg.len() <= 5 && seg.bytes().all(|b| b.is_ascii_uppercase());
+        if !(is_title || is_lower || is_short_upper) {
+            return false;
+        }
+        seg_count += 1;
+    }
+    seg_count >= 3
 }
 
 fn shannon_entropy(s: &str) -> f64 {
@@ -721,5 +749,22 @@ mod tests {
         let report = SecretRedactionService::redact_with_report(clean);
         assert_eq!(report.redactions_applied, 0);
         assert_eq!(report.redacted, clean);
+    }
+
+    #[test]
+    fn preserves_http_security_headers_while_catching_hyphenated_secrets() {
+        let safe_advice = "Tambahkan header `Content-Security-Policy`: frame-ancestors 'self', `Strict-Transport-Security`: max-age=31536000, Access-Control-Allow-Credentials, Cross-Origin-Opener-Policy, dan X-Permitted-Cross-Domain-Policies.";
+        let report = SecretRedactionService::redact_with_report(safe_advice);
+        assert_eq!(report.redactions_applied, 0);
+        assert_eq!(report.redacted, safe_advice);
+        assert!(!SecretRedactionService::contains_sensitive_pattern(safe_advice));
+
+        // Real random mixed-case / alphanumeric secrets must still be detected & redacted cleanly
+        let leaky = "Secret `AbCdEfGh-IjKlMnOp-QrStUvWx` and opaque token aB3d-eF9g-hI2j-kL7m-nP4q.";
+        let redacted = SecretRedactionService::redact(leaky);
+        assert!(!redacted.contains("AbCdEfGh-IjKlMnOp-QrStUvWx"));
+        assert!(!redacted.contains("aB3d-eF9g-hI2j-kL7m-nP4q"));
+        assert!(redacted.ends_with('.'));
+        assert!(SecretRedactionService::contains_sensitive_pattern(leaky));
     }
 }

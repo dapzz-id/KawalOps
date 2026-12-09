@@ -71,6 +71,20 @@ Tabel berikut mencatat riwayat perubahan repositori yang telah diselesaikan dan 
 
 | 9 Des 2026 02:48 WIB | OpenAI Codex (GPT-6) | `12-public-web-and-mfa-flow` | Menjadikan demo interaktif sebagai fokus landing page dan menambah pertanyaan umum yang dapat dibuka. | `frontend/src/pages/{LandingPage.tsx,product-web.css}`, artefak Change 12, dan `docs/AI_HANDOFF.md` | 16 tes web, build Vite, validasi OpenSpec, dan pemeriksaan interaksi Chrome lulus. |
 | 9 Des 2026 09:24 WIB | Antigravity | Dukungan SMTP Port `465` Implicit TLS (`smtp.mx.cloudflare.net` / `CONTROL_PLANE_SMTP_PORT`) | Memperbarui `NotificationService` (`backend/src/app/services/notification_service.rs`) dan `.env.example` untuk mendukung pemilihan otomatis & eksplisit port `465` Implicit TLS (`AsyncSmtpTransport::relay`) bagi Cloudflare Email Sending (`smtp.mx.cloudflare.net`) sambil tetap menjaga default `587` STARTTLS (`starttls_relay`) serta menambah 2 unit test parsing port/TLS. | `.env.example`, `backend/src/app/services/notification_service.rs`, `docs/AI_HANDOFF.md` | `cargo check --all-targets` OK; `cargo test --lib` (**33 passed; 0 failed**); `foundation_integration_test` non-DB (**8 passed; 0 failed; 9 DB-ignored**); PRD `SHA-256` utuh. |
+| 9 Des 2026 10:38 WIB | Antigravity | Perbaikan False Positive DLP Header HTTP pada AI Copilot (`05-ai-copilot-v1`) | Memperbarui `redact_high_entropy_tokens` dan menambahkan `is_hyphenated_technical_label` di `backend/src/app/services/secret_redaction_service.rs` agar backtick/tanda baca ujung tidak memperpanjang kata serta nama HTTP security header ber-hyphen tanpa angka (`Strict-Transport-Security`, `Content-Security-Policy`, `Access-Control-Allow-Credentials`, dll.) tidak lagi ditolak sebagai secret berentropi tinggi oleh validator AI Copilot. | `backend/src/app/services/secret_redaction_service.rs`, `docs/AI_HANDOFF.md` | `cargo check --all-targets` OK; `cargo test --lib` (**34 passed; 0 failed**); `foundation_integration_test` non-DB (**8 passed; 0 failed; 9 DB-ignored**); PRD `SHA-256` utuh. |
+
+### [2026-12-09 10:38 WIB] — Antigravity
+- **OpenSpec Change ID:** Perbaikan bug *false positive* validator DLP AI Security Copilot (`05-ai-copilot-v1`) atas persetujuan eksplisit *Project Owner* (`ya`).
+- **Ringkasan Perubahan:**
+  - Memperbaiki `redact_high_entropy_tokens` di `backend/src/app/services/secret_redaction_service.rs` agar memutus token pada backtick `` ` `` / `*` dan mengabaikan tanda baca ujung (`:`, `.`, `?`, `!`) sebelum pengecekan entropi, serta menambahkan `is_hyphenated_technical_label` agar nama HTTP header / konfigurasi standar ber-hyphen tanpa angka (seperti `Strict-Transport-Security`, `Content-Security-Policy`, `Access-Control-Allow-Credentials`, `Cross-Origin-Opener-Policy`, `X-Permitted-Cross-Domain-Policies`) tidak dianggap secret token yang membuat output `gemini-3.5-flash` ditolak dengan `LLM output contained unredacted sensitive patterns`.
+  - Menambahkan unit test `preserves_http_security_headers_while_catching_hyphenated_secrets` yang memverifikasi nama HTTP header dipertahankan dan secret acak campuran/berangka tetap disensor.
+- **File Dibuat / Diubah:**
+  - *Diubah:* `backend/src/app/services/secret_redaction_service.rs`, `docs/AI_HANDOFF.md`.
+- **Hasil Uji & Build:**
+  - `backend/`: `cargo check --all-targets` OK (`CARGO_TARGET_DIR` terisolasi); `cargo test --lib` (**34 passed; 0 failed**); `cargo test --test foundation_integration_test` (**8 passed; 0 failed; 9 ignored** memerlukan PostgreSQL/test env).
+  - Hash `SHA-256` `docs/PRD-KawalOps.md`: `CD46B654662C732939E214C7D6D1E9CF1E9FA379AB268568E45873D8CDBC7E69` (utuh tidak berubah).
+- **Kendala / Catatan Penting:**
+  - Di VPS `maisarinalvin`, jalankan `git pull origin main`, `cd /opt/kawalops/backend && cargo build --release`, `chown -R kawalops:kawalops /opt/kawalops`, dan `sudo systemctl restart kawalops-backend`, lalu uji kembali **Temuan keamanan → Inspect** pada dashboard.
 
 ### [2026-12-09 09:24 WIB] — Antigravity
 - **OpenSpec Change ID:** Penyesuaian transportasi SMTP email notifikasi `02-control-plane-auth-rbac` atas persetujuan eksplisit *Project Owner* (`ya`).
