@@ -81,6 +81,17 @@ Tabel berikut mencatat riwayat perubahan repositori yang telah diselesaikan dan 
 | 9 Des 2026 17:40 WIB | OpenAI Codex (GPT-6) | `13-domain-clickjacking-remediation` | Mendukung pembacaan terbatas include TLS standar Certbot yang ditemukan pada lima virtual host di akarvana. | Parser Nginx agent, tes, runbook dan Change 13 | Agent 15 tes lulus, cross-check x86_64/aarch64 Linux musl dan validasi OpenSpec lulus. |
 | 9 Des 2026 20:40 WIB | OpenAI Codex (GPT-6) | `15-server-domain-management` | Proposal inventaris dan pengelolaan virtual host Nginx/Apache, verifikasi HTTPS berbasis agent, serta urutan rilis. | Artefak OpenSpec Change 15 dan handoff. | 4/4 artefak perencanaan lengkap, OpenSpec strict 14/14 lulus pada cabang proposal. |
 | 9 Des 2026 21:03 WIB | OpenAI Codex (GPT-6) | `15-server-domain-management` | Inventaris tahap awal untuk konfigurasi standar Nginx/Apache, laporan agent dan impor domain di dashboard. | Agent, backend, migrasi 21, frontend, tes dan handoff. | Tes agent 16, tes frontend 20 dan build lulus. Tes integrasi PostgreSQL serta cross-check Linux lulus. |
+| 9 Des 2026 23:13 WIB | OpenAI Codex (GPT-6) | `16-managed-ssh-access` | Proposal SSH per perangkat, passphrase sebelum perintah enrollment, dan pencabutan saat uninstall. | OpenSpec Change 16 dan handoff. | Empat artefak lengkap dan OpenSpec strict 15/15 lulus. |
+
+#### Proposal Change 16 — 9 Des 2026 23:13 WIB
+
+- **Agent & model** OpenAI Codex (GPT-6).
+- **Change** `16-managed-ssh-access`.
+- **Perubahan** Rancang key operator terpisah, passphrase sebelum penerbitan perintah, sertifikat pendek OpenSSH dan pencabutan melalui retirement Change 14.
+- **Berkas** Proposal, design, spec delta, tasks, metadata OpenSpec, dan handoff.
+- **Verifikasi** Empat artefak lengkap, OpenSpec strict 15/15 lulus. Belum ada build atau rilis aplikasi.
+- **Blocker** Review dan persetujuan eksplisit atas desain Change 16. Tentukan jalur klien OpenSSH lokal dan uji lifecycle Change 14 di staging sebelum rilis.
+
 
 #### Implementasi tahap inventaris Change 15 — 9 Des 2026 21:03 WIB
 
@@ -775,6 +786,11 @@ Seluruh spesifikasi Fase 1 (`01` s.d. `06`) dan Fase 2 (`07` s.d. `10`) telah se
 
 **[IMPLEMENTASI BERTAHAP]** `15-server-domain-management`. Sudah tersedia inventaris awal dan impor domain. Lanjutkan deteksi topologi, edit virtual host dan bukti HTTPS. Integrasikan Change 14 pada basis rilis setelah uji staging retirement.
 
+
+### 4.8 SSH Terkelola dan Pencabutan Akses
+
+**[PROPOSAL TERVALIDASI]** `16-managed-ssh-access` menunggu review Owner. Implementasi cleanup memakai Change 14 setelah tersedia pada basis rilis.
+
 ## 5. Struktur Direktori Standar Backend Rust (Gaya Laravel)
 
 Semua AI Coding Agent **WAJIB** mematuhi penataan struktur folder berikut pada direktori `backend/` guna mencegah fragmentasi struktur arsitektur:
@@ -833,3 +849,5 @@ Berikut adalah daftar pertanyaan teknis yang memerlukan keputusan dari Project O
 
 
 18. **[REVIEW DESAIN SSH TERKELOLA]** Owner meminta passphrase selalu diminta sebelum mengeluarkan perintah enrolment, dan kredensial SSH pengguna terpisah dari identitas mTLS agent dan pin penanda tangan remediasi. Perlu proposal khusus untuk menyepakati OpenSSH melalui klien lokal dengan private key pengguna yang dienkripsi di perangkat, otorisasi publik terbatas pada host tujuan, konsekuensi revokasi saat host offline, serta inventaris berkas milik KawalOps. Hash Argon2id adalah verifier panel yang tidak bisa dipakai sebagai private key SSH. Akses OS lama serta berkas SSH pelanggan tidak dimiliki installer. Change 14 masih harus diuji untuk membersihkan artefak installer yang tercatat.
+
+19. **[REVIEW CHANGE 16]** Konfirmasi jalur klien OpenSSH lokal yang didukung dan jadwal kedaluwarsa sertifikat. Usulan membatasi sertifikat sampai lima menit dan meminta registrasi perangkat saat pemakaian pertama.
