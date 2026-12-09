@@ -4,7 +4,7 @@
 
 1. Siapkan private seed Ed25519 32 byte dalam format hex pada konfigurasi terlindungi backend `REMEDIATION_ED25519_SEED_HEX`. Pertahankan seed yang masih aktif jika agent lama sudah memercayainya. Seed disimpan di Control Plane.
 2. Publikasikan installer dan biner agent Linux bertanda tangan untuk versi yang sama ke R2. Setel `AGENT_RELEASE_VERSION` ke versi tersebut. Gunakan key rilis yang terpisah dari signer remediasi.
-3. Terapkan migrasi `20261209000018_agent_access_and_domain_remediation.sql` melalui proses migrasi backend. Rilis backend dan SPA sebelum memperbarui agent. Pastikan perintah enrollment dari dashboard menampilkan fingerprint.
+3. Terapkan migrasi `20261209000018_agent_access_and_domain_remediation.sql` dan `20261209000019_agent_enrollment_ssh_and_execution.sql` melalui proses migrasi backend. Rilis backend dan SPA sebelum memperbarui agent. Pastikan rilis di R2 seversi dan perintah enrollment memuat fingerprint public key remediasi.
 4. Jalankan perintah enrollment baru di host tujuan. Installer memasang pin key dan menunggu konfirmasi mTLS. Paket Lite dapat menyiapkan key sambil menjalankan agent readonly. Setelah upgrade, panel temuan menampilkan kelayakan paket, mode host, dan kesiapan key.
 
 ## Host Linux yang Melayani Domain
@@ -36,7 +36,17 @@ Pasang `KAWALOPS_AGENT_REMEDIATION_PUBKEY=<public key hex>` secara atomik di ber
 5. Di drop-in lokal, kosongkan assignment `ExecStart=` lalu isi `ExecStart=/usr/local/bin/kawalops-agent --mode=remediate-allowlisted`. Tambahkan `ReadWritePaths=/etc/nginx/kawalops-managed` dan pertahankan sandbox systemd serta batas 30 MB. Jalankan `sudo systemctl daemon-reload` dan `sudo systemctl restart kawalops-agent`. Untuk menonaktifkan, cabut aturan Polkit, kembalikan direktori terkelola ke mode `0750`, hapus pengecualian tulis drop-in, dan kembalikan `--mode=readonly` sebelum reload unit dan restart agent.
 6. Di **Inspect → Perbaikan clickjacking**, hubungkan origin dengan MFA, pilih kebijakan iframe, lalu setujui perbaikan dengan kode MFA baru. Setelah origin berhasil, jalankan pemindaian web ulang. Periksa hasil URL publik sebelum menyelesaikan triage. Bila CDN mengubah header, tinjau aturan respons CDN.
 
+### Izin lokal dan mode dashboard
+
+Installer enrollment baru menawarkan izin lokal Nginx setelah agent terpasang pada host dengan Nginx aktif. Konfirmasi `ya` memasang unit validasi dan aturan Polkit terbatas, memberi hak tulis pada direktori snippet Nginx, dan menjalankan agent dalam mode allowlisted. Tanpa konfirmasi itu, layanan tetap dalam mode runtime readonly. Perintah update mempertahankan izin dan mode lokal yang sudah ada.
+
+Di detail Server, dashboard tetap **Read Only** sampai operator berizin mengaktifkan **Execute** dengan MFA. Toggle memerlukan agent aktif dengan izin lokal, fingerprint remediasi yang cocok, dan paket Standar atau lebih tinggi. Mematikan toggle atau turun paket membatalkan job yang masih menunggu pengiriman. Persetujuan baru diperlukan setelah paket kembali memenuhi syarat. Akses klien SSH mengikuti akun dan izin SSH host.
+
 ## Panel SSH
+
+Saat enrollment dari web, buat passphrase panel dan masukkan kode MFA baru. Installer menanyakan akun SSH lokal dan port. Siapkan OpenSSH dengan key Ed25519 dan listener loopback pada port tersebut sebelum menjalankan perintah. Installer menghitung fingerprint public host key dan mencocokkannya dengan key yang disajikan layanan SSH lokal. Agent melaporkan akun, port, dan fingerprint melalui heartbeat mTLS untuk menyelesaikan profil. Passphrase tetap diverifikasi oleh KawalOps dan kredensial OS tetap dikelola di server.
+
+Untuk agent lama atau profil yang membutuhkan penyesuaian, atur profil dari detail Server.
 
 Ambil fingerprint public host key lewat akses server yang telah dipercaya. Contoh untuk host key Ed25519:
 

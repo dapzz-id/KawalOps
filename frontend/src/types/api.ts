@@ -119,6 +119,9 @@ export interface AssetTelemetryResponse {
     revoked_at: string | null;
     remediation_mode?: 'readonly' | 'remediate_allowlisted';
     remediation_key_fingerprint?: string | null;
+    remediation_plan_eligible?: boolean;
+    remediation_local_ready?: boolean;
+    remediation_execute_enabled?: boolean;
   } | null;
   sbom_package_count: number;
   latest: TelemetryPoint | null;

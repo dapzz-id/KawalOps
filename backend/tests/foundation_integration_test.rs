@@ -3853,14 +3853,20 @@ async fn remediation_allowlisted_mfa_rbac_quota_mtls_dispatch_and_rollback_audit
     .await;
     let server_asset_id: Uuid = srv_res["data"]["id"].as_str().unwrap().parse().unwrap();
 
-    let (_, tok_res) = authed(
+    let ssh_passphrase = "new enrollment panel passphrase";
+    let ssh_mfa = fresh_code(&pool, claims.active_tenant_id, claims.sub, &totp_secret).await;
+    let (token_status, tok_res) = authed(
         &app,
         "POST",
         &format!("/api/v1/assets/{server_asset_id}/agent/enrollment-token"),
         Some(&owner_token),
-        None,
+        Some(json!({"ssh_passphrase": ssh_passphrase, "mfa_code": ssh_mfa})),
     )
     .await;
+    assert_eq!(token_status, StatusCode::OK, "{tok_res}");
+    let install = tok_res["data"]["install"]["one_line_command"].as_str().unwrap();
+    assert!(install.contains("--prepare-ssh"));
+    assert!(!install.contains(ssh_passphrase));
     let enroll_token = tok_res["data"]["token"].as_str().unwrap().to_string();
     let client_key = KeyPair::generate().unwrap();
     let client_csr = CertificateParams::default()
@@ -3896,12 +3902,18 @@ async fn remediation_allowlisted_mfa_rbac_quota_mtls_dispatch_and_rollback_audit
             "disk_read_bps": 100,
             "disk_write_bps": 200,
             "load_avg_1m": 0.25,
-            "services_healthy": true
+            "services_healthy": true,
+            "ssh_host": { "username": "ops", "port": 22, "host_key_fingerprint": format!("SHA256:{}", "A".repeat(43)) }
         }),
     )
     .await;
     assert_eq!(st_hb0, StatusCode::OK, "{hb0_res}");
     assert_eq!(hb0_res["data"]["pending_remediations"], json!([]));
+    let ssh_profile_path = format!("/api/v1/assets/{server_asset_id}/ssh");
+    let (status, profile) = authed(&app, "GET", &ssh_profile_path, Some(&owner_token), None).await;
+    assert_eq!(status, StatusCode::OK, "{profile}");
+    assert_eq!(profile["data"]["configured"], true);
+    assert_eq!(profile["data"]["passphrase_set"], true);
 
     let next_totp = totp_for_unix(&totp_secret, login_now + 30);
     let (st_ro, ro_res) = authed(
@@ -3936,11 +3948,17 @@ async fn remediation_allowlisted_mfa_rbac_quota_mtls_dispatch_and_rollback_audit
             "disk_write_bps": 200,
             "load_avg_1m": 0.25,
             "services_healthy": true,
-            "remediation_mode": "remediate_allowlisted"
+            "remediation_mode": "remediate_allowlisted",
+            "remediation_key_fingerprint": signer.public_key_fingerprint()
         }),
     )
     .await;
     assert_eq!(st_hb1, StatusCode::OK);
+    let execute_path = format!("/api/v1/assets/{server_asset_id}/agent/execution");
+    let (status, trial_execute) = authed(
+        &app, "PUT", &execute_path, Some(&owner_token), Some(json!({ "enabled": true, "mfa_code": next_totp })),
+    ).await;
+    assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{trial_execute}");
 
     // Step C: Reject illegal playbook (`shell.exec`), shell injection, and port 22 deny anti-lockout
     for (bad_pb, bad_params) in [
@@ -4006,6 +4024,16 @@ async fn remediation_allowlisted_mfa_rbac_quota_mtls_dispatch_and_rollback_audit
         tx.commit().await.unwrap();
     }
 
+    let (status, invalid_execute) = authed(
+        &app, "PUT", &execute_path, Some(&owner_token), Some(json!({ "enabled": true, "mfa_code": "invalid" })),
+    ).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{invalid_execute}");
+    let execute_mfa = fresh_code(&pool, claims.active_tenant_id, claims.sub, &totp_secret).await;
+    let (status, execute) = authed(
+        &app, "PUT", &execute_path, Some(&owner_token), Some(json!({ "enabled": true, "mfa_code": execute_mfa })),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{execute}");
+    assert_eq!(execute["data"]["enabled"], true);
     let (st_bad_mfa, _) = authed(
         &app,
         "POST",
@@ -4027,6 +4055,7 @@ async fn remediation_allowlisted_mfa_rbac_quota_mtls_dispatch_and_rollback_audit
     .await;
     assert_eq!(st_bad_mfa, StatusCode::UNAUTHORIZED);
 
+    let approval_mfa = fresh_code(&pool, claims.active_tenant_id, claims.sub, &totp_secret).await;
     let (st_ok, ok_res) = authed(
         &app,
         "POST",
@@ -4041,7 +4070,7 @@ async fn remediation_allowlisted_mfa_rbac_quota_mtls_dispatch_and_rollback_audit
                 "x_content_type_options": true,
                 "referrer_policy": "no-referrer"
             },
-            "mfa_code": next_totp,
+            "mfa_code": approval_mfa,
             "confirm_pessimistic": true
         })),
     )
@@ -4065,7 +4094,8 @@ async fn remediation_allowlisted_mfa_rbac_quota_mtls_dispatch_and_rollback_audit
             "disk_write_bps": 200,
             "load_avg_1m": 0.25,
             "services_healthy": true,
-            "remediation_mode": "remediate_allowlisted"
+            "remediation_mode": "remediate_allowlisted",
+            "remediation_key_fingerprint": signer.public_key_fingerprint()
         }),
     )
     .await;
@@ -4224,6 +4254,25 @@ async fn remediation_allowlisted_mfa_rbac_quota_mtls_dispatch_and_rollback_audit
     assert_eq!(stale["data"]["pending_remediations"], json!([]));
     let (_, history) = authed(&app, "GET", &target_path, Some(&owner_token), None).await;
     assert_eq!(history["data"]["jobs"][0]["status"], "rejected");
+
+    let mut downgrade = begin_tenant_rls_transaction(&pool, tenant).await.unwrap();
+    let pending_id: Uuid = job["data"]["id"].as_str().unwrap().parse().unwrap();
+    sqlx::query("UPDATE remediation_jobs SET status = 'pending' WHERE id = $1")
+        .bind(pending_id).execute(&mut *downgrade).await.unwrap();
+    sqlx::query("UPDATE tenant_subscriptions SET plan_code = 'lite' WHERE tenant_id = $1")
+        .bind(tenant).execute(&mut *downgrade).await.unwrap();
+    let effective: bool = sqlx::query_scalar("SELECT remediation_execute_enabled FROM server_agents WHERE id = $1")
+        .bind(agent_id).fetch_one(&mut *downgrade).await.unwrap();
+    assert!(!effective);
+    let pending_status: String = sqlx::query_scalar("SELECT status FROM remediation_jobs WHERE id = $1")
+        .bind(pending_id).fetch_one(&mut *downgrade).await.unwrap();
+    assert_eq!(pending_status, "rejected");
+    sqlx::query("UPDATE tenant_subscriptions SET plan_code = 'standar' WHERE tenant_id = $1")
+        .bind(tenant).execute(&mut *downgrade).await.unwrap();
+    let after_upgrade: bool = sqlx::query_scalar("SELECT remediation_execute_enabled FROM server_agents WHERE id = $1")
+        .bind(agent_id).fetch_one(&mut *downgrade).await.unwrap();
+    assert!(!after_upgrade);
+    downgrade.commit().await.unwrap();
 
     let ssh_path = format!("/api/v1/assets/{server_asset_id}/ssh");
     let passphrase = "independent SSH panel fixture";

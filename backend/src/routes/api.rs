@@ -17,6 +17,10 @@ use crate::{
 pub fn router() -> Router<AppState> {
     Router::new()
         .route(
+            "/api/v1/assets/:id/agent/execution",
+            axum::routing::put(crate::app::http::controllers::agent_controller::set_execution),
+        )
+        .route(
             "/api/v1/assets/:id/agent/update-command",
             post(crate::app::http::controllers::agent_controller::issue_update),
         )

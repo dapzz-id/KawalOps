@@ -70,6 +70,8 @@ mod tests {
         assert!(installer.contains("openssl pkeyutl -verify"));
         assert!(installer.contains("sha256sum"));
         assert!(installer.contains("--mode=readonly"));
-        assert!(!installer.contains("--mode=remediate-allowlisted"));
+        assert!(installer.contains("Ketik ya"));
+        assert!(installer.contains("ExecStart=/usr/local/bin/kawalops-agent --mode=readonly"));
+        assert!(installer.contains("offer_local_execution"));
     }
 }

@@ -86,6 +86,14 @@ pub struct TenantEntitlement {
     pub quotas: PlanQuotas,
 }
 
+impl TenantEntitlement {
+    pub fn allows_execution(&self) -> bool {
+        self.effective_status == "active" && self.is_writable
+            && matches!(self.plan_code.as_deref(), Some("standar" | "plus" | "pro" | "ultra"))
+            && self.quotas.max_remediations_per_month != Some(0)
+    }
+}
+
 #[derive(Debug, sqlx::FromRow)]
 struct EntitlementRow {
     tenant_name: String,

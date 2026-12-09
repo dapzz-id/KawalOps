@@ -29,3 +29,9 @@
 - [x] 5.1 Tambahkan pemilihan aset Domain terverifikasi dan perintah update tanpa enrollment ulang di dashboard dan backend Rust.
 - [x] 5.2 Tambahkan update terverifikasi dan setup Nginx dengan konfirmasi terminal, validasi virtual host dan rollback. Pertahankan mode, konfigurasi layanan, dan identitas mTLS pada update.
 - [ ] 5.3 Verifikasi perintah, penolakan target ambigu, konfigurasi yang sudah terpasang, verifikasi identitas update dan sintaks installer. Catat hasil dan langkah publikasi rilis di runbook dan handoff.
+
+## 6. Enrollment SSH Terpadu dan Toggle Execute
+
+- [x] 6.1 Tambahkan enrollment passphrase dan MFA, verifier Argon2id terikat token, serta pembentukan profil dari fingerprint host publik yang dilaporkan mTLS.
+- [x] 6.2 Tambahkan persetujuan lokal pada installer dan gerbang Execute per server di backend serta dashboard. Cegah persetujuan dan dispatch pada paket tidak layak, mode lokal readonly, downgrade atau gerbang yang ditutup.
+- [x] 6.3 Verifikasi endpoint, RLS, MFA, observasi fingerprint, kontrol paket dan job pending, build frontend serta pemeriksaan agent. Perbarui runbook dan catat uji Linux yang masih terbuka.

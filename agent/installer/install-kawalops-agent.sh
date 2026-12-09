@@ -21,6 +21,7 @@ TENANT_ID="${KAWALOPS_TENANT_ID:-}"
 ENROLLMENT_TOKEN="${KAWALOPS_ENROLLMENT_TOKEN:-}"
 EXPECTED_AGENT_ID="${KAWALOPS_EXPECTED_AGENT_ID:-}"
 UPDATE=0
+PREPARE_SSH=0
 NGINX_ORIGIN=""
 NGINX_PORT=443
 PUBKEY_PEM="${KAWALOPS_RELEASE_PUBKEY_PEM:-}"
@@ -46,6 +47,7 @@ while [ "$#" -gt 0 ]; do
     --sig-url) SIG_URL="$2"; shift 2 ;;
     --pubkey-pem) PUBKEY_PEM="$2"; shift 2 ;;
     --update) UPDATE=1; shift ;;
+    --prepare-ssh) PREPARE_SSH=1; shift ;;
     --nginx-origin) NGINX_ORIGIN="$2"; shift 2 ;;
     --nginx-port) NGINX_PORT="$2"; shift 2 ;;
     --mode=readonly) shift ;;
@@ -131,7 +133,7 @@ for required_var in ORIGIN TENANT_ID BINARY_URL SHA256_URL SIG_URL PUBKEY_PEM; d
   fi
 done
 if [ "${UPDATE}" -eq 1 ]; then
-  if [ -n "${ENROLLMENT_TOKEN}" ] || [ -z "${EXPECTED_AGENT_ID}" ] ||
+  if [ "${PREPARE_SSH}" -ne 0 ] || [ -n "${ENROLLMENT_TOKEN}" ] || [ -z "${EXPECTED_AGENT_ID}" ] ||
      [ ! -s "${STATE_DIR}/identity.json" ] || [ ! -f "${AGENT_BIN}" ] || [ -L "${AGENT_BIN}" ]; then
     echo "[ERROR] Update memerlukan agent terdaftar dan perintah yang dibuat dari detail server." >&2
     exit 1
@@ -234,6 +236,133 @@ replace_agent_binary() {
   fi
 }
 
+prepare_ssh_profile() {
+  [ "${PREPARE_SSH}" -eq 1 ] || return 0
+  local tty_fd ssh_user ssh_port public_key local_key served_key fingerprint metadata
+  public_key="/etc/ssh/ssh_host_ed25519_key.pub"
+  if [ ! -f "${public_key}" ] || [ -L "${public_key}" ] ||
+     [ "$(stat -c %u "${public_key}")" != 0 ]; then
+    echo "[ERROR] Public host key Ed25519 OpenSSH yang dimiliki root belum tersedia." >&2
+    return 1
+  fi
+  if ! exec {tty_fd}<>/dev/tty; then
+    echo "[ERROR] Gunakan terminal server untuk mengonfirmasi akun dan port SSH." >&2
+    return 1
+  fi
+  local default_user="${SUDO_USER:-}"
+  if [ "${default_user}" = root ]; then default_user=""; fi
+  printf 'Akun SSH yang sudah tersedia di server [%s]: ' "${default_user}" >&"${tty_fd}"
+  IFS= read -r ssh_user <&"${tty_fd}"
+  ssh_user="${ssh_user:-${default_user}}"
+  printf 'Port SSH lokal [22]: ' >&"${tty_fd}"
+  IFS= read -r ssh_port <&"${tty_fd}"
+  ssh_port="${ssh_port:-22}"
+  exec {tty_fd}>&-
+  if [[ ! "${ssh_user}" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$ ]] ||
+     ! getent passwd "${ssh_user}" >/dev/null ||
+     [[ ! "${ssh_port}" =~ ^[1-9][0-9]{0,4}$ ]] || [ "${ssh_port}" -gt 65535 ]; then
+    echo "[ERROR] Gunakan akun SSH lokal dan port yang valid." >&2
+    return 1
+  fi
+  local_key="$(awk '$1 == "ssh-ed25519" { print $2; exit }' "${public_key}")"
+  served_key="$(ssh-keyscan -T 3 -t ed25519 -p "${ssh_port}" 127.0.0.1 2>/dev/null |
+      awk '$2 == "ssh-ed25519" { print $3 }' || true)"
+  if [ -z "${local_key}" ] || [ "${local_key}" != "${served_key}" ]; then
+    echo "[ERROR] Public host key Ed25519 tidak cocok dengan layanan OpenSSH di loopback pada port tersebut." >&2
+    return 1
+  fi
+  fingerprint="$(ssh-keygen -E sha256 -lf "${public_key}" | awk 'NR == 1 { print $2 }')"
+  if [[ ! "${fingerprint}" =~ ^SHA256:[A-Za-z0-9+/]{43}$ ]]; then
+    echo "[ERROR] Format fingerprint host key SSH tidak valid." >&2
+    return 1
+  fi
+  metadata="$(mktemp "${CONF_DIR}/.ssh-host.XXXXXX")"
+  printf '{"username":"%s","port":%s,"host_key_fingerprint":"%s"}\n' "${ssh_user}" "${ssh_port}" "${fingerprint}" > "${metadata}"
+  chown root:"${AGENT_USER}" "${metadata}"
+  chmod 0640 "${metadata}"
+  mv -fT "${metadata}" "${CONF_DIR}/ssh-host.json"
+  echo "[OK] Fingerprint publik SSH siap dilaporkan lewat mTLS."
+}
+
+offer_local_execution() {
+  local tty_fd answer
+  if ! command -v nginx >/dev/null 2>&1 || ! systemctl is-active --quiet nginx.service ||
+     ! { exec {tty_fd}<>/dev/tty; } 2>/dev/null; then
+    return 0
+  fi
+  printf 'Izinkan playbook lokal Nginx? Agent tetap Read Only di dashboard sampai Execute disetujui. Ketik ya: ' >&"${tty_fd}"
+  IFS= read -r answer <&"${tty_fd}" || answer=""
+  exec {tty_fd}>&-
+  [ "${answer}" = ya ] || return 0
+
+  local validation="/etc/systemd/system/kawalops-nginx-validate.service"
+  local policy="/etc/polkit-1/rules.d/50-kawalops-nginx-remediation.rules"
+  local managed="/etc/nginx/kawalops-managed"
+  local dropin="${SERVICE_FILE}.d/60-kawalops-local-execution.conf"
+  local source destination previous_mode="" created_dir=0
+  local -a installed=()
+  "${AGENT_BIN}" --installer-template nginx-validate > "${TMP_DIR}/nginx-validate.service"
+  "${AGENT_BIN}" --installer-template nginx-polkit > "${TMP_DIR}/nginx-polkit.rules"
+  printf '[Service]\nExecStart=\nExecStart=/usr/local/bin/kawalops-agent --mode=remediate-allowlisted\nReadWritePaths=/etc/nginx/kawalops-managed\n' > "${TMP_DIR}/nginx-execution.conf"
+  if [ ! -d /etc/polkit-1/rules.d ]; then
+    echo "[ERROR] Polkit tidak tersedia. Agent tetap dalam mode lokal readonly." >&2
+    return 1
+  fi
+  local -a sources=("${TMP_DIR}/nginx-validate.service" "${TMP_DIR}/nginx-polkit.rules" "${TMP_DIR}/nginx-execution.conf")
+  local -a destinations=("${validation}" "${policy}" "${dropin}")
+  local i
+  for i in 0 1 2; do
+    source="${sources[i]}"
+    destination="${destinations[i]}"
+    if [ -L "${destination}" ] ||
+       { [ -e "${destination}" ] && { [ ! -f "${destination}" ] || ! cmp -s "${source}" "${destination}"; }; }; then
+      echo "[ERROR] Konfigurasi lokal berbeda di ${destination}. Gunakan runbook untuk opt-in." >&2
+      return 1
+    fi
+  done
+  if [ -L "${managed}" ] || { [ -e "${managed}" ] && [ ! -d "${managed}" ]; }; then
+    echo "[ERROR] Direktori snippet Nginx lokal tidak valid." >&2
+    return 1
+  fi
+  if [ -d "${managed}" ]; then
+    if [ "$(stat -c %u:%G "${managed}")" != "0:${AGENT_USER}" ]; then
+      echo "[ERROR] Direktori snippet harus dimiliki root:${AGENT_USER}." >&2
+      return 1
+    fi
+    previous_mode="$(stat -c %a "${managed}")"
+  else
+    install -d -m 0750 -o root -g "${AGENT_USER}" "${managed}"
+    created_dir=1
+  fi
+  install -d -m 0755 -o root -g root "${SERVICE_FILE}.d"
+  local completed=1
+  for i in 0 1 2; do
+    destination="${destinations[i]}"
+    if [ ! -e "${destination}" ]; then
+      installed+=("${destination}")
+      if ! install -m 0644 -o root -g root "${sources[i]}" "${destination}"; then
+        completed=0
+        break
+      fi
+    fi
+  done
+  if [ "${completed}" -eq 1 ] && chmod 0770 "${managed}" &&
+     systemctl daemon-reload && systemctl restart kawalops-agent.service; then
+    echo "[OK] Izin lokal tersedia. Gunakan toggle Execute di dashboard jika paket memenuhi syarat."
+    return 0
+  fi
+  for destination in "${installed[@]}"; do rm -f "${destination}"; done
+  if [ "${created_dir}" -eq 1 ]; then
+    rmdir "${managed}" || true
+  else
+    chmod "${previous_mode}" "${managed}"
+  fi
+  systemctl daemon-reload
+  systemctl restart kawalops-agent.service
+  echo "[ERROR] Izin tambahan dibatalkan setelah konfigurasi gagal." >&2
+  return 1
+}
+
 if [ "${UPDATE}" -eq 1 ]; then
   chmod 0755 "${TMP_DIR}/kawalops-agent"
   "${TMP_DIR}/kawalops-agent" --check-local-identity "${TENANT_ID}" "${EXPECTED_AGENT_ID}"
@@ -284,6 +413,7 @@ fi
 
 install -d -m 0700 -o "${AGENT_USER}" -g "${AGENT_USER}" "${STATE_DIR}"
 install -d -m 0750 -o root -g "${AGENT_USER}" "${CONF_DIR}"
+prepare_ssh_profile
 ensure_remediation_pin
 replace_agent_binary "${TMP_DIR}/kawalops-agent"
 
@@ -348,7 +478,10 @@ if wait_for_remediation_pin; then
   # Hapus token enrollment sekali pakai dari berkas env setelah sertifikat mTLS terpasang.
   sed -i '/^KAWALOPS_AGENT_ENROLLMENT_TOKEN=/d' "${ENV_FILE}"
   echo "[OK] Agent readonly, enrollment mTLS, dan fingerprint remediasi dikonfirmasi backend."
-  prepare_origin
+  origin_result=0
+  prepare_origin || origin_result=$?
+  if [ "${PREPARE_SSH}" -eq 1 ]; then offer_local_execution; fi
+  exit "${origin_result}"
 else
   echo "[ERROR] Enrollment dan fingerprint remediasi belum dikonfirmasi. Periksa: journalctl -u kawalops-agent -n 50" >&2
   exit 1

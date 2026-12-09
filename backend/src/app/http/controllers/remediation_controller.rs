@@ -33,6 +33,7 @@ struct AgentTargetRow {
     revoked_at: Option<chrono::DateTime<Utc>>,
     active: bool,
     remediation_key_fingerprint: Option<String>,
+    remediation_execute_enabled: bool,
 }
 
 pub async fn create(
@@ -79,7 +80,7 @@ pub async fn create(
 
     // 2. Verify target server agent exists, is active, and opted-in locally to `--mode=remediate-allowlisted`
     let agent: AgentTargetRow = sqlx::query_as(
-        "SELECT sa.asset_id, sa.remediation_mode, sa.revoked_at, sa.remediation_key_fingerprint,
+        "SELECT sa.asset_id, sa.remediation_mode, sa.revoked_at, sa.remediation_key_fingerprint, sa.remediation_execute_enabled,
                 COALESCE(a.status = 'active' AND
                 sa.last_heartbeat_at > now() - sa.heartbeat_interval_seconds * interval '3 seconds', false) AS active
          FROM server_agents sa
@@ -165,6 +166,11 @@ pub async fn create(
         .await?;
         session.tx.commit().await?;
         return Err(quota_err);
+    }
+
+    if !agent.remediation_execute_enabled || !agent.active
+        || agent.remediation_key_fingerprint.as_deref() != Some(signer.public_key_fingerprint().as_str()) {
+        return Err(ApiError::conflict("Execute belum aktif atau agent belum siap"));
     }
 
     // 4. Enforce fresh HITL TOTP MFA check before consuming quota or signing command

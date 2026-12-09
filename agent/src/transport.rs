@@ -108,6 +108,12 @@ pub fn check_local_identity(tenant: &str, agent: &str) -> Result<()> {
     Ok(())
 }
 
+fn installed_ssh_host() -> Option<serde_json::Value> {
+    let path = Path::new("/etc/kawalops-agent/ssh-host.json");
+    let bytes = kawalops_agent::safe_fs_reader::SafeFsReader::read_ssh_host_profile(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
 fn save(path: &Path, value: &impl Serialize) -> Result<()> {
     let dir = path
         .parent()
@@ -336,6 +342,9 @@ pub async fn run() -> Result<()> {
                 let mut hb_payload = serde_json::to_value(&metrics)?;
                 if let Some(obj) = hb_payload.as_object_mut() {
                     obj.insert("remediation_mode".to_string(), json!(mode.as_str()));
+                    if let Some(ssh_host) = installed_ssh_host() {
+                        obj.insert("ssh_host".into(), ssh_host);
+                    }
                     obj.insert("remediation_key_fingerprint".to_string(), json!(remediation_key_fingerprint));
                     let targets: std::collections::BTreeMap<_, _> =
                         kawalops_agent::remediation::nginx_clickjacking::local::targets()

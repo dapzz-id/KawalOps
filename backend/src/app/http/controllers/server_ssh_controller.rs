@@ -22,7 +22,7 @@ use crate::{
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq, sqlx::FromRow)]
 #[serde(deny_unknown_fields)]
-struct SshProfile {
+pub(crate) struct SshProfile {
     host: String,
     port: i32,
     username: String,
@@ -32,7 +32,7 @@ struct SshProfile {
 impl SshProfile {
     fn validate(mut self) -> Result<Self, ApiError> {
         self.host = self.host.trim().to_ascii_lowercase();
-        let host_valid = self.host.parse::<IpAddr>().is_ok() || valid_hostname(&self.host);
+        let host_valid = valid_ssh_host(&self.host);
         let user_valid = (1..=64).contains(&self.username.len())
             && self
                 .username
@@ -55,6 +55,55 @@ impl SshProfile {
         }
         Ok(self)
     }
+}
+
+pub(crate) fn valid_ssh_host(host: &str) -> bool {
+    host.parse::<IpAddr>().is_ok() || valid_hostname(host)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AgentSshHost {
+    username: String,
+    port: i32,
+    host_key_fingerprint: String,
+}
+
+pub(crate) async fn complete_enrollment_profile(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    agent: Uuid,
+    asset: Uuid,
+    metadata: AgentSshHost,
+) -> Result<(), ApiError> {
+    let pending: Option<(Uuid, String, String)> = sqlx::query_as(
+        "SELECT t.ssh_operator_id, t.ssh_passphrase_hash, a.identifier
+         FROM agent_enrollment_tokens t
+         JOIN assets a ON (a.tenant_id, a.id) = (t.tenant_id, t.asset_id)
+         JOIN tenant_memberships m ON (m.tenant_id, m.user_id) = (t.tenant_id, t.ssh_operator_id)
+         WHERE t.ssh_agent_id = $1 AND t.asset_id = $2 AND t.consumed_at > now() - interval '30 minutes'
+           AND t.ssh_passphrase_hash IS NOT NULL AND t.revoked_at IS NULL AND m.status = 'active'
+         FOR UPDATE OF t",
+    ).bind(agent).bind(asset).fetch_optional(&mut **tx).await?;
+    let Some((operator, hash, host)) = pending else { return Ok(()) };
+    let profile = SshProfile {
+        host, username: metadata.username, port: metadata.port, host_key_fingerprint: metadata.host_key_fingerprint,
+    }.validate()?;
+    let created = sqlx::query(
+        "INSERT INTO server_ssh_profiles (tenant_id, asset_id, host, port, username, host_key_fingerprint)
+         VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
+    ).bind(tenant).bind(asset).bind(profile.host).bind(profile.port).bind(profile.username)
+        .bind(profile.host_key_fingerprint).execute(&mut **tx).await?;
+    if created.rows_affected() == 1 {
+        sqlx::query("INSERT INTO server_ssh_verifiers (tenant_id, asset_id, user_id, passphrase_hash) VALUES ($1, $2, $3, $4)")
+            .bind(tenant).bind(asset).bind(operator).bind(hash).execute(&mut **tx).await?;
+        audit(tx, tenant, operator, "server_ssh.enrollment_profile_configured", Some(asset), json!({ "agent_id": agent })).await?;
+    }
+    sqlx::query(
+        "UPDATE agent_enrollment_tokens SET ssh_operator_id = NULL, ssh_passphrase_hash = NULL, ssh_agent_id = NULL
+         WHERE ssh_agent_id = $1",
+    ).bind(agent).execute(&mut **tx).await?;
+    Ok(())
 }
 
 pub(crate) fn valid_hostname(host: &str) -> bool {
@@ -122,7 +171,7 @@ async fn check_attempt(
     Ok(())
 }
 
-fn validate_passphrase(input: &str) -> Result<(), ApiError> {
+pub(crate) fn validate_passphrase(input: &str) -> Result<(), ApiError> {
     if !(12..=256).contains(&input.len()) || input.trim().is_empty() {
         return Err(ApiError::invalid(
             "Enter a new passphrase of 12 to 256 bytes",

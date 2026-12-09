@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Path, Query},
+    extract::{Path, Query, State},
     Json,
 };
 use serde::Deserialize;
@@ -19,6 +19,7 @@ use crate::app::{
     },
 };
 use chrono::{DateTime, Utc};
+use crate::bootstrap::app_state::AppState;
 
 #[derive(Deserialize)]
 pub struct AssetFilter {
@@ -238,9 +239,10 @@ struct TelemetryAgentRow {
     revoked_at: Option<DateTime<Utc>>,
     remediation_mode: String,
     remediation_key_fingerprint: Option<String>,
+    remediation_execute_enabled: bool,
 }
 
-pub async fn telemetry(mut session: AuthJwt, Path(id): Path<Uuid>) -> ApiResult<Value> {
+pub async fn telemetry(State(state): State<AppState>, mut session: AuthJwt, Path(id): Path<Uuid>) -> ApiResult<Value> {
     session.require("asset.read")?;
     let (asset_name, asset_type, asset_status): (String, String, Option<String>) =
         sqlx::query_as("SELECT name, asset_type, status FROM assets WHERE id = $1")
@@ -250,7 +252,7 @@ pub async fn telemetry(mut session: AuthJwt, Path(id): Path<Uuid>) -> ApiResult<
             .ok_or(ApiError::NOT_FOUND)?;
 
     let agent = sqlx::query_as::<_, TelemetryAgentRow>(
-        "SELECT id, enrolled_at, last_heartbeat_at, heartbeat_interval_seconds, revoked_at, remediation_mode, remediation_key_fingerprint
+        "SELECT id, enrolled_at, last_heartbeat_at, heartbeat_interval_seconds, revoked_at, remediation_mode, remediation_key_fingerprint, remediation_execute_enabled
          FROM server_agents
          WHERE asset_id = $1
          ORDER BY enrolled_at DESC
@@ -259,6 +261,11 @@ pub async fn telemetry(mut session: AuthJwt, Path(id): Path<Uuid>) -> ApiResult<
     .bind(id)
     .fetch_optional(&mut *session.tx)
     .await?;
+    let plan_eligible = if agent.is_some() {
+        let tenant = session.claims.active_tenant_id;
+        SubscriptionQuotaGuard::resolve_entitlement(&mut session.tx, tenant).await?.allows_execution()
+    } else { false };
+    let expected_key = state.remediation_signer.as_ref().map(|signer| signer.public_key_fingerprint());
 
     let sbom_packages_count: Option<i64> = if let Some(ref ag) = agent {
         sqlx::query_scalar(
@@ -305,6 +312,11 @@ pub async fn telemetry(mut session: AuthJwt, Path(id): Path<Uuid>) -> ApiResult<
             "revoked_at": a.revoked_at,
             "remediation_mode": a.remediation_mode,
             "remediation_key_fingerprint": a.remediation_key_fingerprint,
+            "remediation_plan_eligible": plan_eligible,
+            "remediation_local_ready": a.revoked_at.is_none() && a.remediation_mode == "remediate_allowlisted"
+                && a.remediation_key_fingerprint.is_some() && a.remediation_key_fingerprint == expected_key
+                && a.last_heartbeat_at > Utc::now() - chrono::Duration::seconds(i64::from(a.heartbeat_interval_seconds) * 3),
+            "remediation_execute_enabled": a.remediation_execute_enabled && plan_eligible && a.revoked_at.is_none(),
         })),
         "sbom_package_count": sbom_packages_count.unwrap_or(0),
         "latest": latest,

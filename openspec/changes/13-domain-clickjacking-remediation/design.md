@@ -37,3 +37,8 @@
 - Dashboard hanya menerima pilihan ID aset Domain HTTPS terverifikasi di tenant yang sama. Backend mengonversinya ke hostname dan port, lalu menyertakannya pada perintah yang operator jalankan sendiri di host target.
 - Agent yang diunduh dan sudah diverifikasi menyediakan subperintah lokal untuk menyiapkan origin. Gunakan parser topologi yang sama dengan heartbeat, validasi ulang rencana setelah konfirmasi TTY, simpankan perubahan secara atomik, dan pulihkan konfigurasi jika uji atau reload gagal. Slot konfigurasi berasal dari konfigurasi Nginx aktif dan hanya menerima virtual host khusus hostname tersebut.
 - Jalur update menghasilkan URL rilis tanpa token enrollment baru, memeriksa identitas agent dan tenant di host, lalu mengganti biner bertanda tangan tanpa menulis ulang unit, mode, atau kredensial mTLS. Kegagalan setup Nginx dilaporkan terpisah dari hasil instalasi.
+
+## Enrollment SSH dan Gerbang Execute
+
+- Verifier SSH tertunda disimpan sebagai hash pada token enrollment. Saat token dikonsumsi, verifier dicocokkan dengan agent baru. Heartbeat mTLS pertama dengan metadata host menyelesaikan profil SSH dan menghapus verifier tertunda. Metadata berasal dari public host key OpenSSH aktif dan pilihan akun SSH lokal. Profil dan verifier legacy tetap dapat dipakai.
+- Konfirmasi lokal opsional saat installer menyiapkan mode runtime dan hak khusus Nginx. Control Plane menyimpan gerbang Execute per agent yang tetap nonaktif sampai operator berizin menyetujuinya dengan MFA pada tenant yang memenuhi paket. Penolakan paket dan pencabutan gerbang berlaku sebelum penandatanganan dan dispatch.

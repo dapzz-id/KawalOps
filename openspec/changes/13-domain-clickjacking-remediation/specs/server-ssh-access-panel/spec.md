@@ -15,6 +15,15 @@ Saat akses panel disiapkan untuk agent baru atau lama, dashboard MUST meminta pa
 - **WHEN** operator mengatur passphrase panel selama enrollment
 - **THEN** sistem MUST mengecualikan passphrase dari perintah installer, URL, log, telemetri dan profil koneksi
 
+### Requirement: Fingerprint SSH Otomatis pada Enrollment
+
+Dashboard MUST meminta passphrase panel baru dan MFA saat enrollment dari web. Backend MUST mengikat verifier Argon2id ke token sekali pakai dan operator. Installer MUST mengambil fingerprint public host key OpenSSH yang aktif di host. Agent MUST melaporkan metadata SSH melalui heartbeat mTLS, dan backend MUST memakai laporan hanya dari agent yang menyelesaikan enrollment dengan token itu.
+
+#### Scenario: Instalasi dengan OpenSSH aktif
+
+- **WHEN** operator menyiapkan passphrase dan menjalankan perintah enrollment pada server dengan public host key yang didukung
+- **THEN** panel MUST menerima fingerprint otomatis tanpa input manual. Private key SSH MUST tetap di host
+
 #### Scenario: Pengguna menjalankan verifikasi dari tenant lain
 
 - **WHEN** operator meminta profil SSH Server tenant lain atau tidak memiliki akses Server tersebut

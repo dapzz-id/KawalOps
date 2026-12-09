@@ -161,6 +161,13 @@ pub struct FileSecurityMetadata {
 }
 
 impl SafeFsReader {
+    /// The installer writes only public metadata to this fixed, root-owned path.
+    #[cfg(target_os = "linux")]
+    pub fn read_ssh_host_profile(path: &Path) -> io::Result<Vec<u8>> {
+        Self::read_remediation_input(
+            path, |input| input == Path::new("/etc/kawalops-agent/ssh-host.json"), 512, true,
+        )
+    }
     #[cfg(target_os = "linux")]
     pub(crate) fn read_remediation_input(
         path: &Path,

@@ -16,6 +16,7 @@ import {
 import type { AssetTelemetryResponse } from '../types/api';
 import { ServerSshPanel } from '../components/ServerSshPanel';
 import { AgentOnboardingModal } from '../components/AgentOnboardingModal';
+import { AgentExecutionControl } from '../components/AgentExecutionControl';
 
 export function ServerDetailPage() {
   const { id } = useParams<{ id: string }>();
@@ -92,6 +93,10 @@ export function ServerDetailPage() {
 
       {id && data?.agent && !data.agent.revoked_at && hasPermission('agent.enroll') && (
         <ServerSshPanel key={id} assetId={id} />
+      )}
+      {id && data?.agent && !data.agent.revoked_at && (
+        <AgentExecutionControl key={id} assetId={id} agent={data.agent}
+          canChange={hasPermission('remediation.execute')} />
       )}
 
       <SectionErrorBoundary sectionName="Host Metrics Summary">

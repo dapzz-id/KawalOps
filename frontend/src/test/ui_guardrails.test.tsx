@@ -9,6 +9,7 @@ import { ToastProvider } from '../context/ToastContext';
 import { AuthPage } from '../pages/AuthPage';
 import { AgentOnboardingModal } from '../components/AgentOnboardingModal';
 import { ServerSshPanel } from '../components/ServerSshPanel';
+import { AgentExecutionControl } from '../components/AgentExecutionControl';
 import { FindingsPage } from '../pages/FindingsPage';
 import { BillingPage } from '../pages/BillingPage';
 import { AppLayout } from '../components/AppLayout';
@@ -846,6 +847,7 @@ describe('KawalOps Web SPA UX & Security Guardrails', () => {
                 heartbeat_interval_seconds: 30,
                 revoked_at: null,
                 remediation_mode: mode,
+                remediation_execute_enabled: mode === 'remediate_allowlisted',
               },
               sbom_package_count: 10,
               latest: null,
@@ -1273,6 +1275,8 @@ describe('KawalOps Web SPA UX & Security Guardrails', () => {
       />,
     );
 
+    fireEvent.change(screen.getByLabelText('Passphrase SSH baru'), { target: { value: 'new SSH panel passphrase' } });
+    fireEvent.change(screen.getByLabelText('Kode MFA baru'), { target: { value: '123456' } });
     fireEvent.click(screen.getByRole('button', { name: 'Generate Enrollment Command' }));
 
     expect(await screen.findByText('https://api.kwo.neuracakrawira.asia')).toBeInTheDocument();
@@ -1284,6 +1288,34 @@ describe('KawalOps Web SPA UX & Security Guardrails', () => {
     fireEvent.click(copyBtn);
     await waitFor(() => {
       expect(writeText).toHaveBeenCalledWith(longCommand);
+    });
+  });
+
+  it('locks Execute below Standar and requires a fresh code for an eligible server', async () => {
+    const agent = {
+      id: 'agent-test', enrolled_at: '', last_heartbeat_at: '', heartbeat_interval_seconds: 30,
+      revoked_at: null, remediation_local_ready: true, remediation_execute_enabled: false,
+    };
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+      if (extractUrl(input).endsWith('/agent/execution')) {
+        return Promise.resolve(jsonResponse(envelope({ enabled: true })));
+      }
+      return Promise.resolve(jsonResponse(envelope(createMe())));
+    });
+    const readOnly = renderWithProviders(<AgentExecutionControl assetId="server-test" agent={agent} canChange />);
+    expect(screen.getByRole('switch', { name: 'Execute' })).toBeDisabled();
+    expect(screen.getByText(/mulai paket Standar/)).toBeInTheDocument();
+    readOnly.unmount();
+    renderWithProviders(<AgentExecutionControl assetId="server-test"
+      agent={{ ...agent, remediation_plan_eligible: true }} canChange />);
+    fireEvent.click(screen.getByRole('switch', { name: 'Execute' }));
+    expect(screen.getByRole('switch', { name: 'Execute' })).toHaveAttribute('aria-checked', 'false');
+    expect(fetchMock.mock.calls.some(([input]) => extractUrl(input).endsWith('/agent/execution'))).toBe(false);
+    fireEvent.change(screen.getByLabelText('Kode MFA baru'), { target: { value: '123456' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Aktifkan Execute' }));
+    await waitFor(() => {
+      const put = fetchMock.mock.calls.find(([input]) => extractUrl(input).endsWith('/agent/execution'));
+      expect(put?.[1]?.body).toBe(JSON.stringify({ enabled: true, mfa_code: '123456' }));
     });
   });
 

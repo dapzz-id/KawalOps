@@ -77,6 +77,15 @@ Tabel berikut mencatat riwayat perubahan repositori yang telah diselesaikan dan 
 | 9 Des 2026 13:32 WIB | OpenAI Codex (GPT-6) | `13-domain-clickjacking-remediation` | Menyusun proposal remediasi clickjacking per virtual host, provisioning public key Ed25519, dan panel pembuka klien SSH dengan passphrase Argon2id. | `openspec/changes/13-domain-clickjacking-remediation/`, `docs/AI_HANDOFF.md` | 4/4 artefak perencanaan tersedia. Validasi ketat 13/13 change lulus. Menunggu review dan persetujuan untuk implementasi. |
 | 9 Des 2026 14:32 WIB | OpenAI Codex (GPT-6) | `13-domain-clickjacking-remediation` | Implementasi remediasi Nginx per virtual host, pin public key saat enrollment, dan akses klien SSH dengan step-up MFA dan verifier Argon2id. | Backend, agent, SPA, OpenSpec Change 13, dan runbook | Backend 66, agent 13, frontend 18 tes lulus. Build SPA, cross-check musl x86_64/aarch64, dan OpenSpec 13/13 lulus. Uji live staging masih terbuka. |
 | 9 Des 2026 15:30 WIB | OpenAI Codex (GPT-6) | `13-domain-clickjacking-remediation` | Menambahkan pilihan domain pada perintah enrollment dan update agent, konfirmasi di TTY, pemeriksaan topologi, validasi dan rollback Nginx. | Installer, agent Rust, API, React, OpenSpec dan runbook | Backend 66 tes PostgreSQL 16.16, agent 14 tes, frontend 19 tes dan build. Cross-check musl serta sintaks Bash lulus. Validasi OpenSpec 13/13. |
+| 9 Des 2026 17:06 WIB | OpenAI Codex (GPT-6) | `13-domain-clickjacking-remediation` | Enrollment SSH terpadu dengan fingerprint public host key via mTLS, izin Nginx di installer, dan toggle Execute ber-MFA dengan pembatas paket. | Installer, agent, backend dan migrasi 19, dashboard, OpenSpec dan runbook | Backend 66, agent 14, frontend 20 tes lulus. Build SPA, cross-check Linux musl, Bash dan validasi OpenSpec 13/13 lulus. |
+
+### [2026-12-09 17:06 WIB] — OpenAI Codex (GPT-6)
+
+- **OpenSpec Change ID** `13-domain-clickjacking-remediation`, perluasan yang telah disetujui Project Owner.
+- **Ringkasan** Form enrollment menerima passphrase SSH dan MFA. Verifier Argon2id diikat ke token. Installer mencocokkan public host key Ed25519 dengan OpenSSH loopback dan agent menyelesaikan profil melalui mTLS. Otorisasi lokal Nginx opsional saat instalasi. Execute merupakan gerbang persetujuan server-side dengan MFA, paket, izin lokal, fingerprint key, dan pembatalan job pending saat dinonaktifkan atau paket turun.
+- **Berkas** `20261209000019_agent_enrollment_ssh_and_execution.sql`, controller agent/SSH/remediasi, installer Bash, agent Rust, dashboard, tes, OpenSpec, dan runbook.
+- **Verifikasi** Backend 66 tes dengan PostgreSQL 16.16 dan role `kawalops_app`, termasuk pembentukan profil mTLS, MFA Execute, Lite, dan downgrade. Agent 14 tes dan cross-check musl x86_64/aarch64 lulus. Frontend 20 tes dan build lulus. Sintaks Bash dan OpenSpec 13/13 lulus.
+- **Blocker rilis** Perlu pemulihan build dan migrasi staging pada Linux nyata serta publikasi installer dan biner seversi yang ditandatangani ke R2. Belum ada deploy VPS.
 
 ### [2026-12-09 15:30 WIB] — OpenAI Codex (GPT-6)
 
@@ -730,7 +739,7 @@ Seluruh spesifikasi Fase 1 (`01` s.d. `06`) dan Fase 2 (`07` s.d. `10`) telah se
 
 ### 4.6 Remediasi Clickjacking Domain dan Akses SSH
 
-**[IMPLEMENTASI LOKAL TERVERIFIKASI — 12/15 TASK]** `13-domain-clickjacking-remediation` mencakup perintah install dan update dengan otorisasi origin lokal. Uji langsung Linux staging, SSH, footprint autentikasi, dan eksekusi installer terhadap host nyata pada task 4.2, 4.3, dan 5.3 masih terbuka. Publikasikan installer dan biner seversi ke R2 lalu ikuti `docs/DOMAIN_REMEDIATION_RUNBOOK.md`.
+**[IMPLEMENTASI LOKAL TERVERIFIKASI — 15/18 TASK]** `13-domain-clickjacking-remediation` mencakup enrollment SSH terpadu dan toggle Execute sesuai paket serta izin lokal. Tugas 4.2, 4.3 dan 5.3 menunggu staging Linux dan klien nyata. Rilis ini memerlukan migrasi 19 serta installer dan biner baru di R2.
 
 ## 5. Struktur Direktori Standar Backend Rust (Gaya Laravel)
 

@@ -37,3 +37,12 @@ Dashboard MUST menyediakan perintah update untuk agent yang terdaftar dan belum 
 
 - **WHEN** identitas mTLS lokal tidak cocok dengan agent dan tenant yang dipilih
 - **THEN** installer MUST berhenti sebelum mengganti biner atau mengubah Nginx
+
+### Requirement: Izin Lokal dan Toggle Execute
+
+Instalasi MUST mulai dengan Read Only di Control Plane. Admin host MAY mengizinkan mode allowlisted melalui konfirmasi lokal pada installer. Toggle Execute MUST memerlukan MFA, RBAC, fingerprint key yang cocok, dan paket Standar atau lebih tinggi. Backend MUST memeriksa gerbang kembali ketika menerbitkan serta mengirim job dan MUST menjaga mode runtime agent sebagai keputusan lokal.
+
+#### Scenario: Paket turun atau toggle dimatikan
+
+- **WHEN** tenant tidak lagi memenuhi paket atau operator mematikan Execute
+- **THEN** backend MUST memblokir dispatch dan membatalkan job remediasi yang masih pending. Upgrade berikutnya MUST memerlukan persetujuan ulang untuk Execute

@@ -1,10 +1,9 @@
-import { useState } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useState, type FormEvent } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Check, Copy, Loader2, ShieldAlert, Terminal, X } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { useToast } from '../context/ToastContext';
 import { useAuth } from '../context/AuthContext';
-import { ServerSshPanel } from './ServerSshPanel';
 import type { AgentEnrollmentResponse, AssetRecord } from '../types/api';
 
 export function AgentOnboardingModal({
@@ -22,6 +21,7 @@ export function AgentOnboardingModal({
   const [enrollment, setEnrollment] = useState<AgentEnrollmentResponse | null>(null);
   const [copied, setCopied] = useState(false);
   const [domainId, setDomainId] = useState('');
+  const [issuing, setIssuing] = useState(false);
   const canPrepareDomain = hasPermission('asset.verify');
   const domainChoices = useQuery({
     queryKey: ['assets', 'agent-nginx-domains'],
@@ -31,31 +31,45 @@ export function AgentOnboardingModal({
     enabled: Boolean(asset) && canPrepareDomain,
   });
 
-  const issueTokenMutation = useMutation({
-    mutationFn: async (assetId: string) =>
-      apiRequest<AgentEnrollmentResponse>(`/api/v1/assets/${assetId}/agent/${update ? 'update-command' : 'enrollment-token'}`, {
+  if (!asset) return null;
+  const assetId = asset.id;
+
+  async function issueCommand(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (issuing) return;
+    const form = event.currentTarget;
+    const data = new FormData(form);
+    const body = {
+      ...(domainId ? { domain_asset_id: domainId } : {}),
+      ...(!update ? {
+        ssh_passphrase: String(data.get('ssh_passphrase') ?? ''),
+        mfa_code: String(data.get('mfa_code') ?? ''),
+      } : {}),
+    };
+    form.reset();
+    setIssuing(true);
+    try {
+      const response = await apiRequest<AgentEnrollmentResponse>(`/api/v1/assets/${assetId}/agent/${update ? 'update-command' : 'enrollment-token'}`, {
         method: 'POST',
-        body: domainId ? { domain_asset_id: domainId } : {},
-      }),
-    onSuccess: (res) => {
-      setEnrollment(res);
-      queryClient.invalidateQueries({ queryKey: ['assets'] });
+        body,
+      });
+      setEnrollment(response);
+      void queryClient.invalidateQueries({ queryKey: ['assets'] });
       pushToast({
         variant: 'success',
-        title: update ? 'Perintah update siap' : 'Enrollment token issued',
-        message: `Perintah berlaku ${Math.round(res.expires_in_seconds / 60)} menit.`,
+        title: update ? 'Perintah update siap' : 'Perintah enrollment siap',
+        message: `Perintah berlaku ${Math.round(response.expires_in_seconds / 60)} menit.`,
       });
-    },
-    onError: (err) => {
+    } catch (err) {
       pushToast({
         variant: 'error',
-        title: update ? 'Perintah update gagal dibuat' : 'Unable to issue enrollment token',
-        message: err instanceof Error ? err.message : 'Authorization failed',
+        title: update ? 'Perintah update gagal dibuat' : 'Perintah enrollment gagal dibuat',
+        message: err instanceof Error ? err.message : 'Periksa izin Anda dan coba lagi.',
       });
-    },
-  });
-
-  if (!asset) return null;
+    } finally {
+      setIssuing(false);
+    }
+  }
 
   async function copyCommand() {
     if (!enrollment) return;
@@ -99,21 +113,18 @@ export function AgentOnboardingModal({
 
         <div className="flex-1 space-y-4 overflow-y-auto p-4 text-xs sm:p-5">
           <div className="rounded border border-signal/30 bg-signal/5 p-3 text-muted">
-            <p className="font-medium text-ink">{update ? 'Identitas dan mode agent dipertahankan' : 'Strict Read-Only Default (`--mode=readonly`)'}</p>
+            <p className="font-medium text-ink">{update ? 'Identitas dan mode agent dipertahankan' : 'Agent baru mulai dalam Read Only'}</p>
             <p className="mt-1 leading-relaxed">
-              The installer verifies binary checksums from Cloudflare R2, enforces outbound-only mTLS,
-              and blocks reading sensitive system paths (`/etc/shadow`, `.ssh`, `.env`, keys, DB data).
-              Allowlisted remediation can only be opted in locally on the server.
+              {update ? 'Jalankan perintah di server yang sudah terdaftar.'
+                : 'Installer mengenali fingerprint SSH dari server. Jika siap menerima playbook remediasi, konfirmasikan izin lokal di terminal.'}
             </p>
           </div>
-
-          {!update && hasPermission('agent.revoke') && <ServerSshPanel key={asset.id} assetId={asset.id} enrollment />}
 
           {!enrollment && canPrepareDomain && (
             <div className="rounded border border-line bg-elevated p-3">
               <label className="block font-medium text-ink">Siapkan origin Nginx saat menjalankan perintah
                 <select value={domainId} onChange={(event) => setDomainId(event.target.value)}
-                  disabled={issueTokenMutation.isPending || domainChoices.isPending}
+                  disabled={issuing || domainChoices.isPending}
                   className="mt-2 block w-full rounded border border-line bg-surface px-3 py-2">
                   <option value="">Lewati pengaturan origin</option>
                   {domainChoices.data?.map((domain) => (
@@ -129,22 +140,29 @@ export function AgentOnboardingModal({
           )}
 
           {!enrollment ? (
-            <div className="flex flex-col items-start gap-3 rounded border border-line bg-elevated p-4">
-              <p className="leading-relaxed text-muted">
-                {update ? 'Perintah update hanya berlaku untuk identitas mTLS agent pada server ini.' : <>Generate a single-use short-lived enrollment token bound to tenant{' '}
-                <span className="break-all font-mono text-ink">{asset.tenant_id}</span> and asset{' '}
-                <span className="break-all font-mono text-ink">{asset.identifier}</span>.</>}
-              </p>
+            <form onSubmit={(event) => void issueCommand(event)} className="space-y-4 rounded border border-line bg-elevated p-4">
+              {!update && (
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <label className="font-medium text-ink">Passphrase SSH baru
+                    <input className="mt-1 block w-full rounded border border-line bg-surface px-3 py-2" type="password"
+                      name="ssh_passphrase" autoComplete="new-password" minLength={12} maxLength={256} required />
+                  </label>
+                  <label className="font-medium text-ink">Kode MFA baru
+                    <input className="mt-1 block w-full rounded border border-line bg-surface px-3 py-2" name="mfa_code"
+                      autoComplete="one-time-code" inputMode="numeric" pattern="[0-9]{6}" required />
+                  </label>
+                  <p className="text-muted sm:col-span-2">Passphrase ini dipakai untuk membuka profil SSH di KawalOps.</p>
+                </div>
+              )}
               <button
-                type="button"
-                disabled={issueTokenMutation.isPending}
-                onClick={() => issueTokenMutation.mutate(asset.id)}
+                type="submit"
+                disabled={issuing}
                 className="inline-flex items-center gap-2 rounded-md bg-signal px-3.5 py-2 text-xs font-semibold text-slate-950 hover:opacity-90 disabled:opacity-50"
               >
-                {issueTokenMutation.isPending && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                {issuing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                 {update ? 'Buat Perintah Update' : 'Generate Enrollment Command'}
               </button>
-            </div>
+            </form>
           ) : (
             <div className="space-y-3">
               <div className="grid grid-cols-1 gap-2 rounded border border-line bg-elevated p-3 text-[11px] sm:grid-cols-2">

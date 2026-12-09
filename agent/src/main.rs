@@ -6,6 +6,17 @@ mod transport;
 async fn main() -> std::process::ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let result: Result<(), Box<dyn std::error::Error>> = match arguments.as_slice() {
+        [action, kind] if action == "--installer-template" => match kind.as_str() {
+            "nginx-validate" => {
+                print!("{}", include_str!("../installer/kawalops-nginx-validate.service"));
+                Ok(())
+            }
+            "nginx-polkit" => {
+                print!("{}", include_str!("../installer/kawalops-nginx-remediation.rules"));
+                Ok(())
+            }
+            _ => Err("Unknown installer template".into()),
+        },
         [action, tenant, agent] if action == "--check-local-identity" => {
             transport::check_local_identity(tenant, agent)
         }

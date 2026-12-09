@@ -124,7 +124,7 @@ export function FindingDetailDrawer({
     !hostAgent?.revoked_at &&
     hostAgent?.remediation_mode === 'remediate_allowlisted';
   const canExecuteRemediation =
-    hasPermission('remediation.execute') && isRemediateOptedIn;
+    hasPermission('remediation.execute') && isRemediateOptedIn && hostAgent?.remediation_execute_enabled === true;
 
   const remediationsQuery = useQuery({
     queryKey: ['remediations', hostAgent?.id],
@@ -475,6 +475,8 @@ export function FindingDetailDrawer({
                   <span className="font-mono font-semibold">--mode=remediate-allowlisted</span>{' '}
                   locally on the host systemd unit to allow signed remediation jobs.
                 </div>
+              ) : hostAgent.remediation_execute_enabled !== true ? (
+                <p className="text-muted">Agent dalam Read Only. Aktifkan Execute di detail server jika paket dan izin lokal sudah siap.</p>
               ) : !hasPermission('remediation.execute') ? (
                 <p className="text-[11px] text-muted">
                   Your current role lacks <span className="font-mono">remediation.execute</span>{' '}

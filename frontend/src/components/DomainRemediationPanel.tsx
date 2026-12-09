@@ -12,6 +12,7 @@ interface Origin {
   binding_id: string | null;
   bound_fingerprint: string | null;
   mode: 'readonly' | 'remediate_allowlisted';
+  execute_enabled: boolean;
   key_ready: boolean;
 }
 
@@ -115,7 +116,7 @@ export function DomainRemediationPanel({ findingId }: { findingId: string }) {
           <ul className="space-y-2">
             {result.targets.map((origin) => {
               const linked = Boolean(origin.binding_id && origin.config_fingerprint && origin.config_fingerprint === origin.bound_fingerprint);
-              const ready = linked && origin.mode === 'remediate_allowlisted' && origin.key_ready;
+              const ready = linked && origin.mode === 'remediate_allowlisted' && origin.key_ready && origin.execute_enabled;
               return (
                 <li key={origin.agent_id} className="space-y-2 rounded border border-line bg-surface p-3">
                   <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -125,6 +126,9 @@ export function DomainRemediationPanel({ findingId }: { findingId: string }) {
                   {!origin.config_fingerprint && <p className="text-muted">Otorisasi lokal hilang atau heartbeat kedaluwarsa.</p>}
                   {!origin.key_ready && <p className="text-muted">Public key remediasi agent belum cocok dengan signer KawalOps.</p>}
                   {origin.mode === 'readonly' && <p className="text-muted">Aktifkan mode remediasi secara lokal di server.</p>}
+                  {result.plan_eligible && origin.mode === 'remediate_allowlisted' && origin.key_ready && !origin.execute_enabled && (
+                    <p className="text-muted">Aktifkan Execute di halaman detail server.</p>
+                  )}
                   {!action && (
                     <div className="flex flex-wrap gap-2">
                       {result.finding_actionable && canBind && !linked && origin.config_fingerprint &&

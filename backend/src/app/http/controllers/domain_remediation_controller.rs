@@ -97,6 +97,7 @@ pub async fn targets(
                        THEN s.nginx_targets->>$2 END,
                    'binding_id', b.id, 'bound_fingerprint', CASE WHEN b.domain_identifier = $4 THEN b.config_fingerprint END,
                    'mode', s.remediation_mode,
+                   'execute_enabled', s.remediation_execute_enabled,
                    'key_ready', COALESCE(s.remediation_key_fingerprint = $3, false))
          FROM server_agents s JOIN assets a ON (a.tenant_id, a.id) = (s.tenant_id, s.asset_id)
          LEFT JOIN domain_remediation_targets b ON (b.tenant_id, b.agent_id) = (s.tenant_id, s.id)
@@ -131,8 +132,7 @@ pub async fn targets(
     .fetch_all(&mut *session.tx)
     .await?;
     let entitlement = crate::app::services::subscription_quota_guard::SubscriptionQuotaGuard::resolve_entitlement(&mut session.tx, session.claims.active_tenant_id).await?;
-    let eligible = entitlement.effective_status == "active"
-        && entitlement.quotas.max_remediations_per_month != Some(0);
+    let eligible = entitlement.allows_execution();
     success(
         json!({ "hostname": host, "targets": candidates, "jobs": jobs, "plan_eligible": eligible, "finding_actionable": actionable }),
     )

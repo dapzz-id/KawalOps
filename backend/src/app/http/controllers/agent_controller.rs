@@ -16,7 +16,11 @@ use uuid::Uuid;
 use crate::{
     app::{
         http::{
-            controllers::asset_controller::ensure_writable,
+            controllers::{
+                asset_controller::ensure_writable,
+                auth_controller::{audit, consume_fresh_totp},
+                server_ssh_controller::{complete_enrollment_profile, valid_ssh_host, validate_passphrase, AgentSshHost},
+            },
             middleware::{auth_jwt::AuthJwt, tenant_rls::begin_tenant_rls_transaction},
             resources::control_plane::{success, ApiError, ApiResult},
         },
@@ -34,17 +38,19 @@ use crate::{
 #[serde(deny_unknown_fields)]
 struct AgentInstallOptions {
     domain_asset_id: Option<Uuid>,
+    ssh_passphrase: Option<String>,
+    mfa_code: Option<String>,
 }
 
-async fn installer_domain(session: &mut AuthJwt, body: &Bytes) -> Result<Option<(String, u16)>, ApiError> {
-    let options = if body.is_empty() {
-        AgentInstallOptions::default()
-    } else {
-        serde_json::from_slice::<Option<AgentInstallOptions>>(body)
+fn installer_options(body: &Bytes) -> Result<AgentInstallOptions, ApiError> {
+    if body.is_empty() { return Ok(AgentInstallOptions::default()); }
+    Ok(serde_json::from_slice::<Option<AgentInstallOptions>>(body)
             .map_err(|_| ApiError::invalid("Invalid agent installer options"))?
-            .unwrap_or_default()
-    };
-    let Some(domain) = options.domain_asset_id else {
+            .unwrap_or_default())
+}
+
+async fn installer_domain(session: &mut AuthJwt, domain: Option<Uuid>) -> Result<Option<(String, u16)>, ApiError> {
+    let Some(domain) = domain else {
         return Ok(None);
     };
     session.require("asset.verify")?;
@@ -64,7 +70,7 @@ async fn installer_domain(session: &mut AuthJwt, body: &Bytes) -> Result<Option<
 }
 
 enum InstallerAction<'a> {
-    Enroll(&'a str),
+    Enroll { token: &'a str, prepare_ssh: bool },
     Update(Uuid),
 }
 
@@ -76,12 +82,44 @@ pub async fn issue_token(
 ) -> ApiResult<Value> {
     session.require("agent.enroll")?;
     ensure_writable(&mut session).await?;
-    let domain = installer_domain(&mut session, &body).await?;
+    let options = installer_options(&body)?;
+    let domain = installer_domain(&mut session, options.domain_asset_id).await?;
+    let hash = if let Some(passphrase) = options.ssh_passphrase {
+        validate_passphrase(&passphrase)?;
+        let hostname: String = sqlx::query_scalar(
+            "SELECT identifier FROM assets WHERE id = $1 AND asset_type = 'server' AND status = 'pending_enrollment' FOR UPDATE",
+        ).bind(asset).fetch_optional(&mut *session.tx).await?.ok_or(ApiError::NOT_FOUND)?;
+        if !valid_ssh_host(&hostname.trim().to_ascii_lowercase()) {
+            return Err(ApiError::invalid("Server identifier must be an SSH hostname or IP address"));
+        }
+        let actor = session.claims.sub;
+        if !state.auth_rate_limit.allow(format!("ssh:{actor}")) {
+            return Err(ApiError::RATE_LIMITED);
+        }
+        let code = options.mfa_code.as_deref().ok_or(ApiError::MFA_REQUIRED)?;
+        if !consume_fresh_totp(&state, &mut session, code).await? {
+            return Err(ApiError::STEP_UP_FAILED);
+        }
+        Some(state.auth.as_ref().ok_or(ApiError::UNAVAILABLE)?
+            .hash_password(passphrase).await.ok_or(ApiError::UNAVAILABLE)?)
+    } else {
+        None
+    };
     let token = mtls::issue_enrollment_token(&mut session.tx, asset)
         .await?
         .ok_or(ApiError::NOT_FOUND)?;
     let tenant = session.claims.active_tenant_id;
-    let payload = installer_command(&state, tenant, InstallerAction::Enroll(&token), domain)?;
+    if let Some(ref hash) = hash {
+        sqlx::query(
+            "UPDATE agent_enrollment_tokens SET ssh_operator_id = $2, ssh_passphrase_hash = $3
+             WHERE token_hash = digest($1::text, 'sha256')",
+        ).bind(&token).bind(session.claims.sub).bind(hash).execute(&mut *session.tx).await?;
+        sqlx::query(
+            "UPDATE agent_enrollment_tokens SET ssh_operator_id = NULL, ssh_passphrase_hash = NULL
+             WHERE asset_id = $1 AND expires_at < now() AND ssh_agent_id IS NULL AND ssh_passphrase_hash IS NOT NULL",
+        ).bind(asset).execute(&mut *session.tx).await?;
+    }
+    let payload = installer_command(&state, tenant, InstallerAction::Enroll { token: &token, prepare_ssh: hash.is_some() }, domain)?;
     session.tx.commit().await?;
     success(payload)
 }
@@ -94,7 +132,11 @@ pub async fn issue_update(
 ) -> ApiResult<Value> {
     session.require("agent.enroll")?;
     ensure_writable(&mut session).await?;
-    let domain = installer_domain(&mut session, &body).await?;
+    let options = installer_options(&body)?;
+    if options.ssh_passphrase.is_some() || options.mfa_code.is_some() {
+        return Err(ApiError::invalid("Set SSH preferences in Server Detail for an enrolled agent"));
+    }
+    let domain = installer_domain(&mut session, options.domain_asset_id).await?;
     let agent: Uuid = sqlx::query_scalar(
         "SELECT s.id FROM server_agents s
          JOIN assets a ON (a.tenant_id, a.id) = (s.tenant_id, s.asset_id)
@@ -179,7 +221,12 @@ fn installer_command(
         .unwrap_or_default();
 
     let (credential, install_args, token, mode) = match action {
-        InstallerAction::Enroll(token) => (format!("KAWALOPS_ENROLLMENT_TOKEN='{token}'"), "--mode=readonly", Some(token), "readonly"),
+        InstallerAction::Enroll { token, prepare_ssh } => (
+            format!("KAWALOPS_ENROLLMENT_TOKEN='{token}'"),
+            if prepare_ssh { "--mode=readonly --prepare-ssh" } else { "--mode=readonly" },
+            Some(token),
+            "readonly",
+        ),
         InstallerAction::Update(agent) => (format!("KAWALOPS_EXPECTED_AGENT_ID='{agent}'"), "--update", None, "preserve"),
     };
     let domain_args = domain.as_ref().map(|(host, port)| format!(" --nginx-origin '{host}' --nginx-port {port}")).unwrap_or_default();
@@ -244,6 +291,70 @@ pub async fn revoke(mut session: AuthJwt, Path(asset): Path<Uuid>) -> ApiResult<
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutePreference {
+    enabled: bool,
+    mfa_code: String,
+}
+
+pub async fn set_execution(
+    State(state): State<AppState>,
+    mut session: AuthJwt,
+    Path(asset): Path<Uuid>,
+    Json(input): Json<ExecutePreference>,
+) -> ApiResult<Value> {
+    session.require("remediation.execute")?;
+    let tenant = session.claims.active_tenant_id;
+    let actor = session.claims.sub;
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM assets WHERE id = $1 AND asset_type = 'server' AND status IN ('active', 'offline') FOR UPDATE",
+    ).bind(asset).fetch_optional(&mut *session.tx).await?.ok_or(ApiError::NOT_FOUND)?;
+    let (agent, local_ready, fingerprint): (Uuid, bool, Option<String>) = sqlx::query_as(
+        "SELECT id,
+                remediation_mode = 'remediate_allowlisted'
+                AND last_heartbeat_at > now() - heartbeat_interval_seconds * interval '3 seconds',
+                remediation_key_fingerprint
+         FROM server_agents WHERE asset_id = $1 AND revoked_at IS NULL FOR UPDATE",
+    ).bind(asset).fetch_optional(&mut *session.tx).await?.ok_or(ApiError::NOT_FOUND)?;
+    if input.enabled {
+        let entitlement = SubscriptionQuotaGuard::resolve_entitlement(&mut session.tx, tenant).await?;
+        if !entitlement.allows_execution() {
+            return Err(ApiError::payment_required("plan_feature_locked", "Execute memerlukan paket Standar atau lebih tinggi"));
+        }
+        let matches_signer = state.remediation_signer.as_ref().is_some_and(|signer| {
+            fingerprint.as_deref() == Some(signer.public_key_fingerprint().as_str())
+        });
+        if !local_ready || !matches_signer {
+            return Err(ApiError::conflict("Aktifkan izin lokal dan verifikasi public key agent terlebih dahulu"));
+        }
+    }
+    if !state.auth_rate_limit.allow(format!("agent-execute:{actor}")) {
+        return Err(ApiError::RATE_LIMITED);
+    }
+    if !consume_fresh_totp(&state, &mut session, &input.mfa_code).await? {
+        return Err(ApiError::STEP_UP_FAILED);
+    }
+    sqlx::query("UPDATE server_agents SET remediation_execute_enabled = $2 WHERE id = $1")
+        .bind(agent).bind(input.enabled).execute(&mut *session.tx).await?;
+    if !input.enabled {
+        cancel_pending_execution(&mut session.tx, agent).await?;
+    }
+    audit(&mut session.tx, tenant, actor, "remediation.execute_preference_changed", Some(agent),
+        json!({ "enabled": input.enabled })).await?;
+    session.tx.commit().await?;
+    success(json!({ "enabled": input.enabled }))
+}
+
+async fn cancel_pending_execution(tx: &mut Transaction<'_, Postgres>, agent: Uuid) -> Result<(), ApiError> {
+    sqlx::query(
+        "UPDATE remediation_jobs SET status = 'rejected', updated_at = now(),
+             error_message = 'agent_execution_disabled'
+         WHERE agent_id = $1 AND status = 'pending'",
+    ).bind(agent).execute(&mut **tx).await?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
 pub struct Enrollment {
     tenant_id: Uuid,
     token: String,
@@ -292,6 +403,10 @@ pub async fn enroll(
     .bind(asset)
     .fetch_one(&mut *tx)
     .await?;
+    sqlx::query(
+        "UPDATE agent_enrollment_tokens SET ssh_agent_id = $3
+         WHERE token_hash = digest($1::text, 'sha256') AND asset_id = $2 AND ssh_passphrase_hash IS NOT NULL",
+    ).bind(&input.token).bind(asset).bind(agent).execute(&mut *tx).await?;
     let cert = auth
         .ca
         .sign(&input.csr, input.tenant_id, agent)
@@ -447,6 +562,8 @@ pub struct Heartbeat {
     remediation_key_fingerprint: Option<String>,
     #[serde(default)]
     nginx_targets: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    ssh_host: Option<AgentSshHost>,
 }
 
 pub async fn heartbeat(
@@ -487,23 +604,33 @@ pub async fn heartbeat(
     {
         return Err(ApiError::invalid("Invalid agent heartbeat"));
     }
-    let asset: Uuid = sqlx::query_scalar(
+    let key_matches = state.remediation_signer.as_ref().is_some_and(|signer| {
+        input.remediation_key_fingerprint.as_deref() == Some(signer.public_key_fingerprint().as_str())
+    });
+    let entitlement = SubscriptionQuotaGuard::resolve_entitlement(&mut tx, tenant).await?;
+    let can_receive_execution = reported_mode == "remediate_allowlisted" && key_matches && entitlement.allows_execution();
+    let (asset, execute_enabled): (Uuid, bool) = sqlx::query_as(
         "UPDATE server_agents
          SET last_heartbeat_at = now(),
              heartbeat_interval_seconds = $2,
              remediation_mode = $3,
              remediation_key_fingerprint = $4,
-             nginx_targets = $5
+             nginx_targets = $5,
+             remediation_execute_enabled = remediation_execute_enabled AND $6
          WHERE id = $1
-         RETURNING asset_id",
+         RETURNING asset_id, remediation_execute_enabled",
     )
     .bind(agent)
     .bind(input.interval_seconds)
     .bind(reported_mode)
     .bind(&input.remediation_key_fingerprint)
     .bind(json!(input.nginx_targets))
+    .bind(can_receive_execution)
     .fetch_one(&mut *tx)
     .await?;
+    if let Some(ssh_host) = input.ssh_host {
+        complete_enrollment_profile(&mut tx, tenant, agent, asset, ssh_host).await?;
+    }
     sqlx::query("UPDATE assets SET status = 'active', updated_at = now() WHERE id = $1 AND status = 'offline'")
         .bind(asset).execute(&mut *tx).await?;
     sqlx::query(
@@ -525,10 +652,9 @@ pub async fn heartbeat(
     .execute(&mut *tx)
     .await?;
 
-    let key_matches = state.remediation_signer.as_ref().is_some_and(|signer| {
-        input.remediation_key_fingerprint.as_deref() ==
-            Some(signer.public_key_fingerprint().as_str())
-    });
+    if !execute_enabled {
+        cancel_pending_execution(&mut tx, agent).await?;
+    }
     sqlx::query(
         "UPDATE remediation_jobs j SET status = 'rejected', updated_at = now(),
              error_message = 'domain_target_no_longer_authorized'
@@ -546,11 +672,11 @@ pub async fn heartbeat(
                AND f.status IN ('open', 'in_progress')
                AND b.config_fingerprint = j.params_json->>'config_fingerprint'
                AND b.config_fingerprint = s.nginx_targets->>b.hostname))",
-    ).bind(agent).bind(key_matches && reported_mode == "remediate_allowlisted")
+    ).bind(agent).bind(execute_enabled)
         .execute(&mut *tx).await?;
 
     let mut pending_remediations: Vec<Value> = Vec::new();
-    if reported_mode == "remediate_allowlisted" {
+    if execute_enabled {
         let jobs: Vec<(Uuid, Uuid, Uuid, String, Value, String, String, i64)> = sqlx::query_as(
             "WITH next_jobs AS (
                 SELECT id
