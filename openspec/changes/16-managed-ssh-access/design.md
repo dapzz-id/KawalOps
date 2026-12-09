@@ -22,5 +22,10 @@ Change 13 sudah membuka klien OpenSSH dengan host key yang dipin. Passphrase pan
 ## Risks / Trade-offs
 
 - Ketersediaan koneksi baru bergantung pada perangkat yang menyimpan key dan host yang bisa menerbitkan sertifikat. Kehilangan perangkat memerlukan registrasi ulang dengan MFA.
-- Browser membutuhkan jalur yang didukung untuk menyerahkan sertifikat ke OpenSSH lokal. Sediakan alur impor atau unduh lokal sekali saat registrasi dan dokumentasikan fallback tiap OS. Tetapkan antarmuka itu saat review sehingga persyaratan passphrase saja setelah registrasi bisa diuji.
+- Owner memilih aplikasi penghubung lokal untuk menyerahkan sertifikat ke OpenSSH. Impor berkas key terenkripsi dilakukan sekali. Setelah itu, aplikasi penghubung menerima referensi satu kali yang berumur pendek untuk koneksi, mengambil sertifikat setelah membuktikan perangkat dan memeriksa fingerprint host, lalu membuka OpenSSH lokal. Validasi integrasi dan fallback per OS menjadi bagian uji rilis.
 - Batas waktu sertifikat mengurangi kesempatan memakai kredensial lama. Penghentian sesi SSH yang sudah terbuka dan verifikasi penghapusan file tetap memerlukan host yang bisa dijangkau.
+
+
+## Format Enrollment Perangkat
+
+Wizard uji coba memakai key Ed25519. Berkas perangkat memuat versi `kawalops-managed-ssh-v1`, ID perangkat, public key, salt, IV, dan PKCS#8 terenkripsi. AES-256-GCM mengautentikasi versi, ID dan public key, dengan key turunan PBKDF2-SHA256 600.000 iterasi. Passphrase dan private key hasil dekripsi dipakai di perangkat. Yang dikirim ke server adalah public key, ID perangkat dan tanda tangan challenge yang terikat pada sesi dan aset. Format ini belum merupakan file key OpenSSH dan memerlukan impor oleh aplikasi penghubung.

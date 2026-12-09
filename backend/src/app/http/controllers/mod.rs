@@ -12,6 +12,7 @@ pub mod notification_controller;
 pub mod remediation_controller;
 pub mod domain_remediation_controller;
 pub mod server_domains_controller;
+pub mod managed_ssh_controller;
 pub mod server_ssh_controller;
 pub mod report_controller;
 pub mod team_controller;

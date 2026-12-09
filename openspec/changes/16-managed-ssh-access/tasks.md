@@ -2,8 +2,8 @@
 
 ## 1. Enrollment dan Registrasi Perangkat
 
-- [ ] 1.1 Tambahkan registrasi public key dan enrollment bound di PostgreSQL dengan RLS, RBAC, MFA, TTL, idempotensi, dan audit.
-- [ ] 1.2 Tambahkan wizard passphrase, penyimpanan key terenkripsi di perangkat, dan pemeriksaan format serta pemulihan sebelum perintah instalasi ditampilkan.
+- [x] 1.1 Tambahkan registrasi public key dan enrollment bound di PostgreSQL dengan RLS, RBAC, MFA, TTL, idempotensi, dan audit.
+- [x] 1.2 Tambahkan wizard passphrase, penyimpanan key terenkripsi di perangkat, dan pemeriksaan format serta pemulihan sebelum perintah instalasi ditampilkan.
 
 ## 2. Akses OpenSSH
 

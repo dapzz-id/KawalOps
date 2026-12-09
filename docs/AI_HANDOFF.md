@@ -82,6 +82,16 @@ Tabel berikut mencatat riwayat perubahan repositori yang telah diselesaikan dan 
 | 9 Des 2026 20:40 WIB | OpenAI Codex (GPT-6) | `15-server-domain-management` | Proposal inventaris dan pengelolaan virtual host Nginx/Apache, verifikasi HTTPS berbasis agent, serta urutan rilis. | Artefak OpenSpec Change 15 dan handoff. | 4/4 artefak perencanaan lengkap, OpenSpec strict 14/14 lulus pada cabang proposal. |
 | 9 Des 2026 21:03 WIB | OpenAI Codex (GPT-6) | `15-server-domain-management` | Inventaris tahap awal untuk konfigurasi standar Nginx/Apache, laporan agent dan impor domain di dashboard. | Agent, backend, migrasi 21, frontend, tes dan handoff. | Tes agent 16, tes frontend 20 dan build lulus. Tes integrasi PostgreSQL serta cross-check Linux lulus. |
 | 9 Des 2026 23:13 WIB | OpenAI Codex (GPT-6) | `16-managed-ssh-access` | Proposal SSH per perangkat, passphrase sebelum perintah enrollment, dan pencabutan saat uninstall. | OpenSpec Change 16 dan handoff. | Empat artefak lengkap dan OpenSpec strict 15/15 lulus. |
+| 9 Des 2026 23:22 WIB | OpenAI Codex (GPT-6) | `16-managed-ssh-access` | Wizard key perangkat terenkripsi, challenge, MFA, enrollment terikat dan revoke registrasi. | Backend, migrasi 22, SPA, tes, artefak OpenSpec. | Backend 66, frontend 21, build SPA dan OpenSpec strict lulus. |
+
+#### Implementasi enrollment Change 16 — 9 Des 2026 23:22 WIB
+
+- **Agent & model** OpenAI Codex (GPT-6), `16-managed-ssh-access`.
+- **Perubahan** Owner menyetujui change dan memilih aplikasi penghubung lokal. Wizard uji coba membuat key Ed25519 terenkripsi, memeriksa pemulihan dan tanda tangan perangkat, lalu meminta perintah. Backend mengikat token ke perangkat/operator/server dan RLS, memerlukan MFA, dan mencabut perangkat melalui layanan revokasi yang sudah ada.
+- **Berkas** Migrasi `20261209000022_managed_ssh_device_enrollment.sql`, controller managed SSH, enrollment/revokasi, wizard dan implementasi Web Crypto, tes Rust/Vitest, OpenSpec dan handoff.
+- **Verifikasi** Suite backend 66 lulus dengan PostgreSQL 16. Tes frontend 21, build SPA dan OpenSpec strict lulus. Uji perangkat memverifikasi pemulihan berkas, passphrase salah, dan tanda tangan. Integrasi menguji MFA salah, perangkat salah, replay, isolasi tenant, binding token, dan revoke.
+- **Pekerjaan tersisa** Penanda tangan SSH lokal pada VPS, aplikasi penghubung OpenSSH, dan pembersihan artefak pada Change 14. Checkout ini belum menjadi rilis VPS. Pengujian systemd/OpenSSH perlu Linux staging terpisah.
+
 
 #### Proposal Change 16 — 9 Des 2026 23:13 WIB
 
@@ -789,7 +799,7 @@ Seluruh spesifikasi Fase 1 (`01` s.d. `06`) dan Fase 2 (`07` s.d. `10`) telah se
 
 ### 4.8 SSH Terkelola dan Pencabutan Akses
 
-**[PROPOSAL TERVALIDASI]** `16-managed-ssh-access` menunggu review Owner. Implementasi cleanup memakai Change 14 setelah tersedia pada basis rilis.
+**[IMPLEMENTASI ENROLLMENT]** `16-managed-ssh-access` telah disetujui. Registrasi perangkat tersedia sebagai uji coba. Lanjutkan issuer host dan aplikasi penghubung. Cleanup bergantung pada Change 14 dan staging Linux.
 
 ## 5. Struktur Direktori Standar Backend Rust (Gaya Laravel)
 
@@ -850,4 +860,4 @@ Berikut adalah daftar pertanyaan teknis yang memerlukan keputusan dari Project O
 
 18. **[REVIEW DESAIN SSH TERKELOLA]** Owner meminta passphrase selalu diminta sebelum mengeluarkan perintah enrolment, dan kredensial SSH pengguna terpisah dari identitas mTLS agent dan pin penanda tangan remediasi. Perlu proposal khusus untuk menyepakati OpenSSH melalui klien lokal dengan private key pengguna yang dienkripsi di perangkat, otorisasi publik terbatas pada host tujuan, konsekuensi revokasi saat host offline, serta inventaris berkas milik KawalOps. Hash Argon2id adalah verifier panel yang tidak bisa dipakai sebagai private key SSH. Akses OS lama serta berkas SSH pelanggan tidak dimiliki installer. Change 14 masih harus diuji untuk membersihkan artefak installer yang tercatat.
 
-19. **[REVIEW CHANGE 16]** Konfirmasi jalur klien OpenSSH lokal yang didukung dan jadwal kedaluwarsa sertifikat. Usulan membatasi sertifikat sampai lima menit dan meminta registrasi perangkat saat pemakaian pertama.
+19. **[DISETUJUI CHANGE 16]** Owner memilih aplikasi penghubung lokal. Lanjutkan impor berkas key satu kali dan peluncuran OpenSSH. Verifikasi batas lima menit, pin fingerprint, rollback sshd dan pencabutan di staging.

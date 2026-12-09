@@ -40,6 +40,7 @@ struct AgentInstallOptions {
     domain_asset_id: Option<Uuid>,
     ssh_passphrase: Option<String>,
     mfa_code: Option<String>,
+    managed_ssh: Option<super::managed_ssh_controller::EnrollmentProof>,
 }
 
 fn installer_options(body: &Bytes) -> Result<AgentInstallOptions, ApiError> {
@@ -84,6 +85,16 @@ pub async fn issue_token(
     ensure_writable(&mut session).await?;
     let options = installer_options(&body)?;
     let domain = installer_domain(&mut session, options.domain_asset_id).await?;
+    let device = if let Some(ref proof) = options.managed_ssh {
+        if options.ssh_passphrase.is_some() {
+            return Err(ApiError::invalid("Managed SSH private credentials stay on the device"));
+        }
+        Some(super::managed_ssh_controller::bind_enrollment(
+            &state, &mut session, asset, options.mfa_code.as_deref(), proof,
+        ).await?)
+    } else {
+        None
+    };
     let hash = if let Some(passphrase) = options.ssh_passphrase {
         validate_passphrase(&passphrase)?;
         let hostname: String = sqlx::query_scalar(
@@ -109,6 +120,12 @@ pub async fn issue_token(
         .await?
         .ok_or(ApiError::NOT_FOUND)?;
     let tenant = session.claims.active_tenant_id;
+    if let Some(device) = device {
+        sqlx::query(
+            "UPDATE agent_enrollment_tokens SET managed_ssh_device_id = $2
+             WHERE token_hash = digest($1::text, 'sha256')",
+        ).bind(&token).bind(device).execute(&mut *session.tx).await?;
+    }
     if let Some(ref hash) = hash {
         sqlx::query(
             "UPDATE agent_enrollment_tokens SET ssh_operator_id = $2, ssh_passphrase_hash = $3
@@ -133,7 +150,7 @@ pub async fn issue_update(
     session.require("agent.enroll")?;
     ensure_writable(&mut session).await?;
     let options = installer_options(&body)?;
-    if options.ssh_passphrase.is_some() || options.mfa_code.is_some() {
+    if options.ssh_passphrase.is_some() || options.mfa_code.is_some() || options.managed_ssh.is_some() {
         return Err(ApiError::invalid("Set SSH preferences in Server Detail for an enrolled agent"));
     }
     let domain = installer_domain(&mut session, options.domain_asset_id).await?;
@@ -405,7 +422,7 @@ pub async fn enroll(
     .await?;
     sqlx::query(
         "UPDATE agent_enrollment_tokens SET ssh_agent_id = $3
-         WHERE token_hash = digest($1::text, 'sha256') AND asset_id = $2 AND ssh_passphrase_hash IS NOT NULL",
+         WHERE token_hash = digest($1::text, 'sha256') AND asset_id = $2 AND (ssh_passphrase_hash IS NOT NULL OR managed_ssh_device_id IS NOT NULL)",
     ).bind(&input.token).bind(asset).bind(agent).execute(&mut *tx).await?;
     let cert = auth
         .ca

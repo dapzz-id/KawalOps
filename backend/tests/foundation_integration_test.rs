@@ -4346,6 +4346,65 @@ async fn remediation_allowlisted_mfa_rbac_quota_mtls_dispatch_and_rollback_audit
         .fetch_one(&mut *tx).await.unwrap();
     assert_eq!(state, "pending_verification");
     tx.rollback().await.unwrap();
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use ring::{rand::SystemRandom, signature::{Ed25519KeyPair, KeyPair as _}};
+    let mut tx = begin_tenant_rls_transaction(&pool, tenant).await.unwrap();
+    let pending_server: Uuid = sqlx::query_scalar(
+        "INSERT INTO assets (tenant_id, name, identifier, asset_type, environment, status)
+         VALUES ($1, 'Managed SSH fixture', 'managed.example.test', 'server', 'Staging', 'pending_enrollment')
+         RETURNING id",
+    ).bind(tenant).fetch_one(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let base = format!("/api/v1/assets/{pending_server}/agent");
+    let (status, challenge) = authed(&app, "POST", &format!("{base}/ssh-device-challenge"), Some(&owner_token), None).await;
+    assert_eq!(status, StatusCode::OK, "{challenge}");
+    let device = Uuid::new_v4();
+    let private = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+    let key = Ed25519KeyPair::from_pkcs8(private.as_ref()).unwrap();
+    let message = format!("{}{device}", challenge["data"]["message"].as_str().unwrap());
+    let mut payload = json!({
+        "managed_ssh": {
+            "challenge_id": challenge["data"]["id"],
+            "device_id": device,
+            "public_key": URL_SAFE_NO_PAD.encode(key.public_key().as_ref()),
+            "signature": URL_SAFE_NO_PAD.encode(key.sign(message.as_bytes()).as_ref())
+        },
+        "mfa_code": "invalid"
+    });
+    let issue = format!("{base}/enrollment-token");
+    let (status, _) = authed(&app, "POST", &issue, Some(&owner_token), Some(payload.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let mfa = fresh_code(&pool, tenant, claims.sub, &totp_secret).await;
+    payload["mfa_code"] = json!(mfa);
+    let mut wrong_device = payload.clone();
+    wrong_device["managed_ssh"]["device_id"] = json!(Uuid::new_v4());
+    let (status, _) = authed(&app, "POST", &issue, Some(&owner_token), Some(wrong_device)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, enrolled) = authed(&app, "POST", &issue, Some(&owner_token), Some(payload.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{enrolled}");
+    let (status, _) = authed(&app, "POST", &issue, Some(&owner_token), Some(payload)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let token = enrolled["data"]["token"].as_str().unwrap();
+    let mut tx = begin_tenant_rls_transaction(&pool, tenant).await.unwrap();
+    let bound: Uuid = sqlx::query_scalar(
+        "SELECT managed_ssh_device_id FROM agent_enrollment_tokens
+         WHERE token_hash = digest($1, 'sha256') AND ssh_passphrase_hash IS NULL",
+    ).bind(token).fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(bound, device);
+    tx.rollback().await.unwrap();
+    let mut other = begin_tenant_rls_transaction(&pool, Uuid::new_v4()).await.unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM managed_ssh_devices WHERE id = $1")
+        .bind(device).fetch_one(&mut *other).await.unwrap();
+    assert_eq!(count, 0);
+    other.rollback().await.unwrap();
+    let (status, revoked) = authed(&app, "POST", &format!("{base}/revoke"), Some(&owner_token), None).await;
+    assert_eq!(status, StatusCode::OK, "{revoked}");
+    let mut tx = begin_tenant_rls_transaction(&pool, tenant).await.unwrap();
+    let revoked: bool = sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM managed_ssh_devices WHERE id = $1")
+        .bind(device).fetch_one(&mut *tx).await.unwrap();
+    assert!(revoked);
+    tx.rollback().await.unwrap();
+
 
 }
 
