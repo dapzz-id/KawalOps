@@ -124,6 +124,11 @@ pub fn router() -> Router<AppState> {
                 .delete(asset_controller::delete),
         )
         .route(
+            "/api/v1/assets/:id/domains",
+            get(crate::app::http::controllers::server_domains_controller::list)
+                .post(crate::app::http::controllers::server_domains_controller::import),
+        )
+        .route(
             "/api/v1/assets/:id/telemetry",
             get(asset_controller::telemetry),
         )

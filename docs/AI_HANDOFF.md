@@ -80,6 +80,16 @@ Tabel berikut mencatat riwayat perubahan repositori yang telah diselesaikan dan 
 | 9 Des 2026 17:06 WIB | OpenAI Codex (GPT-6) | `13-domain-clickjacking-remediation` | Enrollment SSH terpadu dengan fingerprint public host key via mTLS, izin Nginx di installer, dan toggle Execute ber-MFA dengan pembatas paket. | Installer, agent, backend dan migrasi 19, dashboard, OpenSpec dan runbook | Backend 66, agent 14, frontend 20 tes lulus. Build SPA, cross-check Linux musl, Bash dan validasi OpenSpec 13/13 lulus. |
 | 9 Des 2026 17:40 WIB | OpenAI Codex (GPT-6) | `13-domain-clickjacking-remediation` | Mendukung pembacaan terbatas include TLS standar Certbot yang ditemukan pada lima virtual host di akarvana. | Parser Nginx agent, tes, runbook dan Change 13 | Agent 15 tes lulus, cross-check x86_64/aarch64 Linux musl dan validasi OpenSpec lulus. |
 | 9 Des 2026 20:40 WIB | OpenAI Codex (GPT-6) | `15-server-domain-management` | Proposal inventaris dan pengelolaan virtual host Nginx/Apache, verifikasi HTTPS berbasis agent, serta urutan rilis. | Artefak OpenSpec Change 15 dan handoff. | 4/4 artefak perencanaan lengkap, OpenSpec strict 14/14 lulus pada cabang proposal. |
+| 9 Des 2026 21:03 WIB | OpenAI Codex (GPT-6) | `15-server-domain-management` | Inventaris tahap awal untuk konfigurasi standar Nginx/Apache, laporan agent dan impor domain di dashboard. | Agent, backend, migrasi 21, frontend, tes dan handoff. | Tes agent 16, tes frontend 20 dan build lulus. Tes integrasi PostgreSQL serta cross-check Linux lulus. |
+
+#### Implementasi tahap inventaris Change 15 — 9 Des 2026 21:03 WIB
+
+- **Agent & model** OpenAI Codex (GPT-6). Change `15-server-domain-management` disetujui Owner.
+- **Perubahan** Tambahkan laporan inventaris Nginx/Apache untuk konfigurasi standar, listing tenant, dan impor hostname dari laporan segar dengan kontrol kuota dan RBAC. Domain hasil impor berstatus menunggu verifikasi.
+- **Berkas** `agent/src/domain_inventory.rs`, heartbeat agent, migrasi 21, controller dan route domain, panel detail Server, serta tes.
+- **Verifikasi** PostgreSQL 16 menerapkan migrasi 21 dan tes integrasi berhasil memeriksa inventaris, penolakan domain di luar laporan, idempotensi impor dan status pending verification. Tes agent 16, cross-check Linux musl x86_64/aarch64, tes frontend 20, build SPA dan OpenSpec strict lulus. Tahap ini belum menjalankan pemasangan atau perubahan virtual host di VPS.
+- **Pekerjaan tersisa** Deteksi konfigurasi nonstandar, editor virtual host, pembuktian HTTPS dan pengaitan otomatis ke scanner, serta staging Linux. Hasil ini tahap pengembangan, belum rilis produksi.
+
 
 #### Proposal Change 15 — 9 Des 2026 20:40 WIB
 
@@ -763,7 +773,7 @@ Seluruh spesifikasi Fase 1 (`01` s.d. `06`) dan Fase 2 (`07` s.d. `10`) telah se
 
 ### 4.7 Inventaris dan Pengelolaan Domain Server
 
-**[PROPOSAL TERVALIDASI — MENUNGGU REVIEW OWNER]** `15-server-domain-management`. Tinjau batas perubahan Nginx/Apache, pembuktian HTTPS dari agent, serta urutan rilis pada `design.md`. Gunakan cabang proposal ini untuk review. Selaraskan implementasi dengan lifecycle Change 14 ketika perubahan itu tersedia pada basis rilis.
+**[IMPLEMENTASI BERTAHAP]** `15-server-domain-management`. Sudah tersedia inventaris awal dan impor domain. Lanjutkan deteksi topologi, edit virtual host dan bukti HTTPS. Integrasikan Change 14 pada basis rilis setelah uji staging retirement.
 
 ## 5. Struktur Direktori Standar Backend Rust (Gaya Laravel)
 
@@ -820,3 +830,6 @@ Berikut adalah daftar pertanyaan teknis yang memerlukan keputusan dari Project O
 
 16. **[DISETUJUI — 9 Des 2026] Panel SSH dan pengikatan host (Change 13).** Persetujuan Owner mencakup panel pembuka klien lokal, pin key saat enrollment, dan remediasi domain pada virtual host yang diotorisasi lokal. Verifikasi staging masih memerlukan origin HTTPS terverifikasi, signer Control Plane, serta host dan jalur SSH yang sudah diizinkan.
 17. **[REVIEW CHANGE 15]** Daftar operasi awal yang diusulkan mencakup hostname dan alias eksplisit, redirect HTTPS pada host yang sama, dan pilihan tetap header keamanan. Verifikasi otomatis di belakang CDN mensyaratkan bukti HTTPS mencapai virtual host yang dipilih. Jika gagal, gunakan DNS TXT/HTTP yang tersedia. Owner meninjau batas ini sebelum implementasi.
+
+
+18. **[REVIEW DESAIN SSH TERKELOLA]** Owner meminta passphrase selalu diminta sebelum mengeluarkan perintah enrolment, dan kredensial SSH pengguna terpisah dari identitas mTLS agent dan pin penanda tangan remediasi. Perlu proposal khusus untuk menyepakati OpenSSH melalui klien lokal dengan private key pengguna yang dienkripsi di perangkat, otorisasi publik terbatas pada host tujuan, konsekuensi revokasi saat host offline, serta inventaris berkas milik KawalOps. Hash Argon2id adalah verifier panel yang tidak bisa dipakai sebagai private key SSH. Akses OS lama serta berkas SSH pelanggan tidak dimiliki installer. Change 14 masih harus diuji untuk membersihkan artefak installer yang tercatat.

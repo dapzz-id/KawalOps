@@ -4314,6 +4314,39 @@ async fn remediation_allowlisted_mfa_rbac_quota_mtls_dispatch_and_rollback_audit
     assert_eq!(status, StatusCode::OK, "{revoked}");
     let (_, after_revoke) = authed(&app, "GET", &ssh_path, Some(&owner_token), None).await;
     assert_eq!(after_revoke["data"]["configured"], false);
+    let inventory_heartbeat = json!({
+        "interval_seconds": 30, "cpu_usage_pct": 12.0, "ram_usage_pct": 40.0,
+        "disk_usage_pct": 35.0, "disk_read_bps": 100, "disk_write_bps": 200,
+        "load_avg_1m": 0.25, "services_healthy": true,
+        "domain_inventory": [
+            {"hostname":"app.example.test","server":"nginx","port":443,"tls":true,"fingerprint":"a".repeat(64)},
+            {"hostname":"api.example.test","server":"apache","port":8443,"tls":true,"fingerprint":"b".repeat(64)}
+        ]
+    });
+    let (status, report) = agent_call(&app, &heartbeat_path, &proxy_secret,
+        Some(&client_cert_pem), inventory_heartbeat).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let domains_path = format!("/api/v1/assets/{server_asset_id}/domains");
+    let (status, domains) = authed(&app, "GET", &domains_path, Some(&owner_token), None).await;
+    assert_eq!(status, StatusCode::OK, "{domains}");
+    assert_eq!(domains["data"]["state"], "reported");
+    assert_eq!(domains["data"]["hosts"].as_array().unwrap().len(), 2);
+
+    let (status, undetected) = authed(&app, "POST", &domains_path, Some(&owner_token),
+        Some(json!({"hostnames":["other.example.test"]}))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{undetected}");
+    for added in [1, 0] {
+        let (status, imported) = authed(&app, "POST", &domains_path, Some(&owner_token),
+            Some(json!({"hostnames":["APP.example.test.", "app.example.test"]}))).await;
+        assert_eq!(status, StatusCode::OK, "{imported}");
+        assert_eq!(imported["data"]["created"], added);
+    }
+    let mut tx = begin_tenant_rls_transaction(&pool, tenant).await.unwrap();
+    let state: String = sqlx::query_scalar("SELECT verification_status FROM assets WHERE identifier = 'app.example.test'")
+        .fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(state, "pending_verification");
+    tx.rollback().await.unwrap();
+
 }
 
 #[tokio::test]

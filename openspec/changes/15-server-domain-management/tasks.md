@@ -4,7 +4,7 @@
 
 - [ ] 1.1 Tambahkan migrasi metadata inventaris dan bukti per tenant dengan RLS, normalisasi nama, batas retensi, serta indeks seperlunya.
 - [ ] 1.2 Tambahkan kolektor Nginx/Apache dengan batas ukuran, waktu, sumber konfigurasi, dan laporan mTLS berdelta. Uji alias eksplisit, konfigurasi Certbot, multi-daemon dan input ambigu.
-- [ ] 1.3 Tambahkan listing dan impor pada controller aset dengan RBAC, kuota, idempotensi, deduplikasi, dan kompatibilitas agent lama.
+- [x] 1.3 Tambahkan listing dan impor pada controller aset dengan RBAC, kuota, idempotensi, deduplikasi, dan kompatibilitas agent lama.
 
 ## 2. Pengelolaan Virtual Host
 

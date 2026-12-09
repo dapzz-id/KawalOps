@@ -563,6 +563,8 @@ pub struct Heartbeat {
     #[serde(default)]
     nginx_targets: std::collections::BTreeMap<String, String>,
     #[serde(default)]
+    domain_inventory: Option<Vec<super::server_domains_controller::VirtualHost>>,
+    #[serde(default)]
     ssh_host: Option<AgentSshHost>,
 }
 
@@ -628,6 +630,7 @@ pub async fn heartbeat(
     .bind(can_receive_execution)
     .fetch_one(&mut *tx)
     .await?;
+    super::server_domains_controller::record(&mut tx, agent, input.domain_inventory.as_deref()).await?;
     if let Some(ssh_host) = input.ssh_host {
         complete_enrollment_profile(&mut tx, tenant, agent, asset, ssh_host).await?;
     }

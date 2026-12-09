@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "linux", test))]
+pub mod domain_inventory;
 pub mod platform;
 pub mod remediation;
 pub mod safe_fs_reader;

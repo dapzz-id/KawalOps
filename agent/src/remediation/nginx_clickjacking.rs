@@ -199,4 +199,4 @@ fn completed() -> PlaybookOutcome {
 #[cfg(target_os = "linux")]
 pub mod local;
 #[cfg(any(target_os = "linux", test))]
-mod topology;
+pub(crate) mod topology;

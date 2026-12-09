@@ -288,6 +288,7 @@ pub async fn run() -> Result<()> {
     let mut host_ops = SystemHostOps;
     let mut last_cis_report: Option<CisAuditReport> = None;
     let mut last_audit_at: Option<std::time::Instant> = None;
+    let mut last_inventory_at: Option<std::time::Instant> = None;
 
     loop {
         if rotate_due(&credential.certificate)? {
@@ -340,6 +341,10 @@ pub async fn run() -> Result<()> {
         match collector.collect_metrics(heartbeat_interval_secs) {
             Ok(metrics) => {
                 let mut hb_payload = serde_json::to_value(&metrics)?;
+                let inventory_due = last_inventory_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(180));
+                if inventory_due {
+                    hb_payload["domain_inventory"] = json!(kawalops_agent::domain_inventory::collect());
+                }
                 if let Some(obj) = hb_payload.as_object_mut() {
                     obj.insert("remediation_mode".to_string(), json!(mode.as_str()));
                     if let Some(ssh_host) = installed_ssh_host() {
@@ -359,6 +364,7 @@ pub async fn run() -> Result<()> {
                 .await
                 {
                     Ok(reply) => {
+                        if inventory_due { last_inventory_at = Some(std::time::Instant::now()); }
                         let now_unix = reply
                             .get("server_time_unix")
                             .and_then(|v| v.as_i64())

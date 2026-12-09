@@ -14,6 +14,7 @@ import {
   TableRowsSkeleton,
 } from '../components/UiPrimitives';
 import type { AssetTelemetryResponse } from '../types/api';
+import { ServerDomainInventory } from '../components/ServerDomainInventory';
 import { ServerSshPanel } from '../components/ServerSshPanel';
 import { AgentOnboardingModal } from '../components/AgentOnboardingModal';
 import { AgentExecutionControl } from '../components/AgentExecutionControl';
@@ -98,6 +99,8 @@ export function ServerDetailPage() {
         <AgentExecutionControl key={id} assetId={id} agent={data.agent}
           canChange={hasPermission('remediation.execute')} />
       )}
+
+      {id && <ServerDomainInventory key={id} id={id} canImport={hasPermission('asset.write')} />}
 
       <SectionErrorBoundary sectionName="Host Metrics Summary">
         {telemetryQuery.isLoading ? (

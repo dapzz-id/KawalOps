@@ -1,11 +1,11 @@
 #[derive(Debug)]
-pub(super) struct Directive {
-    pub(super) words: Vec<String>,
-    pub(super) children: Option<Vec<Directive>>,
+pub(crate) struct Directive {
+    pub(crate) words: Vec<String>,
+    pub(crate) children: Option<Vec<Directive>>,
 }
 
 impl Directive {
-    pub(super) fn is(&self, name: &str) -> bool {
+    pub(crate) fn is(&self, name: &str) -> bool {
         self.words.first().is_some_and(|word| word == name)
     }
 
@@ -31,14 +31,14 @@ pub(super) fn certbot_tls_options_only(nodes: &[Directive]) -> bool {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Token {
+pub(crate) enum Token {
     Word(String),
     End,
     Open,
     Close,
 }
 
-pub(super) fn tokenize(input: &str) -> Result<Vec<Token>, ()> {
+pub(crate) fn tokenize(input: &str) -> Result<Vec<Token>, ()> {
     let mut tokens = Vec::new();
     let mut chars = input.chars().peekable();
     let mut word = String::new();
@@ -107,7 +107,7 @@ pub(super) fn tokenize(input: &str) -> Result<Vec<Token>, ()> {
     Ok(tokens)
 }
 
-pub(super) fn parse(
+pub(crate) fn parse(
     tokens: &mut std::vec::IntoIter<Token>,
     depth: usize,
 ) -> Result<Vec<Directive>, ()> {
