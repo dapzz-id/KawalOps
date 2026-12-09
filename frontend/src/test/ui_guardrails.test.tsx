@@ -356,7 +356,35 @@ describe('KawalOps Web SPA UX & Security Guardrails', () => {
         );
       }
       if (url.endsWith('/api/v1/billing/invoices')) {
-        return Promise.resolve(jsonResponse(envelope([])));
+        return Promise.resolve(
+          jsonResponse(
+            envelope([
+              {
+                id: 'inv-sandbox-qr',
+                reference: 'KWL-SANDBOX-QR',
+                belibayar_transaction_id: 'QRDPYVQEM6FUHXABDT',
+                plan_code: 'standar',
+                billing_cycle: 'monthly',
+                channel_code: 'QRIS',
+                subtotal_amount_idr: 300000,
+                admin_fee_amount_idr: 2115,
+                total_payable_amount_idr: 302115,
+                checkout_url: null,
+                payment_instructions: {
+                  payment_method: 'qris',
+                  payment_channel: 'QRIS',
+                  transaction_id: 'QRDPYVQEM6FUHXABDT',
+                  qr_code: 'data:image/svg+xml;base64,PHN2Zy8+',
+                  expired_at: 1796799348,
+                },
+                status: 'pending',
+                expires_at: '2026-12-09T13:55:48Z',
+                paid_at: null,
+                created_at: '2026-12-09T12:55:48Z',
+              },
+            ]),
+          ),
+        );
       }
       if (url.endsWith('/api/v1/billing/checkout/preview') && init?.method === 'POST') {
         const body = JSON.parse(String(init.body));
@@ -508,7 +536,35 @@ describe('KawalOps Web SPA UX & Security Guardrails', () => {
         );
       }
       if (url.endsWith('/api/v1/billing/invoices')) {
-        return Promise.resolve(jsonResponse(envelope([])));
+        return Promise.resolve(
+          jsonResponse(
+            envelope([
+              {
+                id: 'inv-sandbox-qr',
+                reference: 'KWL-SANDBOX-QR',
+                belibayar_transaction_id: 'QRDPYVQEM6FUHXABDT',
+                plan_code: 'standar',
+                billing_cycle: 'monthly',
+                channel_code: 'QRIS',
+                subtotal_amount_idr: 300000,
+                admin_fee_amount_idr: 2115,
+                total_payable_amount_idr: 302115,
+                checkout_url: null,
+                payment_instructions: {
+                  payment_method: 'qris',
+                  payment_channel: 'QRIS',
+                  transaction_id: 'QRDPYVQEM6FUHXABDT',
+                  qr_code: 'data:image/svg+xml;base64,PHN2Zy8+',
+                  expired_at: 1796799348,
+                },
+                status: 'pending',
+                expires_at: '2026-12-09T13:55:48Z',
+                paid_at: null,
+                created_at: '2026-12-09T12:55:48Z',
+              },
+            ]),
+          ),
+        );
       }
       if (url.endsWith('/api/v1/billing/checkout/preview') && init?.method === 'POST') {
         const body = JSON.parse(String(init.body));
@@ -623,6 +679,11 @@ describe('KawalOps Web SPA UX & Security Guardrails', () => {
       channel_code: 'DANA',
       customer_phone: '081234567890',
     });
+
+    // 4. Sandbox QRIS empty SVG stub (`qr_code: data:image/svg+xml;base64,PHN2Zy8+`) explains Sandbox simulation cleanly
+    fireEvent.click(screen.getByRole('button', { name: 'Pay / Details' }));
+    expect(await screen.findByText(/BeliBayar Sandbox mengembalikan gambar QR placeholder/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/QRDPYVQEM6FUHXABDT/).length).toBeGreaterThanOrEqual(1);
   });
 
   it('hides Billing navigation and blocks Billing view for non-Owner/non-Admin roles', async () => {

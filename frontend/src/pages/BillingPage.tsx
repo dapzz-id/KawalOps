@@ -88,6 +88,24 @@ function renderLocalQrisSvg(qrContent: string, reference: string) {
   }
 }
 
+function isSafeImageSrc(raw: string): boolean {
+  return (
+    /^https?:\/\//i.test(raw) ||
+    /^data:image\/(?:png|jpeg|jpg|webp|gif|svg\+xml);base64,[A-Za-z0-9+/=]+$/i.test(raw)
+  );
+}
+
+function isEmptySvgPlaceholderDataUri(raw: string): boolean {
+  const prefix = 'data:image/svg+xml;base64,';
+  if (!raw.toLowerCase().startsWith(prefix)) return false;
+  try {
+    const decoded = atob(raw.slice(prefix.length)).trim();
+    return decoded.length < 40 && !/<(?:path|rect|circle|polygon|polyline|line|image)\b/i.test(decoded);
+  } catch {
+    return false;
+  }
+}
+
 function DirectPaymentInstructionCard({
   invoice,
   isRefreshing,
@@ -106,8 +124,14 @@ function DirectPaymentInstructionCard({
     'virtual_account_number',
     'pay_code',
   ]);
-  const qrContent = readStringInstruction(instructions, ['qr_content', 'qr_string']);
-  const qrUrl = readStringInstruction(instructions, ['qr_url']);
+  const explicitQrContent = readStringInstruction(instructions, ['qr_content', 'qr_string']);
+  const rawQrField = readStringInstruction(instructions, ['qr_url', 'qr_code']);
+  const isStubSvgQr = rawQrField ? isEmptySvgPlaceholderDataUri(rawQrField) : false;
+  const qrUrl =
+    rawQrField && !isStubSvgQr && isSafeImageSrc(rawQrField) ? rawQrField : null;
+  const qrContent =
+    explicitQrContent ??
+    (rawQrField && !isSafeImageSrc(rawQrField) && !isStubSvgQr ? rawQrField : null);
   const paymentUrl =
     invoice.checkout_url ??
     readStringInstruction(instructions, ['payment_url', 'checkout_url', 'payment_link_url', 'url']);
@@ -115,6 +139,9 @@ function DirectPaymentInstructionCard({
     readStringInstruction(instructions, ['payment_method'])?.toLowerCase() ?? '';
   const channelLabel =
     readStringInstruction(instructions, ['payment_channel']) ?? invoice.channel_code;
+  const gatewayTxId =
+    invoice.belibayar_transaction_id ??
+    readStringInstruction(instructions, ['transaction_id', 'trx_id']);
   const expiryLabel = readUnixExpiryInstruction(instructions, invoice.expires_at);
   const isRetail =
     channelLabel.toUpperCase() === 'INDOMARET' || channelLabel.toUpperCase() === 'ALFAMART';
@@ -143,8 +170,14 @@ function DirectPaymentInstructionCard({
             <StatusBadge status={invoice.status} />
           </div>
           <p className="font-mono text-xs text-muted">
-            Reference: <span className="text-ink">{invoice.reference}</span> • Batas bayar:{' '}
-            <span className="text-ink">{expiryLabel}</span>
+            Reference: <span className="text-ink">{invoice.reference}</span>
+            {gatewayTxId ? (
+              <>
+                {' '}
+                • ID Transaksi: <span className="text-ink">{gatewayTxId}</span>
+              </>
+            ) : null}{' '}
+            • Batas bayar: <span className="text-ink">{expiryLabel}</span>
           </p>
         </div>
 
@@ -229,25 +262,33 @@ function DirectPaymentInstructionCard({
                 </div>
               )}
 
-              {(localQrSvg || qrUrl) && (
+              {(localQrSvg || qrUrl || isStubSvgQr) && (
                 <div className="space-y-2">
                   <div className="flex items-center gap-1.5 text-xs font-semibold text-ink">
                     <QrCode className="h-4 w-4 text-signal" />
                     <span>Scan QRIS Pembayaran</span>
                   </div>
-                  <div className="flex flex-col items-start gap-3 sm:flex-row sm:items-center">
-                    {localQrSvg ?? (
-                      <img
-                        src={qrUrl ?? undefined}
-                        alt={`QRIS payment code for ${invoice.reference}`}
-                        className="h-52 w-52 rounded-lg border border-line bg-white p-2 object-contain"
-                      />
-                    )}
-                    <p className="text-xs leading-relaxed text-muted">
-                      Scan kode QRIS ini memakai aplikasi bank atau e-Wallet apa saja. Kuota
-                      langganan aktif otomatis segera setelah webhook BeliBayar diterima.
-                    </p>
-                  </div>
+                  {isStubSvgQr && !localQrSvg ? (
+                    <div className="rounded border border-amber-500/35 bg-amber-500/10 p-3 text-xs leading-relaxed text-amber-200">
+                      BeliBayar Sandbox mengembalikan gambar QR placeholder (<span className="font-mono">qr_code</span> dummy).
+                      Pada mode Live, kode QRIS siap pindai akan tampil di sini — di Sandbox, picu pelunasan dari tombol{' '}
+                      <strong>Simulasi</strong> pada transaksi {gatewayTxId ? <span className="font-mono">{gatewayTxId}</span> : invoice.reference} di Dashboard BeliBayar.
+                    </div>
+                  ) : (
+                    <div className="flex flex-col items-start gap-3 sm:flex-row sm:items-center">
+                      {localQrSvg ?? (
+                        <img
+                          src={qrUrl ?? undefined}
+                          alt={`QRIS payment code for ${invoice.reference}`}
+                          className="h-52 w-52 rounded-lg border border-line bg-white p-2 object-contain"
+                        />
+                      )}
+                      <p className="text-xs leading-relaxed text-muted">
+                        Scan kode QRIS ini memakai aplikasi bank atau e-Wallet apa saja. Kuota
+                        langganan aktif otomatis segera setelah webhook BeliBayar diterima.
+                      </p>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -278,7 +319,7 @@ function DirectPaymentInstructionCard({
                 </div>
               )}
 
-              {!vaNumber && !localQrSvg && !qrUrl && !paymentUrl && !isOvoPush && (
+              {!vaNumber && !localQrSvg && !qrUrl && !isStubSvgQr && !paymentUrl && !isOvoPush && (
                 <p className="text-xs text-muted">
                   Invoice berhasil dibuat. Selesaikan pembayaran sesuai kanal {channelLabel} lalu
                   klik <strong>Refresh Status</strong> untuk memverifikasi aktivasi paket.
@@ -328,6 +369,7 @@ export function BillingPage() {
   const invoicesQuery = useQuery({
     queryKey: ['billing', 'invoices'],
     enabled: canManageBilling,
+    refetchInterval: activeInvoice?.status === 'pending' ? 5_000 : false,
     queryFn: () => apiRequest<BillingInvoice[]>('/api/v1/billing/invoices'),
   });
 
@@ -387,6 +429,9 @@ export function BillingPage() {
       const updated = invoiceList.find((inv) => inv.id === activeInvoice.id);
       if (updated && updated.status !== activeInvoice.status) {
         setActiveInvoice(updated);
+        if (updated.status === 'paid') {
+          void profileQuery.refetch();
+        }
       }
       return;
     }
