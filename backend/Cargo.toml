@@ -60,6 +60,7 @@ webpki-roots = "0.26"
 x509-parser = "0.16"
 flate2 = "1"
 ring = "0.17"
+ssh-key = { version = "0.6.7", default-features = false, features = ["ed25519", "std"] }
 
 [dev-dependencies]
 http-body-util = "0.1"

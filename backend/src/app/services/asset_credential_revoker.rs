@@ -19,6 +19,10 @@ pub async fn revoke_agent_credentials(
     tx: &mut Transaction<'_, Postgres>,
     asset_id: Uuid,
 ) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM managed_ssh_connections WHERE asset_id = $1")
+        .bind(asset_id)
+        .execute(&mut **tx)
+        .await?;
     sqlx::query("UPDATE managed_ssh_devices SET revoked_at = now() WHERE asset_id = $1 AND revoked_at IS NULL")
         .bind(asset_id)
         .execute(&mut **tx)

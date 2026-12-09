@@ -11,10 +11,12 @@ export function AgentOnboardingModal({
   asset,
   onClose,
   update = false,
+  registerManagedDevice = false,
 }: {
   asset: (Pick<AssetRecord, 'id' | 'name'> & Partial<AssetRecord>) | null;
   onClose: () => void;
   update?: boolean;
+  registerManagedDevice?: boolean;
 }) {
   const { pushToast } = useToast();
   const { hasPermission } = useAuth();
@@ -23,14 +25,15 @@ export function AgentOnboardingModal({
   const [copied, setCopied] = useState(false);
   const [domainId, setDomainId] = useState('');
   const [issuing, setIssuing] = useState(false);
-  const [managedSsh, setManagedSsh] = useState(false);
+  const [managedSsh, setManagedSsh] = useState(registerManagedDevice);
+  const [setupIssuer, setSetupIssuer] = useState(false);
   const canPrepareDomain = hasPermission('asset.verify');
   const domainChoices = useQuery({
     queryKey: ['assets', 'agent-nginx-domains'],
     queryFn: async () => (await apiRequest<AssetRecord[]>('/api/v1/assets'))
       .filter((domain) => domain.asset_type === 'domain' && domain.verification_status === 'verified'
         && !domain.identifier.startsWith('http://')),
-    enabled: Boolean(asset) && canPrepareDomain,
+    enabled: Boolean(asset) && canPrepareDomain && !registerManagedDevice,
   });
 
   if (!asset) return null;
@@ -81,7 +84,16 @@ export function AgentOnboardingModal({
           credentials.ssh_passphrase = passphrase;
         }
       }
-      const body = { ...(domainId ? { domain_asset_id: domainId } : {}), ...credentials };
+      const body = { ...(domainId ? { domain_asset_id: domainId } : {}), ...credentials,
+        ...(update && setupIssuer ? { setup_managed_ssh: true } : {}) };
+      if (registerManagedDevice) {
+        await apiRequest(`/api/v1/assets/${assetId}/ssh/devices`, { method: 'POST', body: credentials });
+        form.reset();
+        await queryClient.invalidateQueries({ queryKey: ['asset', assetId, 'ssh-devices'] });
+        pushToast({ variant: 'success', title: 'Perangkat SSH terdaftar', message: 'Siapkan koneksi dan unduh profil untuk aplikasi penghubung.' });
+        onClose();
+        return;
+      }
       const response = await apiRequest<AgentEnrollmentResponse>(`/api/v1/assets/${assetId}/agent/${update ? 'update-command' : 'enrollment-token'}`, {
         method: 'POST',
         body,
@@ -132,7 +144,7 @@ export function AgentOnboardingModal({
           <div className="flex min-w-0 items-center gap-2">
             <Terminal className="h-4 w-4 shrink-0 text-signal" />
             <h3 id="agent-onboarding-title" className="truncate text-sm font-semibold text-ink">
-              {update ? 'Update KawalOps Agent' : 'Enroll KawalOps Agent'} — {asset.name}
+              {registerManagedDevice ? 'Daftarkan perangkat SSH' : update ? 'Update KawalOps Agent' : 'Enroll KawalOps Agent'} — {asset.name}
             </h3>
           </div>
           <button
@@ -146,15 +158,15 @@ export function AgentOnboardingModal({
         </div>
 
         <div className="flex-1 space-y-4 overflow-y-auto p-4 text-xs sm:p-5">
-          <div className="rounded border border-signal/30 bg-signal/5 p-3 text-muted">
+          {!registerManagedDevice && <div className="rounded border border-signal/30 bg-signal/5 p-3 text-muted">
             <p className="font-medium text-ink">{update ? 'Identitas dan mode agent dipertahankan' : 'Agent baru mulai dalam Read Only'}</p>
             <p className="mt-1 leading-relaxed">
               {update ? 'Jalankan perintah di server yang sudah terdaftar.'
                 : 'Installer mengenali fingerprint SSH dari server. Jika siap menerima playbook remediasi, konfirmasikan izin lokal di terminal.'}
             </p>
-          </div>
+          </div>}
 
-          {!enrollment && canPrepareDomain && (
+          {!enrollment && !registerManagedDevice && canPrepareDomain && (
             <div className="rounded border border-line bg-elevated p-3">
               <label className="block font-medium text-ink">Siapkan origin Nginx saat menjalankan perintah
                 <select value={domainId} onChange={(event) => setDomainId(event.target.value)}
@@ -175,13 +187,20 @@ export function AgentOnboardingModal({
 
           {!enrollment ? (
             <form onSubmit={(event) => void issueCommand(event)} className="space-y-4 rounded border border-line bg-elevated p-4">
+              {update && (
+                <label className="flex items-center gap-2">
+                  <input type="checkbox" checked={setupIssuer} disabled={issuing}
+                    onChange={(event) => setSetupIssuer(event.target.checked)} />
+                  Siapkan penerbit SSH terkelola dengan konfirmasi di VPS
+                </label>
+              )}
               {!update && (
                 <div className="grid gap-3 sm:grid-cols-2">
-                  <label className="flex items-center gap-2 sm:col-span-2">
+                  {!registerManagedDevice && <label className="flex items-center gap-2 sm:col-span-2">
                     <input type="checkbox" checked={managedSsh} disabled={issuing}
                       onChange={(event) => setManagedSsh(event.target.checked)} />
                     Siapkan perangkat SSH terkelola (uji coba)
-                  </label>
+                  </label>}
                   <label className="font-medium text-ink">Passphrase SSH baru
                     <input className="mt-1 block w-full rounded border border-line bg-surface px-3 py-2" type="password"
                       name="ssh_passphrase" autoComplete="new-password" minLength={12} maxLength={256} required />
@@ -212,13 +231,13 @@ export function AgentOnboardingModal({
                 className="inline-flex items-center gap-2 rounded-md bg-signal px-3.5 py-2 text-xs font-semibold text-slate-950 hover:opacity-90 disabled:opacity-50"
               >
                 {issuing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                {update ? 'Buat Perintah Update' : 'Generate Enrollment Command'}
+                {registerManagedDevice ? 'Daftarkan perangkat' : update ? 'Buat Perintah Update' : 'Generate Enrollment Command'}
               </button>
             </form>
           ) : (
             <div className="space-y-3">
               {managedSsh && !update && (
-                <p className="text-muted">Key perangkat terdaftar. Perintah ini memasang agent. Penerbitan akses OpenSSH belum tersedia dalam uji coba ini.</p>
+                <p className="text-muted">Key perangkat terdaftar. Jalankan perintah di VPS dan konfirmasi akun OpenSSH non-root untuk mengaktifkan penerbit lokal.</p>
               )}
               <div className="grid grid-cols-1 gap-2 rounded border border-line bg-elevated p-3 text-[11px] sm:grid-cols-2">
                 <div className="min-w-0">

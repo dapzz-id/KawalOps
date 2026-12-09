@@ -22,6 +22,7 @@ ENROLLMENT_TOKEN="${KAWALOPS_ENROLLMENT_TOKEN:-}"
 EXPECTED_AGENT_ID="${KAWALOPS_EXPECTED_AGENT_ID:-}"
 UPDATE=0
 PREPARE_SSH=0
+PREPARE_MANAGED_SSH=0
 NGINX_ORIGIN=""
 NGINX_PORT=443
 PUBKEY_PEM="${KAWALOPS_RELEASE_PUBKEY_PEM:-}"
@@ -48,6 +49,7 @@ while [ "$#" -gt 0 ]; do
     --pubkey-pem) PUBKEY_PEM="$2"; shift 2 ;;
     --update) UPDATE=1; shift ;;
     --prepare-ssh) PREPARE_SSH=1; shift ;;
+    --prepare-managed-ssh) PREPARE_MANAGED_SSH=1; shift ;;
     --nginx-origin) NGINX_ORIGIN="$2"; shift 2 ;;
     --nginx-port) NGINX_PORT="$2"; shift 2 ;;
     --mode=readonly) shift ;;
@@ -363,6 +365,15 @@ offer_local_execution() {
   return 1
 }
 
+setup_managed_ssh() {
+  [ "${PREPARE_MANAGED_SSH}" -eq 1 ] || return 0
+  if "${AGENT_BIN}" --installer-template managed-ssh-install > "${TMP_DIR}/managed-ssh-install.sh" &&
+     source "${TMP_DIR}/managed-ssh-install.sh" && offer_managed_ssh; then
+    return 0
+  fi
+  echo '[INFO] Agent aktif. Izin SSH terkelola belum terpasang.' >&2
+}
+
 if [ "${UPDATE}" -eq 1 ]; then
   chmod 0755 "${TMP_DIR}/kawalops-agent"
   "${TMP_DIR}/kawalops-agent" --check-local-identity "${TENANT_ID}" "${EXPECTED_AGENT_ID}"
@@ -392,6 +403,7 @@ if [ "${UPDATE}" -eq 1 ]; then
      systemctl daemon-reload && systemctl restart kawalops-agent.service &&
      wait_for_remediation_pin; then
     echo "[OK] Agent diperbarui. Identitas mTLS dan mode lokal dipertahankan."
+    setup_managed_ssh
     prepare_origin
     exit 0
   fi
@@ -481,6 +493,7 @@ if wait_for_remediation_pin; then
   origin_result=0
   prepare_origin || origin_result=$?
   if [ "${PREPARE_SSH}" -eq 1 ]; then offer_local_execution; fi
+  setup_managed_ssh
   exit "${origin_result}"
 else
   echo "[ERROR] Enrollment dan fingerprint remediasi belum dikonfirmasi. Periksa: journalctl -u kawalops-agent -n 50" >&2

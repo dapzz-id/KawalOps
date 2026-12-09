@@ -15,6 +15,7 @@ import {
 } from '../components/UiPrimitives';
 import type { AssetTelemetryResponse } from '../types/api';
 import { ServerDomainInventory } from '../components/ServerDomainInventory';
+import { ManagedSshPanel } from '../components/ManagedSshPanel';
 import { ServerSshPanel } from '../components/ServerSshPanel';
 import { AgentOnboardingModal } from '../components/AgentOnboardingModal';
 import { AgentExecutionControl } from '../components/AgentExecutionControl';
@@ -93,7 +94,10 @@ export function ServerDetailPage() {
       )}
 
       {id && data?.agent && !data.agent.revoked_at && hasPermission('agent.enroll') && (
-        <ServerSshPanel key={id} assetId={id} />
+        <>
+          <ManagedSshPanel key={id} assetId={id} />
+          <ServerSshPanel assetId={id} />
+        </>
       )}
       {id && data?.agent && !data.agent.revoked_at && (
         <AgentExecutionControl key={id} assetId={id} agent={data.agent}

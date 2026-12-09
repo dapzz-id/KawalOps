@@ -1,0 +1,21 @@
+# Uji staging SSH terkelola KawalOps
+
+Change 16 memisahkan key akses pengguna dari agent mTLS dan dari penanda tangan pekerjaan remediasi. Gunakan VPS staging Linux dengan OpenSSH yang dikelola `ssh.service`, akun non-root, dan akses pemulihan admin. Change 14 masih diperlukan untuk pengujian uninstall yang lengkap.
+
+## Setup per perangkat
+
+1. Dari dashboard staging, tambah server dan centang **Siapkan perangkat SSH terkelola**. Buat passphrase, unduh `kawalops-ssh-device.json`, lalu pilih berkas yang sama untuk membuktikan bahwa key dapat dibuka. Masukkan MFA dan salin perintah.
+2. Jalankan perintah di VPS staging. Konfirmasi akun dan port OpenSSH lokal yang sudah berfungsi. Installer memasang CA khusus dan socket penerbit setelah memeriksa perubahan pada konfigurasi efektif untuk akun itu dan root. Jika konfigurasi kustom ditolak, tinjau host secara lokal. Pengujian kegagalan harus tetap membiarkan login admin semula berhasil.
+3. Pada komputer Windows, build `cargo build --release --locked --manifest-path ssh-connector/Cargo.toml`. Simpan executable di lokasi yang dapat dibaca akun Windows Anda. Jalankan `ssh-connector/register-windows-protocol.ps1 -Executable <path-to-exe>` sekali untuk mendaftarkan protokol.
+4. Di detail server, pilih perangkat dan klik **Siapkan koneksi SSH**. Setelah status siap, unduh profil sekali. Cocokkan fingerprint host dengan yang diverifikasi admin. Jalankan `kawalops-ssh-connector.exe register kawalops-server.json kawalops-ssh-device.json` pada komputer operator.
+5. Klik **Buka SSH** sebelum sertifikat berakhir. Aplikasi penghubung meminta passphrase perangkat dan membuka OpenSSH lokal. Ulangi dengan fingerprint salah atau sertifikat kedaluwarsa pada fixture untuk memastikan penolakan.
+
+## Agen yang sudah terdaftar
+
+Di detail server pilih **Update Agent & Siapkan Domain**, aktifkan **Siapkan penerbit SSH terkelola**, lalu jalankan perintah baru di VPS staging. Izin lokal tetap diminta dan identitas mTLS serta mode agent dipertahankan. Setelah penerbit muncul di detail server, gunakan **Tambah perangkat** untuk mendaftarkan key baru dengan MFA. Gunakan **Cabut perangkat** dan kode MFA baru jika key hilang atau diganti.
+
+## Pencabutan dan rilis
+
+Konfirmasi revoke memblokir permintaan dan menghapus tiket yang tersimpan di Control Plane. Sertifikat yang sudah diambil berakhir sesuai TTL, maksimum lima menit. Change 14 harus membersihkan drop-in dan artefak bernama KawalOps, serta socket dan CA yang terpasang pada host. Dashboard perlu membedakan hasil yang dikonfirmasi dan cleanup yang belum terkonfirmasi. Jangan menghentikan sesi SSH pelanggan sebagai pengganti pembersihan komponen KawalOps.
+
+Pembaruan produksi menunggu uji installer, OpenSSH dan retirement di staging. Rilis memerlukan migrasi 22 dan 23, backend dan SPA yang cocok, agent bertanda tangan dari prefix R2 yang baru, dan distribusi aplikasi penghubung. Versi rilis serta perintah deployment ditentukan setelah staging lulus.

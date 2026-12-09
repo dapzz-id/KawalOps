@@ -83,6 +83,17 @@ Tabel berikut mencatat riwayat perubahan repositori yang telah diselesaikan dan 
 | 9 Des 2026 21:03 WIB | OpenAI Codex (GPT-6) | `15-server-domain-management` | Inventaris tahap awal untuk konfigurasi standar Nginx/Apache, laporan agent dan impor domain di dashboard. | Agent, backend, migrasi 21, frontend, tes dan handoff. | Tes agent 16, tes frontend 20 dan build lulus. Tes integrasi PostgreSQL serta cross-check Linux lulus. |
 | 9 Des 2026 23:13 WIB | OpenAI Codex (GPT-6) | `16-managed-ssh-access` | Proposal SSH per perangkat, passphrase sebelum perintah enrollment, dan pencabutan saat uninstall. | OpenSpec Change 16 dan handoff. | Empat artefak lengkap dan OpenSpec strict 15/15 lulus. |
 | 9 Des 2026 23:22 WIB | OpenAI Codex (GPT-6) | `16-managed-ssh-access` | Wizard key perangkat terenkripsi, challenge, MFA, enrollment terikat dan revoke registrasi. | Backend, migrasi 22, SPA, tes, artefak OpenSpec. | Backend 66, frontend 21, build SPA dan OpenSpec strict lulus. |
+| 10 Des 2026 05:38 WIB | OpenAI Codex (GPT-6) | `16-managed-ssh-access` | Alur sertifikat pendek, installer issuer, aplikasi penghubung, ganti atau cabut perangkat. | Backend, agent, installer, SPA, crate connector, migrasi 23, runbook. | Backend 66, agent 17, connector 3 dan frontend 21 lulus. Staging Linux masih diperlukan. |
+
+#### Penerbit dan penghubung SSH Change 16 — 10 Des 2026 05:38 WIB
+
+- **Agent & model** OpenAI Codex (GPT-6).
+- **Change** `16-managed-ssh-access`.
+- **Perubahan** Dashboard meminta sertifikat, agent mengantar permintaan bertanda tangan ke socket issuer terisolasi, dan backend memverifikasi sertifikat sebelum menyediakannya. Connector Windows membuka key terenkripsi, membatasi pemakaian tautan pada perangkat lokal, memin host key/CA dan meluncurkan OpenSSH. Enrollment maupun update agent dapat menyiapkan izin lokal, dengan validasi konfigurasi efektif dan rollback. Tambah/cabut perangkat membutuhkan MFA.
+- **Berkas** Migrasi 23, controller dan rute, agent/issuer, installer, panel SPA, `ssh-connector/`, tes, `docs/MANAGED_SSH_STAGING.md`, dan OpenSpec.
+- **Verifikasi** Backend 66 tes dengan PostgreSQL 16, ditambah uji fokus terakhir untuk penerbitan, pemulihan perangkat dan revoke. Agent 17 tes dan check Linux musl x86_64/aarch64, connector 3 tes, frontend 21 tes dan build produksi, Bash dan parser PowerShell, serta OpenSpec strict 15/15 lulus.
+- **Blockers** Login OpenSSH dari browser ke VPS dan rollback SSH belum diuji pada Linux systemd staging. Pencabutan di Control Plane telah diuji. Pelepasan socket, CA dan drop-in dari dashboard masih memerlukan integrasi runtime Change 14. State rollout belum dipasang ke produksi atau R2.
+
 
 #### Implementasi enrollment Change 16 — 9 Des 2026 23:22 WIB
 
@@ -799,7 +810,7 @@ Seluruh spesifikasi Fase 1 (`01` s.d. `06`) dan Fase 2 (`07` s.d. `10`) telah se
 
 ### 4.8 SSH Terkelola dan Pencabutan Akses
 
-**[IMPLEMENTASI ENROLLMENT]** `16-managed-ssh-access` telah disetujui. Registrasi perangkat tersedia sebagai uji coba. Lanjutkan issuer host dan aplikasi penghubung. Cleanup bergantung pada Change 14 dan staging Linux.
+**[IMPLEMENTASI 5/8]** `16-managed-ssh-access` mencakup enrollment, issuer, dashboard dan aplikasi penghubung. Terapkan runbook staging sebelum rilis. Cleanup dan laporan saat offline memerlukan integrasi Change 14.
 
 ## 5. Struktur Direktori Standar Backend Rust (Gaya Laravel)
 
@@ -860,4 +871,4 @@ Berikut adalah daftar pertanyaan teknis yang memerlukan keputusan dari Project O
 
 18. **[REVIEW DESAIN SSH TERKELOLA]** Owner meminta passphrase selalu diminta sebelum mengeluarkan perintah enrolment, dan kredensial SSH pengguna terpisah dari identitas mTLS agent dan pin penanda tangan remediasi. Perlu proposal khusus untuk menyepakati OpenSSH melalui klien lokal dengan private key pengguna yang dienkripsi di perangkat, otorisasi publik terbatas pada host tujuan, konsekuensi revokasi saat host offline, serta inventaris berkas milik KawalOps. Hash Argon2id adalah verifier panel yang tidak bisa dipakai sebagai private key SSH. Akses OS lama serta berkas SSH pelanggan tidak dimiliki installer. Change 14 masih harus diuji untuk membersihkan artefak installer yang tercatat.
 
-19. **[DISETUJUI CHANGE 16]** Owner memilih aplikasi penghubung lokal. Lanjutkan impor berkas key satu kali dan peluncuran OpenSSH. Verifikasi batas lima menit, pin fingerprint, rollback sshd dan pencabutan di staging.
+19. **[STAGING CHANGE 16]** Aplikasi penghubung lokal dan issuer tersedia di cabang pengembangan. Masih diperlukan Linux dengan systemd/OpenSSH dan klien Windows untuk uji URI, login, rollback sshd serta cleanup Change 14 saat host online atau offline.

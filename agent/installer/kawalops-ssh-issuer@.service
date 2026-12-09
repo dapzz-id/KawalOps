@@ -1,0 +1,26 @@
+[Unit]
+Description=KawalOps managed OpenSSH certificate issuer
+
+[Service]
+Type=exec
+User=kawalops-ssh-issuer
+Group=kawalops-ssh-issuer
+ExecStart=/usr/local/bin/kawalops-agent --managed-ssh-issuer
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=10
+MemoryMax=30M
+RestrictAddressFamilies=AF_UNIX
+PrivateNetwork=true
+PrivateDevices=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+NoNewPrivileges=true
+CapabilityBoundingSet=
+LockPersonality=true
+UMask=0077

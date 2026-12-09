@@ -41,6 +41,8 @@ struct AgentInstallOptions {
     ssh_passphrase: Option<String>,
     mfa_code: Option<String>,
     managed_ssh: Option<super::managed_ssh_controller::EnrollmentProof>,
+    #[serde(default)]
+    setup_managed_ssh: bool,
 }
 
 fn installer_options(body: &Bytes) -> Result<AgentInstallOptions, ApiError> {
@@ -71,8 +73,8 @@ async fn installer_domain(session: &mut AuthJwt, domain: Option<Uuid>) -> Result
 }
 
 enum InstallerAction<'a> {
-    Enroll { token: &'a str, prepare_ssh: bool },
-    Update(Uuid),
+    Enroll { token: &'a str, prepare_ssh: bool, managed_ssh: bool },
+    Update { agent: Uuid, managed_ssh: bool },
 }
 
 pub async fn issue_token(
@@ -136,7 +138,7 @@ pub async fn issue_token(
              WHERE asset_id = $1 AND expires_at < now() AND ssh_agent_id IS NULL AND ssh_passphrase_hash IS NOT NULL",
         ).bind(asset).execute(&mut *session.tx).await?;
     }
-    let payload = installer_command(&state, tenant, InstallerAction::Enroll { token: &token, prepare_ssh: hash.is_some() }, domain)?;
+    let payload = installer_command(&state, tenant, InstallerAction::Enroll { token: &token, prepare_ssh: hash.is_some(), managed_ssh: device.is_some() }, domain)?;
     session.tx.commit().await?;
     success(payload)
 }
@@ -164,7 +166,7 @@ pub async fn issue_update(
     .fetch_optional(&mut *session.tx)
     .await?
     .ok_or(ApiError::NOT_FOUND)?;
-    let payload = installer_command(&state, session.claims.active_tenant_id, InstallerAction::Update(agent), domain)?;
+    let payload = installer_command(&state, session.claims.active_tenant_id, InstallerAction::Update { agent, managed_ssh: options.setup_managed_ssh }, domain)?;
     session.tx.commit().await?;
     success(payload)
 }
@@ -238,13 +240,13 @@ fn installer_command(
         .unwrap_or_default();
 
     let (credential, install_args, token, mode) = match action {
-        InstallerAction::Enroll { token, prepare_ssh } => (
+        InstallerAction::Enroll { token, prepare_ssh, managed_ssh } => (
             format!("KAWALOPS_ENROLLMENT_TOKEN='{token}'"),
-            if prepare_ssh { "--mode=readonly --prepare-ssh" } else { "--mode=readonly" },
+            if managed_ssh { "--mode=readonly --prepare-managed-ssh" } else if prepare_ssh { "--mode=readonly --prepare-ssh" } else { "--mode=readonly" },
             Some(token),
             "readonly",
         ),
-        InstallerAction::Update(agent) => (format!("KAWALOPS_EXPECTED_AGENT_ID='{agent}'"), "--update", None, "preserve"),
+        InstallerAction::Update { agent, managed_ssh } => (format!("KAWALOPS_EXPECTED_AGENT_ID='{agent}'"), if managed_ssh { "--update --prepare-managed-ssh" } else { "--update" }, None, "preserve"),
     };
     let domain_args = domain.as_ref().map(|(host, port)| format!(" --nginx-origin '{host}' --nginx-port {port}")).unwrap_or_default();
     let one_line_command = format!(
@@ -424,6 +426,12 @@ pub async fn enroll(
         "UPDATE agent_enrollment_tokens SET ssh_agent_id = $3
          WHERE token_hash = digest($1::text, 'sha256') AND asset_id = $2 AND (ssh_passphrase_hash IS NOT NULL OR managed_ssh_device_id IS NOT NULL)",
     ).bind(&input.token).bind(asset).bind(agent).execute(&mut *tx).await?;
+    sqlx::query(
+        "UPDATE managed_ssh_devices d SET agent_id = $2
+         FROM agent_enrollment_tokens t WHERE t.token_hash = digest($1::text, 'sha256')
+         AND (d.tenant_id,d.asset_id,d.id) = (t.tenant_id,t.asset_id,t.managed_ssh_device_id)
+         AND d.revoked_at IS NULL",
+    ).bind(&input.token).bind(agent).execute(&mut *tx).await?;
     let cert = auth
         .ca
         .sign(&input.csr, input.tenant_id, agent)
@@ -459,7 +467,7 @@ impl AgentAuth {
     }
 }
 
-async fn authenticated(
+pub(super) async fn authenticated(
     state: &AppState,
     headers: &HeaderMap,
     tenant: Uuid,
@@ -583,6 +591,8 @@ pub struct Heartbeat {
     domain_inventory: Option<Vec<super::server_domains_controller::VirtualHost>>,
     #[serde(default)]
     ssh_host: Option<AgentSshHost>,
+    #[serde(default)]
+    managed_ssh_issuer: Option<super::managed_ssh_controller::IssuerProfile>,
 }
 
 pub async fn heartbeat(
@@ -742,9 +752,13 @@ pub async fn heartbeat(
         }
     }
 
+    let managed_ssh_requests = super::managed_ssh_controller::heartbeat(
+        &mut tx, agent, input.managed_ssh_issuer, key_matches,
+    ).await?;
     tx.commit().await?;
     success(json!({
         "accepted": true,
+        "managed_ssh_requests": managed_ssh_requests,
         "remediation_key_ready": key_matches,
         "server_time_unix": chrono::Utc::now().timestamp(),
         "pending_remediations": pending_remediations,

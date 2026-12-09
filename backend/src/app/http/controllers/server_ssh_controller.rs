@@ -101,7 +101,7 @@ pub(crate) async fn complete_enrollment_profile(
     }
     sqlx::query(
         "UPDATE agent_enrollment_tokens SET ssh_operator_id = NULL, ssh_passphrase_hash = NULL, ssh_agent_id = NULL
-         WHERE ssh_agent_id = $1",
+         WHERE ssh_agent_id = $1 AND ssh_passphrase_hash IS NOT NULL",
     ).bind(agent).execute(&mut **tx).await?;
     Ok(())
 }

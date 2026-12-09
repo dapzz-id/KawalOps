@@ -108,6 +108,46 @@ pub fn check_local_identity(tenant: &str, agent: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn print_managed_ssh_identity() -> Result<()> {
+    let identity = load::<Credential>(Path::new("/var/lib/kawalops-agent/identity.json"), 32_768)?
+        .ok_or("Agent identity is unavailable")?;
+    println!("{} {}", identity.tenant_id, identity.agent_id);
+    Ok(())
+}
+
+fn installed_managed_ssh_issuer() -> Option<serde_json::Value> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let socket = fs::symlink_metadata("/run/kawalops-ssh-issuer.sock").ok()?;
+    if !socket.file_type().is_socket() || socket.uid() != 0 || socket.mode() & 0o777 != 0o660 {
+        return None;
+    }
+    let file = fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open("/etc/ssh/kawalops-managed-ssh-profile.json").ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.uid() != 0 || metadata.nlink() != 1
+        || metadata.mode() & 0o777 != 0o644 || metadata.len() > 2048 {
+        return None;
+    }
+    serde_json::from_reader(file.take(2049)).ok()
+}
+
+fn managed_ssh_certificate(request: &kawalops_agent::managed_ssh::CertificateRequest) -> Result<String> {
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+    let mut socket = UnixStream::connect("/run/kawalops-ssh-issuer.sock")?;
+    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+    socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+    serde_json::to_writer(&mut socket, request)?;
+    socket.shutdown(Shutdown::Write)?;
+    let mut result = String::new();
+    socket.take(4097).read_to_string(&mut result)?;
+    if result.len() > 4096 || result.trim().is_empty() {
+        return Err("Invalid response from the local OpenSSH issuer".into());
+    }
+    Ok(result.trim().to_owned())
+}
+
 fn installed_ssh_host() -> Option<serde_json::Value> {
     let path = Path::new("/etc/kawalops-agent/ssh-host.json");
     let bytes = kawalops_agent::safe_fs_reader::SafeFsReader::read_ssh_host_profile(path).ok()?;
@@ -346,6 +386,9 @@ pub async fn run() -> Result<()> {
                     hb_payload["domain_inventory"] = json!(kawalops_agent::domain_inventory::collect());
                 }
                 if let Some(obj) = hb_payload.as_object_mut() {
+                    if let Some(profile) = installed_managed_ssh_issuer() {
+                        obj.insert("managed_ssh_issuer".into(), profile);
+                    }
                     obj.insert("remediation_mode".to_string(), json!(mode.as_str()));
                     if let Some(ssh_host) = installed_ssh_host() {
                         obj.insert("ssh_host".into(), ssh_host);
@@ -365,6 +408,22 @@ pub async fn run() -> Result<()> {
                 {
                     Ok(reply) => {
                         if inventory_due { last_inventory_at = Some(std::time::Instant::now()); }
+                        if let Some(requests) = reply.get("managed_ssh_requests").and_then(|value| value.as_array()) {
+                            for value in requests.iter().take(2) {
+                                let Ok(request) = serde_json::from_value::<kawalops_agent::managed_ssh::CertificateRequest>(value.clone()) else { continue; };
+                                if request.tenant_id != credential.tenant_id || request.agent_id != credential.agent_id {
+                                    continue;
+                                }
+                                if let Ok(certificate) = managed_ssh_certificate(&request) {
+                                    let report_url = origin.join(&format!("{endpoint}/ssh/report"))?;
+                                    if post::<serde_json::Value>(&transport, report_url, &json!({
+                                        "id": request.id, "certificate": certificate,
+                                    })).await.is_err() {
+                                        eprintln!("kawalops-agent: OpenSSH issuance report was not accepted");
+                                    }
+                                }
+                            }
+                        }
                         let now_unix = reply
                             .get("server_time_unix")
                             .and_then(|v| v.as_i64())

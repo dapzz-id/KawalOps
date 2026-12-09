@@ -4397,12 +4397,91 @@ async fn remediation_allowlisted_mfa_rbac_quota_mtls_dispatch_and_rollback_audit
         .bind(device).fetch_one(&mut *other).await.unwrap();
     assert_eq!(count, 0);
     other.rollback().await.unwrap();
+
+    assert!(enrolled["data"]["install"]["one_line_command"].as_str().unwrap().contains("--prepare-managed-ssh"));
+    let csr = CertificateParams::default().serialize_request(&KeyPair::generate().unwrap()).unwrap().pem().unwrap();
+    let (status, managed_enroll) = agent_call(&app, "/agent/v1/enroll", &proxy_secret, None,
+        json!({"tenant_id":tenant,"token":token,"csr":csr})).await;
+    assert_eq!(status, StatusCode::OK, "{managed_enroll}");
+    let managed_id = managed_enroll["data"]["agent_id"].as_str().unwrap();
+    let managed_cert = managed_enroll["data"]["certificate"].as_str().unwrap();
+    let managed_path = format!("/agent/v1/{tenant}/{managed_id}");
+    use ssh_key::{certificate::Builder, public::Ed25519PublicKey, HashAlg, PrivateKey, PublicKey};
+    let cert_ca = PrivateKey::new(ssh_key::private::Ed25519Keypair::from_seed(&[77;32]).into(), "fixture issuer").unwrap();
+    let host_key = PrivateKey::new(ssh_key::private::Ed25519Keypair::from_seed(&[88;32]).into(), "fixture host").unwrap();
+    let hb = json!({
+        "interval_seconds":30,"cpu_usage_pct":12.0,"ram_usage_pct":40.0,"disk_usage_pct":35.0,
+        "disk_read_bps":100,"disk_write_bps":200,"load_avg_1m":0.25,"services_healthy":true,
+        "remediation_key_fingerprint":signer.public_key_fingerprint(),
+        "managed_ssh_issuer":{
+            "username":"ops","port":22,"host_public_key":host_key.public_key().to_openssh().unwrap(),
+            "host_key_fingerprint":host_key.fingerprint(HashAlg::Sha256).to_string(),
+            "ca_fingerprint":cert_ca.fingerprint(HashAlg::Sha256).to_string()
+        }
+    });
+    let heartbeat = format!("{managed_path}/heartbeat");
+    let (status, reported) = agent_call(&app, &heartbeat, &proxy_secret, Some(managed_cert), hb.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{reported}");
+    let ssh_base = format!("/api/v1/assets/{pending_server}/ssh");
+    let (status, devices) = authed(&app, "GET", &format!("{ssh_base}/devices"), Some(&owner_token), None).await;
+    assert_eq!(status, StatusCode::OK, "{devices}");
+    assert_eq!(devices["data"]["devices"][0]["id"], device.to_string());
+    let connect = format!("{ssh_base}/connections");
+    let (status, started) = authed(&app, "POST", &connect, Some(&owner_token), Some(json!({"device_id":device}))).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let connection_id = started["data"]["id"].as_str().unwrap();
+    let connection = format!("{connect}/{connection_id}");
+    let (_, waiting) = authed(&app, "GET", &connection, Some(&owner_token), None).await;
+    assert_eq!(waiting["data"]["state"], "pending");
+    let (status, received) = agent_call(&app, &heartbeat, &proxy_secret, Some(managed_cert), hb).await;
+    assert_eq!(status, StatusCode::OK, "{received}");
+    let request = &received["data"]["managed_ssh_requests"][0];
+    assert_eq!(request["id"], connection_id);
+    let subject = PublicKey::new(Ed25519PublicKey(key.public_key().as_ref().try_into().unwrap()).into(), "");
+    let now = Utc::now().timestamp() as u64;
+    let mut builder = Builder::new(vec![17;32], &subject, now, request["expires_at"].as_u64().unwrap()).unwrap();
+    builder.key_id(format!("kawalops:{connection_id}")).unwrap().valid_principal("ops").unwrap()
+        .extension("permit-pty", "").unwrap();
+    let cert = builder.sign(&cert_ca).unwrap().to_openssh().unwrap();
+    let (status, report) = agent_call(&app, &format!("{managed_path}/ssh/report"), &proxy_secret,
+        Some(managed_cert), json!({"id":connection_id,"certificate":cert})).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let (status, ready) = authed(&app, "GET", &connection, Some(&owner_token), None).await;
+    assert_eq!(status, StatusCode::OK, "{ready}");
+    assert_eq!(ready["data"]["state"], "ready");
+    assert_eq!(ready["data"]["profile"]["host"], "managed.example.test");
+    assert_eq!(ready["data"]["ticket"]["certificate"], cert);
+    let (status, recovery) = authed(&app, "POST", &format!("{base}/ssh-device-challenge"), Some(&owner_token), None).await;
+    assert_eq!(status, StatusCode::OK, "{recovery}");
+    let replacement = Uuid::new_v4();
+    let replacement_key = Ed25519KeyPair::from_seed_unchecked(&[91; 32]).unwrap();
+    let message = format!("{}{replacement}", recovery["data"]["message"].as_str().unwrap());
+    let fresh = fresh_code(&pool, tenant, claims.sub, &totp_secret).await;
+    let (status, registered) = authed(&app, "POST", &format!("{ssh_base}/devices"), Some(&owner_token),
+        Some(json!({"mfa_code":fresh,"managed_ssh":{
+            "challenge_id":recovery["data"]["id"],"device_id":replacement,
+            "public_key":URL_SAFE_NO_PAD.encode(replacement_key.public_key().as_ref()),
+            "signature":URL_SAFE_NO_PAD.encode(replacement_key.sign(message.as_bytes()).as_ref())
+        }}))).await;
+    assert_eq!(status, StatusCode::OK, "{registered}");
+    let fresh = fresh_code(&pool, tenant, claims.sub, &totp_secret).await;
+    let (status, removed) = authed(&app, "POST", &format!("{ssh_base}/devices/{device}/revoke"), Some(&owner_token),
+        Some(json!({"mfa_code":fresh}))).await;
+    assert_eq!(status, StatusCode::OK, "{removed}");
+    let (status, _) = authed(&app, "GET", &connection, Some(&owner_token), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = authed(&app, "POST", &connect, Some(&owner_token), Some(json!({"device_id":device}))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
     let (status, revoked) = authed(&app, "POST", &format!("{base}/revoke"), Some(&owner_token), None).await;
     assert_eq!(status, StatusCode::OK, "{revoked}");
     let mut tx = begin_tenant_rls_transaction(&pool, tenant).await.unwrap();
     let revoked: bool = sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM managed_ssh_devices WHERE id = $1")
         .bind(device).fetch_one(&mut *tx).await.unwrap();
     assert!(revoked);
+    let (status, _) = authed(&app, "GET", &connection, Some(&owner_token), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
     tx.rollback().await.unwrap();
 
 

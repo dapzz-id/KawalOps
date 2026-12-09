@@ -1,0 +1,14 @@
+[Unit]
+Description=KawalOps managed OpenSSH issuer socket
+
+[Socket]
+ListenStream=/run/kawalops-ssh-issuer.sock
+SocketUser=root
+SocketGroup=kawalops-agent
+SocketMode=0660
+RemoveOnStop=yes
+Accept=yes
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target

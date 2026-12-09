@@ -15,6 +15,18 @@ async fn main() -> std::process::ExitCode {
                 print!("{}", include_str!("../installer/kawalops-nginx-remediation.rules"));
                 Ok(())
             }
+            "managed-ssh-install" => {
+                print!("{}", include_str!("../installer/kawalops-managed-ssh-install.sh"));
+                Ok(())
+            }
+            "managed-ssh-socket" => {
+                print!("{}", include_str!("../installer/kawalops-ssh-issuer.socket"));
+                Ok(())
+            }
+            "managed-ssh-service" => {
+                print!("{}", include_str!("../installer/kawalops-ssh-issuer@.service"));
+                Ok(())
+            }
             _ => Err("Unknown installer template".into()),
         },
         [action, tenant, agent] if action == "--check-local-identity" => {
@@ -27,6 +39,8 @@ async fn main() -> std::process::ExitCode {
             .map_err(Into::into),
             Err(error) => Err(error.into()),
         },
+        [action] if action == "--managed-ssh-identity" => transport::print_managed_ssh_identity(),
+        [action] if action == "--managed-ssh-issuer" => kawalops_agent::managed_ssh::serve_local_request(),
         _ => transport::run().await,
     };
     if let Err(error) = result {

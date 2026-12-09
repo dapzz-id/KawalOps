@@ -7,8 +7,8 @@
 
 ## 2. Akses OpenSSH
 
-- [ ] 2.1 Tambahkan konfigurasi issuer per host dan akun terotorisasi melalui installer bertanda tangan, dengan validasi dan rollback konfigurasi sshd.
-- [ ] 2.2 Tambahkan API dan jalur lokal untuk sertifikat pendek, pin fingerprint host, rotasi key, kehilangan perangkat, dan penolakan akses silang tenant/perangkat/server.
+- [x] 2.1 Tambahkan konfigurasi issuer per host dan akun terotorisasi melalui installer bertanda tangan, dengan validasi dan rollback konfigurasi sshd.
+- [x] 2.2 Tambahkan API dan jalur lokal untuk sertifikat pendek, pin fingerprint host, rotasi key, kehilangan perangkat, dan penolakan akses silang tenant/perangkat/server.
 
 ## 3. Retirement
 
@@ -17,5 +17,5 @@
 
 ## 4. Verifikasi dan Rilis
 
-- [ ] 4.1 Jalankan tes PostgreSQL untuk RLS, MFA, replay dan pencabutan, cargo check/test, tes frontend, build, dan OpenSpec strict.
+- [x] 4.1 Jalankan tes PostgreSQL untuk RLS, MFA, replay dan pencabutan, cargo check/test, tes frontend, build, dan OpenSpec strict.
 - [ ] 4.2 Uji Add Server, login dan uninstall pada staging Linux dengan OpenSSH. Dokumentasikan klien lokal yang didukung, update VPS, rollback dan hasil di docs/AI_HANDOFF.md.
