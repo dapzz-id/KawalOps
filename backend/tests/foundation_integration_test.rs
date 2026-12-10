@@ -5310,3 +5310,93 @@ async fn browser_ssh_relay_claim_is_single_use_and_revokes_an_open_transport() {
     server.abort();
     std::fs::remove_file(addr).unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires migrated PostgreSQL and KAWALOPS_TEST_DATABASE_URL"]
+async fn queued_scan_stops_when_the_source_of_agent_ownership_is_archived_or_revoked() {
+    use kawalops_backend::app::{
+        http::middleware::tenant_rls::begin_tenant_rls_transaction,
+        jobs::scanner_worker::ScannerWorker,
+        models::job::JobQueueKind,
+        services::ssrf_guard_service::{HttpProbeResponse, MockDnsResolver, MockHttpScannerFetcher},
+    };
+    use kawalops_backend::bootstrap::database::connect_lazy_pool;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let mut config = sample_test_config();
+    config.database.url = std::env::var("KAWALOPS_TEST_DATABASE_URL").unwrap();
+    let pool = connect_lazy_pool(&config.database).unwrap();
+    let dns = MockDnsResolver::new();
+    let http = MockHttpScannerFetcher::new();
+    let host = "queue-proof.example.test";
+    dns.set_ips(host, vec!["93.184.216.34".parse().unwrap()]);
+    let state = AppState::new(config, Some(pool.clone())).unwrap()
+        .with_dns_resolver(Arc::new(dns))
+        .with_scanner_http_fetcher(Arc::new(http.clone()));
+    let deps = state.scanner_worker_deps(pool.clone(), "agent-proof-queue-test");
+
+    let tenant = Uuid::new_v4();
+    let mut tx = begin_tenant_rls_transaction(&pool, tenant).await.unwrap();
+    sqlx::query("INSERT INTO tenants (tenant_id,name,slug) VALUES ($1,'Proof queue',$1::uuid::text)")
+        .bind(tenant).execute(&mut *tx).await.unwrap();
+    let operator: Uuid = sqlx::query_scalar("INSERT INTO users (email,password_hash,tenant_locators)
+        VALUES ($1,'fixture',ARRAY[$2]) RETURNING id")
+        .bind(format!("proof-queue-{tenant}@example.test")).bind(tenant).fetch_one(&mut *tx).await.unwrap();
+    let server: Uuid = sqlx::query_scalar("INSERT INTO assets (tenant_id,name,identifier,asset_type,environment,status)
+        VALUES ($1,'Host','queue-agent','server','QA','active') RETURNING id")
+        .bind(tenant).fetch_one(&mut *tx).await.unwrap();
+    let proof = Uuid::new_v4();
+    let domain: Uuid = sqlx::query_scalar("INSERT INTO assets
+        (tenant_id,name,identifier,asset_type,environment,verification_status,domain_agent_proof_id)
+        VALUES ($1,'Domain',$2,'domain','QA','verified',$3) RETURNING id")
+        .bind(tenant).bind(host).bind(proof).fetch_one(&mut *tx).await.unwrap();
+    let fingerprint = "a".repeat(64);
+    let proof_token = "b".repeat(64);
+    let proof_url = format!("https://{host}/.well-known/kawalops-agent-proof/{}", proof.simple());
+    http.set_response("GET", &proof_url, HttpProbeResponse {
+        status_code: 200, final_url: proof_url.clone(), headers: vec![], body: proof_token.clone(),
+    });
+    let agent: Uuid = sqlx::query_scalar("INSERT INTO server_agents
+        (tenant_id,asset_id,domain_proof_ready,domain_inventory,domain_inventory_at,last_heartbeat_at)
+        VALUES ($1,$2,true,$3,now(),now()) RETURNING id")
+        .bind(tenant).bind(server).bind(json!([{"hostname":host,"port":443,"tls":true,"fingerprint":fingerprint}]))
+        .fetch_one(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO server_domain_proofs
+        (tenant_id,id,asset_id,agent_id,operator_id,dns_host,inventory_fingerprint,config_token,upload_deadline,valid_until,nonce,signature,published_at,verified_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,now()+interval '5 minutes',now()+interval '1 day',repeat('c',32),repeat('d',128),now(),now())")
+        .bind(tenant).bind(proof).bind(domain).bind(agent).bind(operator).bind(host).bind(fingerprint)
+        .bind(proof_token).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+
+    for archive in [true, false] {
+        let mut tx = begin_tenant_rls_transaction(&pool, tenant).await.unwrap();
+        let current: bool = sqlx::query_scalar("SELECT app_current_server_domain_proof($1,$2)")
+            .bind(domain).bind(proof).fetch_one(&mut *tx).await.unwrap();
+        assert!(current);
+        let run: Uuid = sqlx::query_scalar("INSERT INTO external_scan_runs (tenant_id,asset_id) VALUES ($1,$2) RETURNING id")
+            .bind(tenant).bind(domain).fetch_one(&mut *tx).await.unwrap();
+        let job = JobQueueWorker::enqueue_with_priority_in_tx(
+            &mut tx, JobQueueKind::Scanner, "external_scan", Some(tenant),
+            json!({"scan_run_id":run, "asset_id":domain}), 10, 1,
+        ).await.unwrap();
+        if archive {
+            sqlx::query("UPDATE assets SET archived_at=now() WHERE id=$1")
+                .bind(server).execute(&mut *tx).await.unwrap();
+        } else {
+            sqlx::query("UPDATE server_agents SET revoked_at=now() WHERE id=$1")
+                .bind(agent).execute(&mut *tx).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+        assert_eq!(ScannerWorker::execute_job_by_id(&deps, tenant, job).await.unwrap(), Some(job));
+        let mut tx = begin_tenant_rls_transaction(&pool, tenant).await.unwrap();
+        let result: (String, String) = sqlx::query_as("SELECT status,last_error FROM external_scan_runs WHERE id=$1")
+            .bind(run).fetch_one(&mut *tx).await.unwrap();
+        assert_eq!(result, ("failed".into(), "target_ownership_not_verified".into()));
+        if archive {
+            sqlx::query("UPDATE assets SET archived_at=NULL WHERE id=$1").bind(server)
+                .execute(&mut *tx).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+    }
+}

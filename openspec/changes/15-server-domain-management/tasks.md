@@ -18,6 +18,6 @@
 
 ## 4. Verifikasi dan Rilis
 
-- [ ] 4.1 Uji isolasi tenant dan guardrail melalui PostgreSQL, termasuk pekerjaan tertunda setelah arsip/pencabutan, serta jalankan cargo check, cargo test, tes frontend, build frontend dan OpenSpec strict.
+- [x] 4.1 Uji isolasi tenant dan guardrail melalui PostgreSQL, termasuk pekerjaan tertunda setelah arsip/pencabutan, serta jalankan cargo check, cargo test, tes frontend, build frontend dan OpenSpec strict.
 - [ ] 4.2 Uji staging Linux dengan Nginx dan Apache, termasuk virtual host aktif, reload/rollback, pemetaan CDN, DNS berubah, dan kompatibilitas agent versi sebelumnya.
 - [ ] 4.3 Tulis runbook dengan tag rilis, nomor migrasi, urutan pembaruan Control Plane/agent, verifikasi kesehatan, dan rollback. Perbarui docs/AI_HANDOFF.md sesuai hasil.
