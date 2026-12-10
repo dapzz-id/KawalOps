@@ -41,6 +41,15 @@ import type {
   VerificationMethod,
 } from '../types/api';
 
+function httpsOrigin(identifier: string): string | null {
+  try {
+    const url = new URL(identifier.includes('://') ? identifier : `https://${identifier}`);
+    return url.protocol === 'https:' && !url.port ? url.origin : null;
+  } catch {
+    return null;
+  }
+}
+
 export function ExternalScansPage() {
   const { hasPermission } = useAuth();
   const { pushToast } = useToast();
@@ -276,7 +285,12 @@ export function ExternalScansPage() {
 
   const canVerify = hasPermission('asset.verify');
   const canWrite = hasPermission('asset.write');
-  const isVerified = effectiveAsset?.verification_status === 'verified';
+  const endpointOrigin = effectiveAsset?.asset_type === 'api_endpoint' && httpsOrigin(effectiveAsset.identifier);
+  const isVerifiedThroughAgent = Boolean(endpointOrigin && externalAssets.some((asset) =>
+    asset.asset_type === 'domain' && asset.verification_status === 'verified' && asset.verified_via_agent &&
+    httpsOrigin(asset.identifier) === endpointOrigin,
+  ));
+  const isVerified = effectiveAsset?.verification_status === 'verified' || isVerifiedThroughAgent;
   const scans = scansQuery.data ?? [];
 
   return (
@@ -304,7 +318,7 @@ export function ExternalScansPage() {
               1. Target Ownership Verification
             </h2>
             {effectiveAsset && (
-              <StatusBadge status={effectiveAsset.verification_status ?? 'pending_verification'} />
+              <StatusBadge status={isVerified ? 'verified' : 'pending_verification'} />
             )}
           </div>
 

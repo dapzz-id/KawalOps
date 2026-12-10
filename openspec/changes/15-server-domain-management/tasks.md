@@ -2,8 +2,8 @@
 
 ## 1. Inventaris dan Model Data
 
-- [ ] 1.1 Tambahkan migrasi metadata inventaris dan bukti per tenant dengan RLS, normalisasi nama, batas retensi, serta indeks seperlunya.
-- [ ] 1.2 Tambahkan kolektor Nginx/Apache dengan batas ukuran, waktu, sumber konfigurasi, dan laporan mTLS berdelta. Uji alias eksplisit, konfigurasi Certbot, multi-daemon dan input ambigu.
+- [x] 1.1 Tambahkan migrasi metadata inventaris dan bukti per tenant dengan RLS, normalisasi nama, batas retensi, serta indeks seperlunya.
+- [x] 1.2 Tambahkan kolektor Nginx/Apache dengan batas ukuran, waktu, sumber konfigurasi, dan laporan mTLS berdelta. Uji alias eksplisit, konfigurasi Certbot, multi-daemon dan input ambigu.
 - [x] 1.3 Tambahkan listing dan impor pada controller aset dengan RBAC, kuota, idempotensi, deduplikasi, dan kompatibilitas agent lama.
 
 ## 2. Pengelolaan Virtual Host
@@ -13,7 +13,7 @@
 
 ## 3. Kepemilikan dan Dashboard
 
-- [ ] 3.1 Integrasikan pembuktian HTTPS melalui agent, expiry, dan invalidasi dengan gerbang pembuatan serta eksekusi pekerjaan Web & API. Pertahankan DNS TXT, HTTP probe dan proteksi SSRF yang ada.
+- [x] 3.1 Integrasikan pembuktian HTTPS melalui agent, expiry, dan invalidasi dengan gerbang pembuatan serta eksekusi pekerjaan Web & API. Pertahankan DNS TXT, HTTP probe dan proteksi SSRF yang ada.
 - [ ] 3.2 Tambahkan tab Domain, impor dan verifikasi kelompok, panel tambah/edit dengan konfirmasi otoritatif, serta status CDN, agent lama, atau Read Only.
 
 ## 4. Verifikasi dan Rilis

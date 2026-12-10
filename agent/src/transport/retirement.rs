@@ -252,6 +252,7 @@ fn clean() -> Cleanup {
             "/etc/systemd/system/kawalops-agent.service.d/60-kawalops-local-execution.conf",
             "[Service]\nExecStart=\nExecStart=/usr/local/bin/kawalops-agent --mode=remediate-allowlisted\nReadWritePaths=/etc/nginx/kawalops-managed\n",
         );
+        cleanup.grants &= remove_expected(super::domain_proof::DROPIN, super::domain_proof::DROPIN_CONTENT);
         cleanup.service &= remove_dir(dropins);
     } else {
         cleanup.service &= missing(dropins);
@@ -265,7 +266,7 @@ fn clean() -> Cleanup {
         include_str!("../../installer/kawalops-nginx-remediation.rules"),
     );
     // Keep active Nginx includes and header protection in place for local review.
-    cleanup.web_artifacts = missing("/etc/nginx/kawalops-managed");
+    cleanup.web_artifacts &= missing("/etc/nginx/kawalops-managed");
     for name in [
         "agent.env",
         "remediation-public.env",
@@ -277,6 +278,10 @@ fn clean() -> Cleanup {
     }
     cleanup.credentials &= remove_dir(CONFIG);
     if let Ok(directory) = fs::symlink_metadata(STATE) {
+        let proof_root = super::domain_proof::ROOT;
+        cleanup.web_artifacts &= missing(proof_root) || fs::symlink_metadata(proof_root).is_ok_and(|m|
+            m.is_dir() && m.uid() == directory.uid() && m.uid() != 0 && fs::remove_dir_all(proof_root).is_ok());
+
         for name in [
             "identity.json",
             "rotation.json",

@@ -79,14 +79,14 @@ pub async fn list(mut session: AuthJwt, Query(input): Query<AssetFilter>) -> Api
     {
         return Err(ApiError::invalid("Invalid asset environment"));
     }
-    let assets = sqlx::query_scalar("SELECT to_jsonb(a) FROM assets a WHERE ($1::text IS NULL OR environment = $1) ORDER BY created_at DESC, id DESC LIMIT 200")
+    let assets = sqlx::query_scalar("SELECT (to_jsonb(a) - 'domain_agent_proof_id') || CASE WHEN a.domain_agent_proof_id IS NOT NULL AND NOT app_current_server_domain_proof(a.id,a.domain_agent_proof_id) THEN jsonb_build_object('verification_status','pending_verification') WHEN a.domain_agent_proof_id IS NOT NULL THEN jsonb_build_object('verified_via_agent',true) ELSE '{}'::jsonb END FROM assets a WHERE ($1::text IS NULL OR environment = $1) ORDER BY created_at DESC, id DESC LIMIT 200")
         .bind(input.environment).fetch_all(&mut *session.tx).await?;
     success(assets)
 }
 
 pub async fn detail(mut session: AuthJwt, Path(id): Path<Uuid>) -> ApiResult<Value> {
     session.require("asset.read")?;
-    let asset = sqlx::query_scalar("SELECT to_jsonb(a) FROM assets a WHERE id = $1")
+    let asset = sqlx::query_scalar("SELECT (to_jsonb(a) - 'domain_agent_proof_id') || CASE WHEN a.domain_agent_proof_id IS NOT NULL AND NOT app_current_server_domain_proof(a.id,a.domain_agent_proof_id) THEN jsonb_build_object('verification_status','pending_verification') WHEN a.domain_agent_proof_id IS NOT NULL THEN jsonb_build_object('verified_via_agent',true) ELSE '{}'::jsonb END FROM assets a WHERE id = $1")
         .bind(id)
         .fetch_optional(&mut *session.tx)
         .await?
@@ -161,8 +161,9 @@ pub async fn update(
         recompute_for_environment(&mut session.tx, id, environment).await?;
     }
     let asset = sqlx::query_scalar(
-        "UPDATE assets a SET name = $2, identifier = $3, environment = $4, labels = $5, updated_at = now()
-         WHERE id = $1 RETURNING to_jsonb(a)",
+        "UPDATE assets a SET name = $2, identifier = $3, environment = $4, labels = $5, updated_at = now(),
+            domain_agent_proof_id = CASE WHEN identifier IS DISTINCT FROM $3 THEN NULL ELSE domain_agent_proof_id END
+         WHERE id = $1 RETURNING to_jsonb(a) - 'domain_agent_proof_id'",
     ).bind(id).bind(input.name.trim()).bind(input.identifier.trim()).bind(input.environment).bind(input.labels)
         .fetch_optional(&mut *session.tx).await?.ok_or(ApiError::NOT_FOUND)?;
     audit(

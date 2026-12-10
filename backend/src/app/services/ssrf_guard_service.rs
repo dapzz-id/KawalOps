@@ -441,6 +441,20 @@ pub struct HttpProbeRequest {
 /// Trait abstracting HTTP requests for scanning & HTTP file verification so tests can
 /// validate redirect/header/DAST scanners without external internet access.
 pub trait HttpScannerFetcher: Send + Sync {
+    fn verify_agent_proof<'a>(
+        &'a self, url: &'a str, dns: &'a dyn DnsResolver,
+    ) -> BoxFuture<'a, Result<(u16, Vec<u8>), SsrfViolation>> {
+        Box::pin(async move {
+            let result = self.execute(HttpProbeRequest {
+                method: "GET".into(), url: url.into(), headers: Vec::new(), body: None,
+            }, dns).await?;
+            if result.final_url != url || result.body.len() > 64 {
+                return Err(SsrfViolation::InvalidTarget("Invalid domain proof response".into()));
+            }
+            Ok((result.status_code, result.body.into_bytes()))
+        })
+    }
+
     fn execute<'a>(
         &'a self,
         req: HttpProbeRequest,
@@ -459,6 +473,33 @@ impl SsrfProtectedHttpFetcher {
 }
 
 impl HttpScannerFetcher for SsrfProtectedHttpFetcher {
+    fn verify_agent_proof<'a>(
+        &'a self, url: &'a str, dns: &'a dyn DnsResolver,
+    ) -> BoxFuture<'a, Result<(u16, Vec<u8>), SsrfViolation>> {
+        Box::pin(async move {
+            let (parsed, address) = SsrfGuardService::validate_url_and_pin(dns, url).await?;
+            let Some(host) = parsed.host_str().filter(|_| parsed.scheme() == "https" && address.port() == 443) else {
+                return Err(SsrfViolation::InvalidTarget("Domain proof requires HTTPS:443".into()));
+            };
+            let transport_error = |err: reqwest::Error| SsrfViolation::TransportError(err.to_string());
+            let client = reqwest::Client::builder().no_proxy().redirect(Policy::none())
+                .timeout(Duration::from_secs(4)).resolve(host, address).build().map_err(transport_error)?;
+            let mut response = client.get(parsed).header("Cache-Control", "no-cache")
+                .send().await.map_err(transport_error)?;
+            let status = response.status().as_u16();
+            let mut body = Vec::with_capacity(64);
+            if status == 200 {
+                while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
+                    if chunk.len() > 64 - body.len() {
+                        return Err(SsrfViolation::InvalidTarget("Invalid domain proof length".into()));
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+            }
+            Ok((status, body))
+        })
+    }
+
     fn execute<'a>(
         &'a self,
         req: HttpProbeRequest,

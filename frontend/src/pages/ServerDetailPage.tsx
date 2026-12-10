@@ -107,7 +107,7 @@ export function ServerDetailPage() {
         <ServerRetirementStatus id={id} onEmergency={canRetire ? () => setRevokeOpen(true) : undefined} />
       )}
 
-      {id && <ServerDomainInventory key={id} id={id} canImport={!data?.archived_at && hasPermission('asset.write')} />}
+      {id && <ServerDomainInventory key={id} id={id} canImport={!data?.archived_at && hasPermission('asset.write')} canVerify={hasPermission('asset.verify')} />}
 
       <SectionErrorBoundary sectionName="Host Metrics Summary">
         {telemetryQuery.isLoading ? (

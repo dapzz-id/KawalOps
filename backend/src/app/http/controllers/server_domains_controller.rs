@@ -36,9 +36,21 @@ pub(super) async fn record(
     tx: &mut Transaction<'_, Postgres>,
     agent: Uuid,
     inventory: Option<&[VirtualHost]>,
-) -> Result<(), ApiError> {
+    digest: Option<&str>,
+) -> Result<Option<String>, ApiError> {
+    if digest.is_some_and(|digest| digest.len() != 64 ||
+        !digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))) {
+        return Err(ApiError::invalid("Invalid domain inventory digest"));
+    }
     let Some(inventory) = inventory else {
-        return Ok(());
+        if let Some(digest) = digest {
+            return Ok(sqlx::query_scalar(
+                "UPDATE server_agents SET domain_inventory_at=now()
+                 WHERE id=$1 AND domain_inventory_digest=$2 AND domain_inventory_at IS NOT NULL
+                 RETURNING domain_inventory_digest",
+            ).bind(agent).bind(digest).fetch_optional(&mut **tx).await?);
+        }
+        return Ok(None);
     };
     if inventory.len() > 128
         || inventory.iter().any(|entry| {
@@ -64,13 +76,14 @@ pub(super) async fn record(
         return Err(ApiError::invalid("Duplicate domain inventory entry"));
     }
     sqlx::query(
-        "UPDATE server_agents SET domain_inventory = $2, domain_inventory_at = now() WHERE id = $1",
+        "UPDATE server_agents SET domain_inventory = $2, domain_inventory_digest=$3, domain_inventory_at = now() WHERE id = $1",
     )
     .bind(agent)
     .bind(json!(inventory))
+    .bind(digest)
     .execute(&mut **tx)
     .await?;
-    Ok(())
+    Ok(digest.map(str::to_owned))
 }
 
 pub async fn list(mut session: AuthJwt, Path(id): Path<Uuid>) -> ApiResult<Value> {
@@ -79,6 +92,20 @@ pub async fn list(mut session: AuthJwt, Path(id): Path<Uuid>) -> ApiResult<Value
         "SELECT jsonb_build_object(
             'hosts', COALESCE(s.domain_inventory, '[]'::jsonb),
             'observed_at', s.domain_inventory_at,
+            'proof_ready', COALESCE(s.domain_proof_ready AND NOT s.retirement_only
+               AND s.last_heartbeat_at > now() - interval '3 minutes', false),
+            'proofs', COALESCE((
+                SELECT jsonb_object_agg(latest.dns_host, latest.status)
+                FROM (
+                    SELECT DISTINCT ON (p.dns_host) p.dns_host,
+                        CASE WHEN app_current_server_domain_proof(p.asset_id,p.id) THEN 'verified'
+                             WHEN p.verified_at IS NULL AND p.upload_deadline > now() THEN 'pending'
+                             WHEN p.verified_at IS NULL THEN 'https_unconfirmed'
+                             ELSE 'expired' END AS status
+                    FROM server_domain_proofs p WHERE p.agent_id=s.id
+                    ORDER BY p.dns_host, p.upload_deadline DESC LIMIT 128
+                ) latest
+            ), '{}'::jsonb),
             'state', CASE
                 WHEN s.id IS NULL OR s.revoked_at IS NOT NULL OR a.status = 'revoked' THEN 'disconnected'
                 WHEN s.domain_inventory_at IS NULL THEN 'unavailable'
@@ -144,7 +171,7 @@ pub async fn import(
     let mut created = 0;
     for host in &hostnames {
         let existing: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM assets WHERE asset_type = 'domain' AND lower(rtrim(identifier, '.')) = $1)",
+            "SELECT EXISTS (SELECT 1 FROM assets WHERE asset_type = 'domain' AND status IS DISTINCT FROM 'revoked' AND lower(rtrim(identifier, '.')) IN ($1, 'https://' || $1, 'https://' || $1 || '/'))",
         ).bind(host).fetch_one(&mut *session.tx).await?;
         if existing {
             continue;

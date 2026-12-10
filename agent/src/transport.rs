@@ -17,11 +17,12 @@ use kawalops_agent::{
 };
 use reqwest::{tls::Version, Client, Identity, StatusCode, Url};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
+mod domain_proof;
 pub(crate) mod retirement;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -335,6 +336,8 @@ pub async fn run() -> Result<()> {
     let mut host_ops = SystemHostOps;
     let mut last_cis_report: Option<CisAuditReport> = None;
     let mut last_audit_at: Option<std::time::Instant> = None;
+    let mut published_domain_proofs = Vec::new();
+    let mut known_inventory_digest: Option<String> = None;
     let mut last_inventory_at: Option<std::time::Instant> = None;
 
     loop {
@@ -344,13 +347,21 @@ pub async fn run() -> Result<()> {
                 let mut hb_payload = serde_json::to_value(&metrics)?;
                 let inventory_due = last_inventory_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(180));
                 if inventory_due {
-                    hb_payload["domain_inventory"] = json!(kawalops_agent::domain_inventory::collect());
+                    domain_proof::prune();
+                    let inventory = json!(kawalops_agent::domain_inventory::collect());
+                    let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&inventory)?));
+                    if known_inventory_digest.as_deref() != Some(digest.as_str()) {
+                        hb_payload["domain_inventory"] = inventory;
+                    }
+                    hb_payload["domain_inventory_digest"] = json!(digest);
                 }
                 if let Some(obj) = hb_payload.as_object_mut() {
                     if let Some(profile) = installed_managed_ssh_issuer() {
                         obj.insert("managed_ssh_issuer".into(), profile);
                     }
                     obj.insert("remediation_mode".to_string(), json!(mode.as_str()));
+                    obj.insert("domain_proof_ready".into(), json!(domain_proof::ready()));
+                    obj.insert("published_domain_proofs".into(), json!(published_domain_proofs));
                     obj.insert("retirement_ready".into(), json!(retirement::ready()));
                     if let Some(ssh_host) = installed_ssh_host() {
                         obj.insert("ssh_host".into(), ssh_host);
@@ -384,7 +395,14 @@ pub async fn run() -> Result<()> {
                             tokio::time::sleep(Duration::from_secs(heartbeat_interval_secs as u64)).await;
                             continue;
                         }
-                        if inventory_due { last_inventory_at = Some(std::time::Instant::now()); }
+                        if inventory_due {
+                            known_inventory_digest = reply.get("domain_inventory_digest").and_then(Value::as_str).map(str::to_owned);
+                            last_inventory_at = Some(std::time::Instant::now());
+                        }
+                        published_domain_proofs = match (reply.get("domain_proofs").and_then(Value::as_array), remediation_pubkey_hex.as_deref()) {
+                            (Some(values), Some(key)) => domain_proof::publish(values, &credential, key),
+                            _ => Vec::new(),
+                        };
                         if let Some(requests) = reply.get("managed_ssh_requests").and_then(|value| value.as_array()) {
                             for value in requests.iter().take(2) {
                                 let Ok(request) = serde_json::from_value::<kawalops_agent::managed_ssh::CertificateRequest>(value.clone()) else { continue; };

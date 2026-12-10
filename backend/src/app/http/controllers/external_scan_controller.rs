@@ -300,7 +300,8 @@ pub async fn create_scan(
     }
 
     // Strictly reject unverified external targets AND persist audit log atomically
-    if asset.verification_status.as_deref() != Some("verified") {
+    if !super::server_domain_proof_controller::eligible_for_scan(&mut session.tx, input.asset_id, &asset.identifier,
+            state.scanner_http_fetcher.as_ref(), state.dns_resolver.as_ref()).await? {
         audit(
             &mut session.tx,
             tenant_id,

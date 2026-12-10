@@ -608,6 +608,12 @@ pub struct Heartbeat {
     #[serde(default)]
     domain_inventory: Option<Vec<super::server_domains_controller::VirtualHost>>,
     #[serde(default)]
+    domain_inventory_digest: Option<String>,
+    #[serde(default)]
+    domain_proof_ready: bool,
+    #[serde(default)]
+    published_domain_proofs: Vec<Uuid>,
+    #[serde(default)]
     retirement_ready: bool,
     #[serde(default)]
     ssh_host: Option<AgentSshHost>,
@@ -684,7 +690,9 @@ pub async fn heartbeat(
     .bind(input.retirement_ready && key_matches)
     .fetch_one(&mut *tx)
     .await?;
-    super::server_domains_controller::record(&mut tx, agent, input.domain_inventory.as_deref()).await?;
+    let domain_inventory_digest = super::server_domains_controller::record(
+        &mut tx, agent, input.domain_inventory.as_deref(), input.domain_inventory_digest.as_deref(),
+    ).await?;
     if let Some(ssh_host) = input.ssh_host {
         complete_enrollment_profile(&mut tx, tenant, agent, asset, ssh_host).await?;
     }
@@ -782,9 +790,17 @@ pub async fn heartbeat(
     let managed_ssh_requests = super::managed_ssh_controller::heartbeat(
         &mut tx, agent, input.managed_ssh_issuer, key_matches,
     ).await?;
+    let (domain_proofs, published_proofs) = super::server_domain_proof_controller::heartbeat(
+        &mut tx, tenant, agent,
+        state.remediation_signer.as_ref().filter(|_| input.domain_proof_ready && key_matches),
+        &input.published_domain_proofs,
+    ).await?;
     tx.commit().await?;
+    super::server_domain_proof_controller::confirm_public(&state, tenant, published_proofs);
     success(json!({
         "accepted": true,
+        "domain_proofs": domain_proofs,
+        "domain_inventory_digest": domain_inventory_digest,
         "managed_ssh_requests": managed_ssh_requests,
         "remediation_key_ready": key_matches,
         "server_time_unix": chrono::Utc::now().timestamp(),

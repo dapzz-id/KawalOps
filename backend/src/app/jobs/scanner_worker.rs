@@ -66,7 +66,6 @@ struct MobileScanRow {
 struct AssetScanTarget {
     identifier: String,
     environment: String,
-    verification_status: Option<String>,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -245,9 +244,10 @@ impl ScannerWorker {
         .await?;
 
         let target: Option<AssetScanTarget> = sqlx::query_as(
-            "SELECT identifier, environment, verification_status
+            "SELECT identifier, environment
              FROM assets
-             WHERE id = $1 AND status IS DISTINCT FROM 'revoked'",
+             WHERE id = $1 AND status IS DISTINCT FROM 'revoked'
+             FOR SHARE",
         )
         .bind(asset_id)
         .fetch_optional(&mut *claim_tx)
@@ -260,7 +260,9 @@ impl ScannerWorker {
             return Ok(Some(claimed.id));
         };
 
-        if target.verification_status.as_deref() != Some("verified") {
+        if !crate::app::http::controllers::server_domain_proof_controller::eligible_for_scan(
+                &mut claim_tx, asset_id, &target.identifier, deps.http_fetcher.as_ref(), deps.dns_resolver.as_ref(),
+            ).await? {
             sqlx::query(
                 "INSERT INTO audit_logs (tenant_id, action, target_id, details)
                  VALUES (app_current_tenant_id(), 'external_scan.blocked_unverified', $1, $2)",

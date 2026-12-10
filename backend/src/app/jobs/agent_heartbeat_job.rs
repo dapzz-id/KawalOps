@@ -51,6 +51,12 @@ pub async fn sweep(pool: &PgPool) -> Result<(), sqlx::Error> {
         for tenant in tenants {
             let mut tx = begin_tenant_rls_transaction(pool, tenant).await?;
             mark_offline(&mut tx).await?;
+            sqlx::query(
+                "DELETE FROM server_domain_proofs p WHERE (p.tenant_id,p.id) IN (
+                    SELECT tenant_id,id FROM server_domain_proofs WHERE valid_until <= now()
+                    ORDER BY valid_until LIMIT 100 FOR UPDATE SKIP LOCKED
+                )",
+            ).execute(&mut *tx).await?;
             tx.commit().await?;
             cursor = Some(tenant);
         }

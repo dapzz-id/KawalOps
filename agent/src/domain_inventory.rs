@@ -138,6 +138,11 @@ fn apache(content: &str, fingerprint: &str, hosts: &mut BTreeSet<VirtualHost>) {
 }
 
 #[cfg(target_os = "linux")]
+pub fn contains_https(hosts: &[VirtualHost], hostname: &str, fingerprint: &str) -> bool {
+    let mut matching = hosts.iter().filter(|item| item.hostname == hostname && item.port == 443 && item.tls);
+    matches!((matching.next(), matching.next()), (Some(host), None) if host.fingerprint == fingerprint)
+}
+
 pub fn collect() -> Vec<VirtualHost> {
     use std::{
         fs,
@@ -147,8 +152,8 @@ pub fn collect() -> Vec<VirtualHost> {
         process::{Command, Stdio},
     };
     fn active(unit: &str) -> bool {
-        Command::new("/usr/bin/systemctl")
-            .args(["is-active", "--quiet", unit])
+        Command::new("/usr/bin/timeout")
+            .args(["2s", "/usr/bin/systemctl", "is-active", "--quiet", unit])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .status()

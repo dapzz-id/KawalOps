@@ -92,6 +92,7 @@ export interface AssetRecord {
   status: 'pending_enrollment' | 'active' | 'offline' | 'revoked' | null;
   archived_at?: string | null;
   verification_status: 'pending_verification' | 'verified' | null;
+  verified_via_agent?: boolean;
   created_at: string;
   updated_at: string;
 }

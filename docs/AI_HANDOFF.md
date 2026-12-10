@@ -89,6 +89,16 @@ Tabel berikut mencatat riwayat perubahan repositori yang telah diselesaikan dan 
 | 10 Des 2026 17:44 WIB | OpenAI Codex (GPT-6) | `17-browser-ssh-terminal` | Proposal terminal browser dengan SSH end-to-end, perangkat lokal, relay terikat aset dan pencabutan transport. | OpenSpec dan handoff. | Empat artefak lengkap, OpenSpec strict 17/17. |
 | 10 Des 2026 18:05 WIB | OpenAI Codex (GPT-6) | `17-browser-ssh-terminal` | Terminal dialog React dengan key lokal, sertifikat OpenSSH, relay Rust yang memakai soket systemd, dan pencabutan transport. | React/WASM, backend, migrasi 24, Nginx/systemd, tes, OpenSpec, dan runbook. | Backend Linux 68, React 24, build WASM/Vite, OpenSpec 17/17, Chromium ke OpenSSH fixture, dan tes batas egress systemd lulus. |
 | 10 Des 2026 18:46 WIB | OpenAI Codex (GPT-6) | `17-browser-ssh-terminal` | Menuntaskan staging terpadu, pengukuran 4 GiB, dan panduan update domain produksi. | OpenSpec dan runbook. | Chromium/TLS/Nginx/WS/Rust/PG16/systemd/OpenSSH lulus hingga arsip. Puncak slice sekitar 1,03 GiB, tanpa OOM. |
+| 10 Des 2026 19:04 WIB | OpenAI Codex (GPT-6) | `15-server-domain-management` | Pembuktian HTTPS kelompok via heartbeat mTLS, pembaruan bukti, RLS dan gerbang Web & API. | Agent, migrasi 25, backend, SPA, tes, runbook. | PostgreSQL 16 sebanyak 69 tes secara serial, Linux agent 20, SPA 25, OpenSpec 17/17, rute HTTPS Nginx dan Apache di staging. |
+
+#### Verifikasi kelompok domain terdeteksi — 10 Des 2026 19:04 WIB
+
+- **Agent dan model** OpenAI Codex (GPT-6).
+- **OpenSpec Change ID** `15-server-domain-management`.
+- **Ringkasan** Dashboard mengimpor dan meminta verifikasi beberapa hostname sekaligus. Agent mTLS hanya mempublikasikan challenge bertanda tangan pada virtual host eksplisit dengan fingerprint yang sama. Control Plane memvalidasi sertifikat, hostname, respons HTTPS dan RLS sebelum menandai domain sah. Bukti diperiksa ulang saat antre dan saat worker mulai. Agent Read Only dapat menerbitkan token di direktori khusus setelah izin admin lokal. Inventaris mengirim snapshot penuh ketika digest berubah.
+- **Berkas** Controller bukti domain, heartbeat mTLS, gerbang scan dua tahap, migrasi 25, panel inventaris dan `docs/AGENT_DOMAIN_VERIFICATION_DEPLOYMENT.md`.
+- **Uji aktual** 69 tes backend dengan PostgreSQL 16 pada database terisolasi dan antrean bersama dijalankan serial. Agent Linux 20 tes, SPA 25 tes, build Vite dengan worker WASM, dan OpenSpec 17/17. Fixture TLS Nginx dan Apache memvalidasi respons hostname yang benar, penolakan hostname lain dan jalur di luar pola, serta reload. Uji RLS juga mencakup pindah alamat ke loopback, hilangnya inventaris, arsip server, dan API port berbeda.
+- **Pekerjaan tersisa** Adapter tambah/edit virtual host dan uji menulis konfigurasi Nginx/Apache dengan rollback. Aktivasi R2 dan production acceptance masih perlu dilakukan di VPS.
 
 #### Penyelesaian staging terminal SSH browser — 10 Des 2026 18:46 WIB
 
@@ -854,7 +864,7 @@ Seluruh spesifikasi Fase 1 (`01` s.d. `06`) dan Fase 2 (`07` s.d. `10`) telah se
 
 ### 4.7 Inventaris dan Pengelolaan Domain Server
 
-**[IMPLEMENTASI BERTAHAP]** `15-server-domain-management`. Sudah tersedia inventaris awal dan impor domain. Lanjutkan deteksi topologi, edit virtual host dan bukti HTTPS. Basis rilis SSH terkelola sudah membawa Change 14.
+**[VERIFIKASI KELOMPOK TERSEDIA]** `15-server-domain-management`. Terapkan migrasi 25, terbitkan agent dengan awalan R2 baru, siapkan jalur bukti di virtual host yang diotorisasi, dan lakukan smoke test produksi. Pekerjaan tambah/edit konfigurasi virtual host dan uji rollback dua daemon masih terbuka. Basis rilis membawa Change 14, 16 dan 17.
 
 
 ### 4.8 SSH Terkelola dan Pencabutan Akses
@@ -895,6 +905,9 @@ backend/
 ## 6. Daftar Pertanyaan Terbuka (Open Questions untuk Pemilik Proyek)
 
 Berikut adalah daftar pertanyaan teknis yang memerlukan keputusan dari Project Owner sebelum modul terkait diimplementasikan:
+
+- **Katalog eksekusi Change 15.** Operasi tambah/edit Nginx dan Apache memerlukan ID playbook terkompilasi yang disepakati untuk penulisan dua daemon. Kontrak keamanan AGENTS saat ini menetapkan lima ID allowlist dan belum menetapkan ID untuk perubahan virtual host Apache. Tentukan juga profil lokal terkelola yang boleh memasang slot virtual host baru.
+- **Validasi produksi Change 15.** Perlu memastikan virtual host HTTPS yang melayani `dev.kreavana.com` dan, jika memakai CDN, bahwa jalur bukti diteruskan tanpa cache atau rewrite. Pengujian otomatis memakai origin staging yang terisolasi.
 
 1. **[TERJAWAB / DIKUNCI — 8 Des 2026] Spesifikasi Resmi BeliBayar Direct API (`04-billing-belibayar-dynamic`):** Project Owner mengonfirmasi kontrak **BeliBayar Direct API v1** (`https://api.belibayar.id`, prefix sandbox `/direct/v1/sandbox` [`byr_test_...`] & live `/direct/v1` [`byr_live_...`], format `{ "success", "messages", "data" }`, header `X-Api-Key` & `X-Signature: hex(HMAC-SHA256(canonical, secret_key))` untuk GET path kanonis dan POST raw JSON body, `reference` idempotensi 24 jam, `/channels` tidak mengembalikan tarif sehingga tarif `r`/`F`/`fee_mode` disimpan di `payment_channels` dan dihitung 100% di `BeliBayarFeeService`). Sisa penyesuaian staging untuk subpath create-payment (`BELIBAYAR_CREATE_PAYMENT_PATH`) & nama header signature webhook (`BELIBAYAR_WEBHOOK_SIGNATURE_HEADER`) telah diparameterisasi di `backend/src/config/belibayar.rs` dan `.env.example`.
 2. **[TERJAWAB / DIKUNCI — 7 Des 2026] Pemilihan Driver Akses Data Rust (`SQLx` vs `SeaORM`):** Project Owner mengunci penggunaan **`SQLx`** (*compile-time/typed query* murni, overhead RAM minimal untuk VPS 4 GB, dan kontrol eksplisit `SET LOCAL app.current_tenant_id` untuk PostgreSQL RLS). Telah diimplementasikan pada `01-bootstrap-infra-and-rust-skeleton`.

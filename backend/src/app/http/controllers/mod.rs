@@ -12,6 +12,7 @@ pub mod mobile_scan_controller;
 pub mod notification_controller;
 pub mod remediation_controller;
 pub mod domain_remediation_controller;
+pub mod server_domain_proof_controller;
 pub mod server_domains_controller;
 pub mod managed_ssh_controller;
 pub mod browser_ssh_controller;

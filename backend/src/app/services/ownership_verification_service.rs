@@ -331,7 +331,7 @@ impl OwnershipVerificationService {
                 .await?;
 
                 sqlx::query(
-                    "UPDATE assets SET verification_status = 'verified', updated_at = now() WHERE id = $1",
+                    "UPDATE assets SET verification_status = 'verified', domain_agent_proof_id = NULL, updated_at = now() WHERE id = $1",
                 )
                 .bind(asset_id)
                 .execute(&mut **tx)
