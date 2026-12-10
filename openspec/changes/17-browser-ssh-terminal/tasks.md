@@ -19,5 +19,5 @@
 ## 4. Validasi dan rilis
 
 - [x] 4.1 Uji transaksi, isolasi tenant, penolakan replay, origin dan tujuan yang salah, pencabutan sesi aktif, serta pembersihan resource pada kegagalan.
-- [ ] 4.2 Uji koneksi, input dan resize, salah passphrase, perubahan pin, putus jaringan, dan retirement dari browser ke OpenSSH fixture. Jalankan cargo check dan cargo test, tes frontend, build produksi, dan OpenSpec strict.
-- [ ] 4.3 Ukur penggunaan memori dan CPU dalam anggaran 4 GB. Dokumentasikan persetujuan jaringan host, flag rollout, rollback, dan verifikasi produksi sebelum aktivasi.
+- [x] 4.2 Uji koneksi, input dan resize, salah passphrase, perubahan pin, putus jaringan, dan retirement dari browser ke OpenSSH fixture. Jalankan cargo check dan cargo test, tes frontend, build produksi, dan OpenSpec strict.
+- [x] 4.3 Ukur penggunaan memori dan CPU dalam anggaran 4 GB. Dokumentasikan persetujuan jaringan host, flag rollout, rollback, dan verifikasi produksi sebelum aktivasi.

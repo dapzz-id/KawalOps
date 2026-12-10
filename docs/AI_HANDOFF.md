@@ -88,6 +88,15 @@ Tabel berikut mencatat riwayat perubahan repositori yang telah diselesaikan dan 
 | 10 Des 2026 17:15 WIB | OpenAI Codex (GPT-6) | `16-managed-ssh-access` | Installer SSH memakai default akun kawalops dan port 22, dengan konfirmasi lokal untuk izin uninstall. | Installer, cleanup Rust, OpenSpec, dan runbook. | Agent Linux 20 tes, sintaks Bash, OpenSpec strict 16/16, serta uji SSH dan uninstall di Ubuntu terisolasi. |
 | 10 Des 2026 17:44 WIB | OpenAI Codex (GPT-6) | `17-browser-ssh-terminal` | Proposal terminal browser dengan SSH end-to-end, perangkat lokal, relay terikat aset dan pencabutan transport. | OpenSpec dan handoff. | Empat artefak lengkap, OpenSpec strict 17/17. |
 | 10 Des 2026 18:05 WIB | OpenAI Codex (GPT-6) | `17-browser-ssh-terminal` | Terminal dialog React dengan key lokal, sertifikat OpenSSH, relay Rust yang memakai soket systemd, dan pencabutan transport. | React/WASM, backend, migrasi 24, Nginx/systemd, tes, OpenSpec, dan runbook. | Backend Linux 68, React 24, build WASM/Vite, OpenSpec 17/17, Chromium ke OpenSSH fixture, dan tes batas egress systemd lulus. |
+| 10 Des 2026 18:46 WIB | OpenAI Codex (GPT-6) | `17-browser-ssh-terminal` | Menuntaskan staging terpadu, pengukuran 4 GiB, dan panduan update domain produksi. | OpenSpec dan runbook. | Chromium/TLS/Nginx/WS/Rust/PG16/systemd/OpenSSH lulus hingga arsip. Puncak slice sekitar 1,03 GiB, tanpa OOM. |
+
+#### Penyelesaian staging terminal SSH browser — 10 Des 2026 18:46 WIB
+
+- **Agent & model** OpenAI Codex (GPT-6).
+- **Change** `17-browser-ssh-terminal`, 10/10 tugas setelah uji staging.
+- **Perubahan** Menambah panduan build, distribusi, pemetaan endpoint dan rollback untuk domain produksi yang ada.
+- **Verifikasi** Browser masuk melalui TLS Nginx ke OpenSSH fixture melalui backend rilis Rust dan soket systemd. Passphrase salah, pin berubah, kehilangan transport, pendaftaran MFA perangkat dan penutupan transport setelah arsip API lulus. Fixture memakai sertifikat yang ditandatangani CA OpenSSH lokal sebagai laporan issuer uji. Uji slice 4 GiB menyertakan reservasi 900 MiB sebagai simulasi scanner, satu terminal aktif, dan nol OOM.
+- **Blocker rollout** IP origin OpenSSH, firewall dan beban aktual VPS produksi harus diverifikasi pada aktivasi. Deployment produksi berada di luar eksekusi sesi ini.
 
 #### Implementasi terminal SSH browser — 10 Des 2026 18:05 WIB
 
@@ -854,7 +863,7 @@ Seluruh spesifikasi Fase 1 (`01` s.d. `06`) dan Fase 2 (`07` s.d. `10`) telah se
 
 ### 4.9 Terminal SSH di Browser
 
-**[IMPLEMENTASI LOKAL 8/10]** `17-browser-ssh-terminal`. Uji lokal browser, OpenSSH, backend, dan pembatasan egress fixture selesai. Lanjutkan uji staging terpadu, profil kapasitas, dan persetujuan endpoint sebelum aktivasi produksi.
+**[UJI STAGING 10/10]** `17-browser-ssh-terminal`. Uji Chromium melalui TLS Nginx dan backend rilis hingga OpenSSH dan arsip lulus. Slice 4 GiB mencatat puncak sekitar 1,03 GiB dengan reservasi 900 MiB untuk simulasi anggaran scanner. Rollout produksi masih memerlukan persetujuan endpoint dan pemeriksaan beban aktual.
 
 ## 5. Struktur Direktori Standar Backend Rust (Gaya Laravel)
 
