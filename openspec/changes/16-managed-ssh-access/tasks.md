@@ -10,6 +10,8 @@
 - [x] 2.1 Tambahkan konfigurasi issuer per host dan akun terotorisasi melalui installer bertanda tangan, dengan validasi dan rollback konfigurasi sshd.
 - [x] 2.2 Tambahkan API dan jalur lokal untuk sertifikat pendek, pin fingerprint host, rotasi key, kehilangan perangkat, dan penolakan akses silang tenant/perangkat/server.
 
+- [x] 2.3 Tetapkan default akun KawalOps dan port 22, wajibkan izin retirement sebelum setup SSH, dan verifikasi kepemilikan akun buatan installer.
+
 ## 3. Retirement
 
 - [x] 3.1 Integrasikan penghentian penerbitan dan pembersihan artefak milik KawalOps dengan Change 14, termasuk jadwal kedaluwarsa, host offline, status terminal, dan audit append-only.

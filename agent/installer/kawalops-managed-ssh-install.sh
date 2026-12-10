@@ -14,7 +14,9 @@ offer_managed_ssh() (
   local issuer_user=kawalops-ssh-issuer
   local -a installed=()
   local manifest_temp=""
-  local wrote_account=0 wrote_state=0 keep=0
+  local wrote_account=0 wrote_state=0 keep=0 login_uid=-
+  local default_username=kawalops authorized_keys
+  local login_account_comment="KawalOps managed SSH account"
   umask 077
   if [ -f "${profile}" ] && [ ! -L "${profile}" ] && systemctl is-active --quiet kawalops-ssh-issuer.socket; then
     if [ ! -f "${manifest}" ]; then
@@ -42,15 +44,16 @@ offer_managed_ssh() (
     return 1
   fi
   exec {tty_fd}<>/dev/tty || return 1
-  printf 'Akun OpenSSH non-root untuk perangkat KawalOps: ' >&"${tty_fd}"
+  printf 'Akun OpenSSH non-root untuk perangkat KawalOps [%s]: ' "${default_username}" >&"${tty_fd}"
   IFS= read -r username <&"${tty_fd}" || return 1
+  username="${username:-${default_username}}"
   printf 'Port OpenSSH [22]: ' >&"${tty_fd}"
   IFS= read -r port <&"${tty_fd}" || return 1
   port="${port:-22}"
   [[ "${username}" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$ ]] || return 1
   passwd_uid="$(id -u "${username}" 2>/dev/null || true)"
   if [[ ! "${username}" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$ ]] ||
-     [ -z "${passwd_uid}" ] || [ "${passwd_uid}" = 0 ] ||
+     { [ -z "${passwd_uid}" ] && [ "${username}" != "${default_username}" ]; } || [ "${passwd_uid}" = 0 ] ||
      [[ ! "${port}" =~ ^[1-9][0-9]{0,4}$ ]] || [ "${port}" -gt 65535 ]; then
     echo '[ERROR] Akun non-root dan port SSH lokal diperlukan.' >&2
     return 1
@@ -73,7 +76,7 @@ offer_managed_ssh() (
   rollback_managed_ssh() {
     [ -z "${manifest_temp}" ] || rm -f -- "${manifest_temp}"
     [ "${keep}" -eq 0 ] || return
-    [ "${#installed[@]}" -ne 0 ] || [ "${wrote_account}" -ne 0 ] || return
+    [ "${#installed[@]}" -ne 0 ] || [ "${wrote_account}" -ne 0 ] || [ "${login_uid}" != - ] || return
     if [ -e "${socket}" ] && [ "${#installed[@]}" -ne 0 ]; then
       systemctl disable --now kawalops-ssh-issuer.socket >/dev/null 2>&1 || true
     fi
@@ -83,10 +86,18 @@ offer_managed_ssh() (
       rmdir -- "${state}" 2>/dev/null || true
     fi
     if [ "${wrote_account}" -eq 1 ]; then userdel "${issuer_user}" >/dev/null 2>&1 || true; fi
+    if [ "${login_uid}" != - ]; then userdel "${default_username}" >/dev/null 2>&1 || true; fi
     systemctl daemon-reload || true
     /usr/sbin/sshd -t && systemctl reload ssh.service
   }
   trap rollback_managed_ssh EXIT
+  authorized_keys=".ssh/authorized_keys .ssh/authorized_keys2 ${trust}"
+  if [ -z "${passwd_uid}" ]; then
+    useradd --user-group --no-create-home --home-dir / --shell /bin/sh \
+      --comment "${login_account_comment}" "${default_username}" || return 1
+    login_uid="$(id -u "${default_username}")" || { userdel "${default_username}"; return 1; }
+    authorized_keys="${trust}"
+  fi
   local target_context="user=${username},host=localhost,addr=127.0.0.1"
   local root_context="user=root,host=localhost,addr=127.0.0.1"
   /usr/sbin/sshd -t &&
@@ -100,7 +111,7 @@ offer_managed_ssh() (
   ca_fp="$(ssh-keygen -E sha256 -lf "${stage}/kawalops-ca.pub" | awk 'NR == 1 { print $2 }')"
   [[ "${ca_fp}" =~ ^SHA256:[A-Za-z0-9+/]{43}$ ]] || return 1
   printf 'restrict,pty,cert-authority,principals="%s" %s\n' "${username}" "$(cat "${stage}/kawalops-ca.pub")" > "${stage}/trust"
-  printf 'Match User %s\n    AuthorizedKeysFile .ssh/authorized_keys .ssh/authorized_keys2 %s\n' "${username}" "${trust}" > "${stage}/dropin"
+  printf 'Match User %s\n    AuthorizedKeysFile %s\n' "${username}" "${authorized_keys}" > "${stage}/dropin"
   printf '{"tenant_id":"%s","agent_id":"%s","username":"%s","control_plane_public_key":"%s"}\n'     "${tenant}" "${agent}" "${username}" "${REMEDIATION_PUBLIC_KEY}" > "${stage}/config"
   printf '{"username":"%s","port":%s,"host_public_key":"ssh-ed25519 %s","host_key_fingerprint":"%s","ca_fingerprint":"%s"}\n'     "${username}" "${port}" "${local_key}" "${host_fp}" "${ca_fp}" > "${stage}/profile"
   "${AGENT_BIN}" --installer-template managed-ssh-socket > "${stage}/socket" &&
@@ -119,7 +130,7 @@ offer_managed_ssh() (
     (set -C; umask 022; cat "${stage}/${sources[${index}]}" > "${file}") || return 1
     installed+=("${file}")
   done
-  sed "s|^authorizedkeysfile .*|authorizedkeysfile .ssh/authorized_keys .ssh/authorized_keys2 ${trust}|"     "${stage}/selected-before" > "${stage}/selected-expected"
+  sed "s|^authorizedkeysfile .*|authorizedkeysfile ${authorized_keys}|"     "${stage}/selected-before" > "${stage}/selected-expected"
   /usr/sbin/sshd -t &&
     /usr/sbin/sshd -T -C "${target_context}" > "${stage}/selected-after" &&
     /usr/sbin/sshd -T -C "${root_context}" > "${stage}/root-after" &&
@@ -131,10 +142,9 @@ offer_managed_ssh() (
   issuer_uid="$(id -u "${issuer_user}")" || return 1
   manifest_temp="$(mktemp /etc/ssh/.kawalops-ssh-manifest.XXXXXX)" || return 1
   {
-    printf 'v1
-%s
-' "${issuer_uid}"
-    sha256sum "${trust}" "${profile}" "${config}" "${dropin}" "${socket}" "${unit}" | awk '{print $1}'
+    printf 'v2\n%s\n' "${issuer_uid}"
+    sha256sum "${trust}" "${profile}" "${config}" "${dropin}" "${socket}" "${unit}" | awk '{print $1}' || return 1
+    printf '%s\n' "${login_uid}"
   } > "${manifest_temp}" || return 1
   ln -T -- "${manifest_temp}" "${manifest}" || return 1
   installed+=("${manifest}")

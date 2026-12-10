@@ -19,6 +19,12 @@ Wizard Add Server MUST meminta passphrase baru dan MFA sebelum menerbitkan perin
 
 KawalOps MUST menerbitkan akses OpenSSH berumur pendek untuk public key operator yang terdaftar setelah memeriksa izin dan kondisi server. Installer MUST memerlukan persetujuan lokal untuk memasang otorisasi akun tujuan. Key operator, kredensial mTLS, dan tanda tangan pekerjaan agent MUST memiliki lingkup masing-masing.
 
+#### Scenario: Admin mengaktifkan SSH terkelola dari installer
+
+- **WHEN** admin memilih menyiapkan SSH terkelola dan menyetujui izin uninstall dengan mengetik `ya` atau izin yang sama sudah terpasang dan terverifikasi
+- **THEN** installer MUST menawarkan akun `kawalops` dan port 22 sebagai default, hanya membuat akun default yang belum ada setelah persetujuan lokal, serta mencatat kepemilikan akun buatan installer untuk cleanup
+- **AND** apabila izin uninstall belum tersedia, installer MUST melewati aktivasi SSH terkelola
+
 #### Scenario: Operator kembali membuka SSH
 
 - **WHEN** operator memiliki sesi web sah, perangkat terdaftar, dan server aktif dengan akses SSH yang sudah diizinkan

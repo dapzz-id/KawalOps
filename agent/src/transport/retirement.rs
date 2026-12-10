@@ -326,7 +326,8 @@ fn clean_managed_ssh() -> bool {
         return false;
     };
     let mut lines = manifest.lines();
-    if lines.next() != Some("v1") {
+    let version = lines.next();
+    if !matches!(version, Some("v1" | "v2")) {
         return false;
     }
     let Some(issuer_uid) = lines
@@ -356,6 +357,14 @@ fn clean_managed_ssh() -> bool {
         && fs::symlink_metadata(&ca).is_ok_and(|m| {
             m.is_file() && m.uid() == issuer_uid && m.mode() & 0o777 == 0o400 && m.nlink() == 1
         });
+    let login_uid = match (version, lines.next()) {
+        (Some("v1"), None) | (Some("v2"), Some("-")) => None,
+        (Some("v2"), Some(uid)) => match uid.parse::<u32>() {
+            Ok(uid) if uid != 0 => Some(uid),
+            _ => return false,
+        },
+        _ => return false,
+    };
     if !artifacts_match || lines.next().is_some() || !known_account || !known_state {
         return false;
     }
@@ -388,7 +397,31 @@ fn clean_managed_ssh() -> bool {
             .arg("kawalops-ssh-issuer")
             .status()
             .is_ok_and(|status| status.success());
+        complete &= login_uid.is_none_or(remove_managed_login_account);
+    }
+    if complete {
         complete &= remove_file(Path::new(MANAGED_SSH_MANIFEST), 0);
     }
     complete
+}
+
+fn remove_managed_login_account(uid: u32) -> bool {
+    let Some(account) = (unsafe { libc::getpwnam(c"kawalops".as_ptr()).as_ref() }) else {
+        return true;
+    };
+    let matches = account.pw_uid == uid
+        && [
+            (account.pw_gecos, c"KawalOps managed SSH account"),
+            (account.pw_dir, c"/"),
+            (account.pw_shell, c"/bin/sh"),
+        ]
+        .into_iter()
+        .all(|(value, expected)| {
+            !value.is_null() && unsafe { std::ffi::CStr::from_ptr(value) } == expected
+        });
+    matches
+        && Command::new("/usr/sbin/userdel")
+            .arg("kawalops")
+            .status()
+            .is_ok_and(|status| status.success())
 }

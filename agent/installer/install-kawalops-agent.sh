@@ -380,22 +380,28 @@ offer_local_retirement() {
   local manifest="${CONF_DIR}/retirement-service.sha256"
   if [ ! -d /etc/polkit-1/rules.d ] || [ ! -f "${SERVICE_FILE}" ] || [ -L "${SERVICE_FILE}" ] ||
      ! { exec {retirement_tty}<>/dev/tty; } 2>/dev/null; then
-    return 0
+    return 1
   fi
   if [ -e "${manifest}" ] || [ -L "${manifest}" ] || [ -e "${unit}" ] || [ -L "${unit}" ] ||
      [ -e "${policy}" ] || [ -L "${policy}" ]; then
     exec {retirement_tty}>&-
-    return 0
+    [ -f "${manifest}" ] && [ ! -L "${manifest}" ] &&
+      [ -f "${unit}" ] && [ ! -L "${unit}" ] &&
+      [ -f "${policy}" ] && [ ! -L "${policy}" ] &&
+      cmp -s "${unit}" <("${AGENT_BIN}" --installer-template retirement-unit) &&
+      cmp -s "${policy}" <("${AGENT_BIN}" --installer-template retirement-polkit) &&
+      [ "$(cat "${manifest}")" = "$(sha256sum "${SERVICE_FILE}" | cut -d ' ' -f 1)" ]
+    return $?
   fi
   printf 'Izinkan uninstall agent dari dashboard dengan MFA? Ketik ya: ' >&"${retirement_tty}"
   local local_consent
   IFS= read -r local_consent <&"${retirement_tty}" || local_consent=
   exec {retirement_tty}>&-
-  [ "${local_consent}" = ya ] || return 0
+  [ "${local_consent}" = ya ] || return 1
   if ! grep -Fxq "User=${AGENT_USER}" "${SERVICE_FILE}" ||
      ! grep -Eq '^ExecStart=/usr/local/bin/kawalops-agent --mode=(readonly|remediate-allowlisted)$' "${SERVICE_FILE}"; then
     echo '[INFO] Unit agent disesuaikan secara lokal. Uninstall dari dashboard belum diaktifkan.' >&2
-    return 0
+    return 1
   fi
   if "${AGENT_BIN}" --installer-template retirement-unit > "${TMP_DIR}/retirement-unit" &&
      "${AGENT_BIN}" --installer-template retirement-polkit > "${TMP_DIR}/retirement-policy" &&
@@ -420,6 +426,15 @@ offer_local_retirement() {
     systemctl daemon-reload || true
   fi
   echo '[INFO] Izin uninstall belum terpasang. Cabut akses dari dashboard dan bersihkan VPS secara lokal bila diperlukan.' >&2
+  return 1
+}
+
+configure_optional_access() {
+  if offer_local_retirement; then
+    setup_managed_ssh
+  elif [ "${PREPARE_MANAGED_SSH}" -eq 1 ]; then
+    echo '[INFO] SSH terkelola belum diaktifkan. Izin uninstall lokal dengan MFA diperlukan.' >&2
+  fi
 }
 
 if [ "${UPDATE}" -eq 1 ]; then
@@ -451,8 +466,7 @@ if [ "${UPDATE}" -eq 1 ]; then
      systemctl daemon-reload && systemctl restart kawalops-agent.service &&
      wait_for_remediation_pin; then
     echo "[OK] Agent diperbarui. Identitas mTLS dan mode lokal dipertahankan."
-    setup_managed_ssh
-    offer_local_retirement
+    configure_optional_access
     prepare_origin
     exit 0
   fi
@@ -542,8 +556,7 @@ if wait_for_remediation_pin; then
   origin_result=0
   prepare_origin || origin_result=$?
   if [ "${PREPARE_SSH}" -eq 1 ]; then offer_local_execution; fi
-  setup_managed_ssh
-  offer_local_retirement
+  configure_optional_access
   exit "${origin_result}"
 else
   echo "[ERROR] Enrollment dan fingerprint remediasi belum dikonfirmasi. Periksa: journalctl -u kawalops-agent -n 50" >&2

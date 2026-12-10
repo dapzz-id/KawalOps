@@ -85,6 +85,16 @@ Tabel berikut mencatat riwayat perubahan repositori yang telah diselesaikan dan 
 | 9 Des 2026 23:22 WIB | OpenAI Codex (GPT-6) | `16-managed-ssh-access` | Wizard key perangkat terenkripsi, challenge, MFA, enrollment terikat dan revoke registrasi. | Backend, migrasi 22, SPA, tes, artefak OpenSpec. | Backend 66, frontend 21, build SPA dan OpenSpec strict lulus. |
 | 10 Des 2026 05:38 WIB | OpenAI Codex (GPT-6) | `16-managed-ssh-access` | Alur sertifikat pendek, installer issuer, aplikasi penghubung, ganti atau cabut perangkat. | Backend, agent, installer, SPA, crate connector, migrasi 23, runbook. | Backend 66, agent 17, connector 3 dan frontend 21 lulus. Staging Linux masih diperlukan. |
 | 10 Des 2026 14:57 WIB | OpenAI Codex (GPT-6) | `14-retire-agent-and-archive-server` + `16-managed-ssh-access` | Integrasi arsip dan pencabutan SSH, manifest installer, cleanup SSH tervalidasi, serta panduan produksi. | Migrasi 20, controller dan rute, agent dan unit systemd, SPA, tes, OpenSpec dan runbook. | PostgreSQL 16: 66 tes, agent: 18, frontend: 22, build SPA, OpenSpec: 16/16. Ubuntu 24.04: penerbitan, login dan cleanup SSH lulus. |
+| 10 Des 2026 17:15 WIB | OpenAI Codex (GPT-6) | `16-managed-ssh-access` | Installer SSH memakai default akun kawalops dan port 22, dengan konfirmasi lokal untuk izin uninstall. | Installer, cleanup Rust, OpenSpec, dan runbook. | Agent Linux 20 tes, sintaks Bash, OpenSpec strict 16/16, serta uji SSH dan uninstall di Ubuntu terisolasi. |
+
+#### Default akun dan izin SSH terkelola — 10 Des 2026 17:15 WIB
+
+- **Agent & model** OpenAI Codex (GPT-6).
+- **Change** `16-managed-ssh-access`, persetujuan Owner pada sesi ini untuk default akun `kawalops`, port 22, dan konfirmasi izin uninstall sebelum SSH terkelola disiapkan.
+- **Perubahan** Installer memverifikasi izin retirement atau meminta admin mengetik `ya`. Akun default yang dibuat installer memakai password terkunci dan dicatat pada manifest v2 agar dapat dihapus setelah trust SSH dilepas. Manifest v1 dan akun yang disediakan admin tetap didukung.
+- **Berkas** Skrip installer, cleanup retirement agent Rust, proposal/spesifikasi/tugas, dan panduan staging/deployment.
+- **Verifikasi** 20 tes Rust agent di Ubuntu, pemeriksaan sintaks Bash, OpenSpec strict 16/16, serta uji penolakan persetujuan, penggunaan default, penerbitan sertifikat, login OpenSSH, pencabutan dan penghapusan akun buatan installer sambil mempertahankan login admin.
+- **Blocker** Publikasi artefak R2 produksi dan uji browser Windows ke VPS eksternal belum dilakukan. Jika akun buatan installer masih dipakai proses lokal, penghapusan akun dapat memerlukan penanganan admin.
 
 #### Integrasi retirement dan SSH terkelola — 10 Des 2026 14:57 WIB
 
@@ -820,7 +830,7 @@ Seluruh spesifikasi Fase 1 (`01` s.d. `06`) dan Fase 2 (`07` s.d. `10`) telah se
 
 ### 4.8 SSH Terkelola dan Pencabutan Akses
 
-**[IMPLEMENTASI 7/8]** Change 16 terintegrasi dengan Change 14 (7/8). Retirement dan OpenSSH sudah diuji di Ubuntu terisolasi. Verifikasi alur browser dan VPS eksternal, lalu ikuti panduan deployment produksi untuk R2, maisarinalvin, dan akarvana.
+**[IMPLEMENTASI 8/9]** Change 16 terintegrasi dengan Change 14. Installer menawarkan default `kawalops:22` setelah persetujuan izin retirement. Retirement dan OpenSSH sudah diuji di Ubuntu terisolasi. Verifikasi alur browser dan VPS eksternal, lalu ikuti panduan deployment produksi untuk R2, maisarinalvin, dan akarvana.
 
 ## 5. Struktur Direktori Standar Backend Rust (Gaya Laravel)
 
@@ -881,4 +891,4 @@ Berikut adalah daftar pertanyaan teknis yang memerlukan keputusan dari Project O
 
 18. **[DESAIN SSH TERKELOLA DISETUJUI]** Perangkat memakai private key terenkripsi lokal dan OpenSSH melalui aplikasi penghubung dengan sertifikat pendek. Device revoke menutup penerbitan segera dan sertifikat yang sudah diterbitkan mengikuti TTL sampai trust di host dilepas.
 
-19. **[VERIFIKASI RILIS CHANGE 14 DAN 16]** Cleanup systemd/OpenSSH lulus di Ubuntu terisolasi dan transisi retirement diuji lewat PostgreSQL. Verifikasi tautan browser Windows dan laporan mTLS dari VPS eksternal masih diperlukan. Aset dengan include Nginx aktif atau instalasi lama tanpa manifest dapat memerlukan cleanup manual.
+19. **[VERIFIKASI RILIS CHANGE 14 DAN 16]** Cleanup systemd/OpenSSH lulus di Ubuntu terisolasi dan transisi retirement diuji lewat PostgreSQL. Verifikasi tautan browser Windows dan laporan mTLS dari VPS eksternal masih diperlukan. Aset dengan include Nginx aktif, instalasi lama tanpa manifest, atau akun buatan installer yang masih memiliki proses aktif dapat memerlukan cleanup manual.
