@@ -3,10 +3,8 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { Loader2, Plus, Server, ShieldOff, Terminal, Trash2 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
-import {
-  useAuthoritativeDeleteAsset,
-  useAuthoritativeRevokeAgent,
-} from '../lib/mutations';
+import { useAuthoritativeDeleteAsset } from '../lib/mutations';
+import { ServerRetirementDialog } from '../components/ServerRetirement';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import {
@@ -39,7 +37,7 @@ export function ServersPage() {
   const [revokeTarget, setRevokeTarget] = useState<AssetRecord | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<AssetRecord | null>(null);
 
-  const revokeAgent = useAuthoritativeRevokeAgent();
+  const canRetire = hasPermission('agent.revoke') && hasPermission('asset.delete');
   const deleteAsset = useAuthoritativeDeleteAsset();
 
   const assetsQuery = useQuery({
@@ -183,7 +181,7 @@ export function ServersPage() {
                     <td className="px-4 py-2">{asset.environment}</td>
                     <td className="px-4 py-2">
                       <StatusBadge
-                        status={asset.status ?? asset.verification_status ?? 'registered'}
+                        status={asset.archived_at ? 'Diarsipkan' : asset.status ?? asset.verification_status ?? 'registered'}
                       />
                     </td>
                     <td className="px-4 py-2">
@@ -200,7 +198,7 @@ export function ServersPage() {
                     </td>
                     <td className="px-4 py-2 text-right">
                       <div className="inline-flex items-center gap-1.5">
-                        {asset.asset_type === 'server' && hasPermission('agent.enroll') && (
+                        {asset.asset_type === 'server' && !asset.archived_at && hasPermission('agent.enroll') && (
                           <button
                             type="button"
                             onClick={() => setOnboardingAsset(asset)}
@@ -210,19 +208,14 @@ export function ServersPage() {
                             Enroll
                           </button>
                         )}
-                        {asset.asset_type === 'server' &&
-                          asset.status === 'active' &&
-                          hasPermission('agent.revoke') && (
-                            <button
-                              type="button"
-                              onClick={() => setRevokeTarget(asset)}
-                              className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] font-medium text-amber-300 hover:bg-amber-500/20"
-                            >
-                              <ShieldOff className="h-3 w-3" />
-                              Revoke
-                            </button>
-                          )}
-                        {hasPermission('asset.delete') && (
+                        {asset.asset_type === 'server' && !asset.archived_at && canRetire && (
+                          <button type="button" onClick={() => setRevokeTarget(asset)}
+                            className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] font-medium text-amber-300 hover:bg-amber-500/20">
+                            <ShieldOff className="h-3 w-3" />
+                            Arsipkan
+                          </button>
+                        )}
+                        {asset.asset_type !== 'server' && hasPermission('asset.delete') && (
                           <button
                             type="button"
                             onClick={() => setDeleteTarget(asset)}
@@ -359,23 +352,7 @@ export function ServersPage() {
 
       <AgentOnboardingModal key={onboardingAsset?.id ?? 'closed'} asset={onboardingAsset} onClose={() => setOnboardingAsset(null)} />
 
-      {/* Pessimistic Confirmation: Revoke Agent mTLS Credentials */}
-      <ConfirmActionDialog
-        open={Boolean(revokeTarget)}
-        title={`Revoke Agent — ${revokeTarget?.name ?? ''}`}
-        description="This immediately invalidates active mTLS certificates and pending enrollment tokens for this server. Telemetry ingest will stop until re-enrolled."
-        confirmLabel="Revoke Credentials"
-        isPending={revokeAgent.isPending}
-        onCancel={() => {
-          if (!revokeAgent.isPending) setRevokeTarget(null);
-        }}
-        onConfirm={() => {
-          if (!revokeTarget) return;
-          revokeAgent.mutate(revokeTarget.id, {
-            onSuccess: () => setRevokeTarget(null),
-          });
-        }}
-      />
+      {revokeTarget && <ServerRetirementDialog asset={revokeTarget} onClose={() => setRevokeTarget(null)} />}
 
       {/* Pessimistic Confirmation: Delete Asset Permanently */}
       <ConfirmActionDialog

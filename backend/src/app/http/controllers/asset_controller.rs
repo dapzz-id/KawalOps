@@ -146,7 +146,7 @@ pub async fn update(
     ensure_writable(&mut session).await?;
     input.validate()?;
     let (old_identifier, old_environment): (String, String) =
-        sqlx::query_as("SELECT identifier, environment FROM assets WHERE id = $1 FOR UPDATE")
+        sqlx::query_as("SELECT identifier, environment FROM assets WHERE id = $1 AND archived_at IS NULL FOR UPDATE")
             .bind(id)
             .fetch_optional(&mut *session.tx)
             .await?
@@ -190,6 +190,9 @@ pub async fn delete(
     }
     let snapshot: Value = sqlx::query_scalar("SELECT jsonb_build_object('asset_id', id, 'asset_name', name, 'asset_type', asset_type, 'environment', environment, 'deleted_at', now()) FROM assets WHERE id = $1 FOR UPDATE")
         .bind(id).fetch_optional(&mut *session.tx).await?.ok_or(ApiError::NOT_FOUND)?;
+    if snapshot["asset_type"] == "server" {
+        return Err(ApiError::conflict("Archive servers using the retirement endpoint."));
+    }
     let findings: Value = sqlx::query_scalar(
         "SELECT jsonb_build_object('critical', count(*) FILTER (WHERE severity = 'critical'),
          'high', count(*) FILTER (WHERE severity = 'high'), 'medium', count(*) FILTER (WHERE severity = 'medium'),
@@ -244,8 +247,8 @@ struct TelemetryAgentRow {
 
 pub async fn telemetry(State(state): State<AppState>, mut session: AuthJwt, Path(id): Path<Uuid>) -> ApiResult<Value> {
     session.require("asset.read")?;
-    let (asset_name, asset_type, asset_status): (String, String, Option<String>) =
-        sqlx::query_as("SELECT name, asset_type, status FROM assets WHERE id = $1")
+    let (asset_name, asset_type, asset_status, archived_at): (String, String, Option<String>, Option<DateTime<Utc>>) =
+        sqlx::query_as("SELECT name, asset_type, status, archived_at FROM assets WHERE id = $1")
             .bind(id)
             .fetch_optional(&mut *session.tx)
             .await?
@@ -304,6 +307,7 @@ pub async fn telemetry(State(state): State<AppState>, mut session: AuthJwt, Path
         "name": asset_name,
         "asset_type": asset_type,
         "status": asset_status,
+        "archived_at": archived_at,
         "agent": agent.map(|a| json!({
             "id": a.id,
             "enrolled_at": a.enrolled_at,

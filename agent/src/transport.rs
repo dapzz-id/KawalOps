@@ -22,6 +22,8 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
+pub(crate) mod retirement;
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Deserialize, Serialize)]
@@ -254,16 +256,7 @@ fn configured_interval_seconds(var: &str, default: i32, min: i32, max: i32) -> i
         .clamp(min, max)
 }
 
-pub async fn run() -> Result<()> {
-    let mode = parse_agent_mode_args(env::args().skip(1))?;
-    let remediation_pubkey_hex = env::var("KAWALOPS_AGENT_REMEDIATION_PUBKEY")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| s.len() == 64 && s.bytes().all(|byte| byte.is_ascii_hexdigit()));
-    let remediation_key_fingerprint = remediation_pubkey_hex
-        .as_ref()
-        .map(|key| format!("{:x}", Sha256::digest(key.to_ascii_lowercase())));
-
+fn configured_origin() -> Result<Url> {
     let origin = Url::parse(&env::var("KAWALOPS_AGENT_ORIGIN")?)?;
     if origin.scheme() != "https"
         || origin.host_str().is_none()
@@ -275,6 +268,20 @@ pub async fn run() -> Result<()> {
     {
         return Err("KAWALOPS_AGENT_ORIGIN must be an HTTPS origin".into());
     }
+    Ok(origin)
+}
+
+pub async fn run() -> Result<()> {
+    let mode = parse_agent_mode_args(env::args().skip(1))?;
+    let remediation_pubkey_hex = env::var("KAWALOPS_AGENT_REMEDIATION_PUBKEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.len() == 64 && s.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let remediation_key_fingerprint = remediation_pubkey_hex
+        .as_ref()
+        .map(|key| format!("{:x}", Sha256::digest(key.to_ascii_lowercase())));
+
+    let origin = configured_origin()?;
 
     let heartbeat_interval_secs =
         configured_interval_seconds("KAWALOPS_AGENT_HEARTBEAT_SECONDS", 30, 30, 60);
@@ -331,52 +338,6 @@ pub async fn run() -> Result<()> {
     let mut last_inventory_at: Option<std::time::Instant> = None;
 
     loop {
-        if rotate_due(&credential.certificate)? {
-            let pending = match load::<PendingRotation>(&pending_path, 32_768)? {
-                Some(pending) => pending,
-                None => {
-                    let (key, csr) = request_key()?;
-                    let pending = PendingRotation { key, csr };
-                    save(&pending_path, &pending)?;
-                    pending
-                }
-            };
-            let rotation = post::<Rotation>(
-                &transport,
-                origin.join(&format!("{endpoint}/rotate"))?,
-                &json!({"csr": pending.csr}),
-            )
-            .await;
-            let Ok(reply) = rotation else {
-                eprintln!("kawalops-agent: certificate rotation failed");
-                tokio::time::sleep(Duration::from_secs(15)).await;
-                continue;
-            };
-            let value = Credential {
-                key: pending.key,
-                certificate: reply.certificate,
-                ..credential
-            };
-            let next_client = client(Some(&value))?;
-            save(&path, &value)?;
-            transport = next_client;
-            credential = value;
-            let confirm: Result<serde_json::Value> = post(
-                &transport,
-                origin.join(&format!("{endpoint}/confirm"))?,
-                &json!({}),
-            )
-            .await;
-            if confirm.is_err() {
-                eprintln!("kawalops-agent: rotated certificate confirmation deferred");
-            }
-        }
-        match fs::remove_file(&pending_path) {
-            Ok(()) => fs::File::open(&directory)?.sync_all()?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-
         // 1. Collect and ship host health telemetry every 30-60 seconds (+ outbound polling for signed jobs)
         match collector.collect_metrics(heartbeat_interval_secs) {
             Ok(metrics) => {
@@ -390,6 +351,7 @@ pub async fn run() -> Result<()> {
                         obj.insert("managed_ssh_issuer".into(), profile);
                     }
                     obj.insert("remediation_mode".to_string(), json!(mode.as_str()));
+                    obj.insert("retirement_ready".into(), json!(retirement::ready()));
                     if let Some(ssh_host) = installed_ssh_host() {
                         obj.insert("ssh_host".into(), ssh_host);
                     }
@@ -407,6 +369,21 @@ pub async fn run() -> Result<()> {
                 .await
                 {
                     Ok(reply) => {
+                        if let Some(value) = reply.get("retirement_task") {
+                            if let (Ok(task), Some(key)) = (serde_json::from_value(value.clone()), remediation_pubkey_hex.as_deref()) {
+                                match retirement::dispatch(task, &credential, key) {
+                                    retirement::Dispatch::Started => tokio::time::sleep(Duration::from_secs(125)).await,
+                                    retirement::Dispatch::Rejected(id) => {
+                                        retirement::report(&transport, &origin, &endpoint, id, "local_permission_missing", &retirement::Cleanup::default()).await?;
+                                    }
+                                    retirement::Dispatch::Invalid => {
+                                        eprintln!("kawalops-agent: tugas uninstall ditolak karena tidak valid.");
+                                    }
+                                }
+                            }
+                            tokio::time::sleep(Duration::from_secs(heartbeat_interval_secs as u64)).await;
+                            continue;
+                        }
                         if inventory_due { last_inventory_at = Some(std::time::Instant::now()); }
                         if let Some(requests) = reply.get("managed_ssh_requests").and_then(|value| value.as_array()) {
                             for value in requests.iter().take(2) {
@@ -501,6 +478,52 @@ pub async fn run() -> Result<()> {
             Err(err) => {
                 eprintln!("kawalops-agent: metrics collection failed: {err}");
             }
+        }
+
+        if rotate_due(&credential.certificate)? {
+            let pending = match load::<PendingRotation>(&pending_path, 32_768)? {
+                Some(pending) => pending,
+                None => {
+                    let (key, csr) = request_key()?;
+                    let pending = PendingRotation { key, csr };
+                    save(&pending_path, &pending)?;
+                    pending
+                }
+            };
+            let rotation = post::<Rotation>(
+                &transport,
+                origin.join(&format!("{endpoint}/rotate"))?,
+                &json!({"csr": pending.csr}),
+            )
+            .await;
+            let Ok(reply) = rotation else {
+                eprintln!("kawalops-agent: certificate rotation failed");
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                continue;
+            };
+            let value = Credential {
+                key: pending.key,
+                certificate: reply.certificate,
+                ..credential
+            };
+            let next_client = client(Some(&value))?;
+            save(&path, &value)?;
+            transport = next_client;
+            credential = value;
+            let confirm: Result<serde_json::Value> = post(
+                &transport,
+                origin.join(&format!("{endpoint}/confirm"))?,
+                &json!({}),
+            )
+            .await;
+            if confirm.is_err() {
+                eprintln!("kawalops-agent: rotated certificate confirmation deferred");
+            }
+        }
+        match fs::remove_file(&pending_path) {
+            Ok(()) => fs::File::open(&directory)?.sync_all()?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
 
         // 2. Collect SBOM diff & CIS read-only audit on startup and periodic audit intervals

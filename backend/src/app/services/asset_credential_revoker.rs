@@ -19,18 +19,7 @@ pub async fn revoke_agent_credentials(
     tx: &mut Transaction<'_, Postgres>,
     asset_id: Uuid,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM managed_ssh_connections WHERE asset_id = $1")
-        .bind(asset_id)
-        .execute(&mut **tx)
-        .await?;
-    sqlx::query("UPDATE managed_ssh_devices SET revoked_at = now() WHERE asset_id = $1 AND revoked_at IS NULL")
-        .bind(asset_id)
-        .execute(&mut **tx)
-        .await?;
-    sqlx::query("DELETE FROM managed_ssh_enrollment_challenges WHERE asset_id = $1")
-        .bind(asset_id)
-        .execute(&mut **tx)
-        .await?;
+    revoke_managed_ssh(tx, asset_id).await?;
     sqlx::query(
         "UPDATE agent_enrollment_tokens SET revoked_at = now()
          WHERE asset_id = $1 AND revoked_at IS NULL AND consumed_at IS NULL",
@@ -51,5 +40,25 @@ pub async fn revoke_agent_credentials(
     .bind(asset_id)
     .execute(&mut **tx)
     .await?;
+    Ok(())
+}
+
+/// Close the user-facing SSH grant while keeping the agent mTLS retirement channel intact.
+pub async fn revoke_managed_ssh(
+    tx: &mut Transaction<'_, Postgres>,
+    asset_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM managed_ssh_connections WHERE asset_id = $1")
+        .bind(asset_id)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("UPDATE managed_ssh_devices SET revoked_at = now() WHERE asset_id = $1 AND revoked_at IS NULL")
+        .bind(asset_id)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("DELETE FROM managed_ssh_enrollment_challenges WHERE asset_id = $1")
+        .bind(asset_id)
+        .execute(&mut **tx)
+        .await?;
     Ok(())
 }

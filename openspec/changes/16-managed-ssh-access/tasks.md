@@ -12,8 +12,8 @@
 
 ## 3. Retirement
 
-- [ ] 3.1 Integrasikan penghentian penerbitan dan pembersihan artefak milik KawalOps dengan Change 14, termasuk jadwal kedaluwarsa, host offline, status terminal, dan audit append-only.
-- [ ] 3.2 Verifikasi pembersihan artefak dan efek pada koneksi baru maupun koneksi yang sudah terbuka, serta akses lokal darurat administrator.
+- [x] 3.1 Integrasikan penghentian penerbitan dan pembersihan artefak milik KawalOps dengan Change 14, termasuk jadwal kedaluwarsa, host offline, status terminal, dan audit append-only.
+- [x] 3.2 Verifikasi pembersihan artefak dan efek pada koneksi baru maupun koneksi yang sudah terbuka, serta akses lokal darurat administrator.
 
 ## 4. Verifikasi dan Rilis
 

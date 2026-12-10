@@ -9,6 +9,7 @@ import { ToastProvider } from '../context/ToastContext';
 import { AuthPage } from '../pages/AuthPage';
 import { AgentOnboardingModal } from '../components/AgentOnboardingModal';
 import { ServerSshPanel } from '../components/ServerSshPanel';
+import { ServerRetirementDialog } from '../components/ServerRetirement';
 import { AgentExecutionControl } from '../components/AgentExecutionControl';
 import { FindingsPage } from '../pages/FindingsPage';
 import { BillingPage } from '../pages/BillingPage';
@@ -148,6 +149,34 @@ afterEach(() => {
 });
 
 describe('KawalOps Web SPA UX & Security Guardrails', () => {
+  it('requires MFA and waits for the server retirement response', async () => {
+    let respond!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => { respond = resolve; });
+    const fetchMock = vi.fn<typeof fetch>().mockReturnValueOnce(pending);
+    vi.stubGlobal('fetch', fetchMock);
+    const onClose = vi.fn();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <ServerRetirementDialog asset={{ id: 'host-a', name: 'Host A' }} onClose={onClose} />
+      </QueryClientProvider>,
+    );
+    expect(screen.getByRole('dialog')).toHaveTextContent('Host A');
+    const confirm = screen.getByRole('button', { name: 'Uninstall & Arsipkan' });
+    expect(confirm).toBeDisabled();
+    fireEvent.change(screen.getByLabelText('Kode MFA'), { target: { value: '123456' } });
+    fireEvent.click(confirm);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    expect(extractUrl(fetchMock.mock.calls[0][0])).toContain('/api/v1/assets/host-a/retirement');
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({
+      action: 'uninstall', confirmed: true, mfa_code: '123456',
+    });
+    expect(confirm).toBeDisabled();
+    expect(onClose).not.toHaveBeenCalled();
+    respond(jsonResponse(envelope({ status: 'pending', result_code: null })));
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+  });
+
   it('opens a finding from the list and restores focus after the panel closes', async () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = extractUrl(input);

@@ -301,7 +301,7 @@ impl SubscriptionQuotaGuard {
     ) -> Result<(), ApiError> {
         let entitlement = Self::ensure_writable(tx, tenant_id).await?;
         let count: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM assets WHERE asset_type = $1 AND status IS DISTINCT FROM 'revoked'",
+            "SELECT count(*) FROM assets WHERE asset_type = $1 AND archived_at IS NULL AND status IS DISTINCT FROM 'revoked'",
         )
         .bind(asset_type)
         .fetch_one(&mut **tx)
@@ -734,7 +734,7 @@ impl SubscriptionQuotaGuard {
         let period_month = current_utc_month_start();
 
         let server_agents_used: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM assets WHERE asset_type = 'server' AND status IS DISTINCT FROM 'revoked'",
+            "SELECT count(*) FROM assets WHERE asset_type = 'server' AND archived_at IS NULL AND status IS DISTINCT FROM 'revoked'",
         )
         .fetch_one(&mut **tx)
         .await?;

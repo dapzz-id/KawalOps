@@ -19,3 +19,6 @@ tokio = { version = "1", features = ["macros", "rt", "time"] }
 rcgen = "0.13"
 x509-parser = "0.16"
 flate2 = "1"
+
+[dev-dependencies]
+tempfile = "3"

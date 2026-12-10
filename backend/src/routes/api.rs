@@ -137,6 +137,11 @@ pub fn router() -> Router<AppState> {
                 .post(crate::app::http::controllers::server_domains_controller::import),
         )
         .route(
+            "/api/v1/assets/:id/retirement",
+            get(crate::app::http::controllers::agent_retirement_controller::status)
+                .post(crate::app::http::controllers::agent_retirement_controller::begin),
+        )
+        .route(
             "/api/v1/assets/:id/telemetry",
             get(asset_controller::telemetry),
         )

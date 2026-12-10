@@ -34,6 +34,7 @@ pub async fn mark_offline(tx: &mut Transaction<'_, Postgres>) -> Result<u64, sql
 }
 
 pub async fn sweep(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT expire_agent_retirements()").execute(pool).await?;
     let mut cursor: Option<Uuid> = None;
     loop {
         let tenants: Vec<Uuid> = sqlx::query_scalar(

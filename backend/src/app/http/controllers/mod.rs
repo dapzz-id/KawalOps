@@ -1,4 +1,5 @@
 pub mod agent_controller;
+pub mod agent_retirement_controller;
 pub mod asset_controller;
 pub mod auth_controller;
 pub mod billing_controller;

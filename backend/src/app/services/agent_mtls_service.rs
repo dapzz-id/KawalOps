@@ -65,7 +65,7 @@ pub async fn issue_enrollment_token(
     let created = sqlx::query(
         "INSERT INTO agent_enrollment_tokens (tenant_id, asset_id, token_hash, expires_at)
          SELECT tenant_id, id, digest($2::text, 'sha256'), now() + interval '15 minutes'
-         FROM assets WHERE id = $1 AND asset_type = 'server' AND status = 'pending_enrollment'",
+         FROM assets WHERE id = $1 AND asset_type = 'server' AND status = 'pending_enrollment' AND archived_at IS NULL",
     )
     .bind(asset_id)
     .bind(&token)

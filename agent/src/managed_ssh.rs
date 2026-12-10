@@ -187,6 +187,26 @@ mod tests {
     }
 
     #[test]
+    fn rolls_back_ssh_dropin_when_validation_fails_and_preserves_customer_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let dropin = dir.path().join("00-kawalops-managed-ssh.conf");
+        let backup = dir.path().join("kawalops-backup");
+        let customer = dir.path().join("customer-authorized-keys");
+        std::fs::write(&dropin, b"managed").unwrap();
+        std::fs::write(&customer, b"customer").unwrap();
+        let mut calls = 0;
+        assert!(!remove_dropin_with_rollback(&dropin, &backup, || {
+            calls += 1;
+            calls == 2
+        }));
+        assert_eq!(std::fs::read(&dropin).unwrap(), b"managed");
+        assert!(!backup.exists());
+        assert!(remove_dropin_with_rollback(&dropin, &backup, || true));
+        assert!(!dropin.exists());
+        assert_eq!(std::fs::read(&customer).unwrap(), b"customer");
+    }
+
+    #[test]
     fn issues_only_the_signed_device_scope_and_never_extends_expiry() {
         let key = Ed25519KeyPair::from_seed_unchecked(&[4; 32]).unwrap();
         let tenant_id = Uuid::from_u128(42);
@@ -240,4 +260,28 @@ mod tests {
         request.username = "root".into();
         assert!(issue(&scope, &request, &ca, 1_000_000).is_err());
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn remove_dropin_with_rollback(
+    active: &std::path::Path,
+    backup: &std::path::Path,
+    mut validate_and_reload: impl FnMut() -> bool,
+) -> bool {
+    use std::fs;
+    // The caller verified the root-owned file. Never replace an existing backup.
+    if fs::hard_link(active, backup).is_err() {
+        return false;
+    }
+    if fs::remove_file(active).is_err() {
+        let _ = fs::remove_file(backup);
+        return false;
+    }
+    if validate_and_reload() {
+        return fs::remove_file(backup).is_ok();
+    }
+    if fs::hard_link(backup, active).is_ok() && validate_and_reload() {
+        let _ = fs::remove_file(backup);
+    }
+    false
 }

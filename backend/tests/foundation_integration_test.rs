@@ -677,6 +677,23 @@ async fn control_plane_http_enforces_mfa_roles_and_tenant_rls() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
+    let (status, _) = request(
+        &app,
+        "POST",
+        &format!("/api/v1/assets/{asset_b}/retirement"),
+        Some(switched),
+        json!({"action":"revoke_now","confirmed":true,"mfa_code":"000000"}),
+    ).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = request(
+        &app,
+        "POST",
+        &format!("/api/v1/assets/{asset_b}/retirement"),
+        Some(token),
+        json!({"action":"revoke_now","confirmed":true,"mfa_code":"000000"}),
+    ).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
     let asset_input = json!({"asset_type":"server", "name":"Test A", "identifier":"server-a", "environment":"Production"});
     let (status, asset) = request(
         &app,
@@ -822,7 +839,7 @@ async fn control_plane_http_enforces_mfa_roles_and_tenant_rls() {
         json!({"confirm":true}),
     )
     .await;
-    assert_eq!(deleted, StatusCode::OK, "{response}");
+    assert_eq!(deleted, StatusCode::CONFLICT, "{response}");
     let (read, _) = request(
         &app,
         "GET",
@@ -831,7 +848,7 @@ async fn control_plane_http_enforces_mfa_roles_and_tenant_rls() {
         Value::Null,
     )
     .await;
-    assert_eq!(read, StatusCode::NOT_FOUND);
+    assert_eq!(read, StatusCode::OK);
 
     let (reset, body) = request(
         &app,
@@ -4473,15 +4490,141 @@ async fn remediation_allowlisted_mfa_rbac_quota_mtls_dispatch_and_rollback_audit
     let (status, _) = authed(&app, "POST", &connect, Some(&owner_token), Some(json!({"device_id":device}))).await;
     assert_eq!(status, StatusCode::CONFLICT);
 
-    let (status, revoked) = authed(&app, "POST", &format!("{base}/revoke"), Some(&owner_token), None).await;
-    assert_eq!(status, StatusCode::OK, "{revoked}");
-    let mut tx = begin_tenant_rls_transaction(&pool, tenant).await.unwrap();
-    let revoked: bool = sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM managed_ssh_devices WHERE id = $1")
-        .bind(device).fetch_one(&mut *tx).await.unwrap();
-    assert!(revoked);
-    let (status, _) = authed(&app, "GET", &connection, Some(&owner_token), None).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
 
+    // Queue a ticket on the replacement, then retire the host before it can issue anything.
+    let (status, replacement_pending) = authed(&app, "POST", &connect, Some(&owner_token),
+        Some(json!({"device_id":replacement}))).await;
+    assert_eq!(status, StatusCode::OK, "{replacement_pending}");
+    let replacement_conn = format!("{connect}/{}", replacement_pending["data"]["id"].as_str().unwrap());
+    let readiness = json!({
+        "interval_seconds":30,"cpu_usage_pct":12.0,"ram_usage_pct":40.0,"disk_usage_pct":35.0,
+        "disk_read_bps":100,"disk_write_bps":200,"load_avg_1m":0.25,"services_healthy":true,
+        "remediation_key_fingerprint":signer.public_key_fingerprint(),"retirement_ready":true,
+        "managed_ssh_issuer":{
+            "username":"ops","port":22,"host_public_key":host_key.public_key().to_openssh().unwrap(),
+            "host_key_fingerprint":host_key.fingerprint(HashAlg::Sha256).to_string(),
+            "ca_fingerprint":cert_ca.fingerprint(HashAlg::Sha256).to_string()
+        }
+    });
+    let (status, heartbeat_result) = agent_call(&app, &heartbeat, &proxy_secret, Some(managed_cert), readiness.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{heartbeat_result}");
+    let fresh = fresh_code(&pool, tenant, claims.sub, &totp_secret).await;
+    let archive_path = format!("/api/v1/assets/{pending_server}/retirement");
+    let (status, managed_retirement) = authed(&app, "POST", &archive_path, Some(&owner_token),
+        Some(json!({"action":"uninstall","confirmed":true,"mfa_code":fresh}))).await;
+    assert_eq!(status, StatusCode::OK, "{managed_retirement}");
+    assert_eq!(managed_retirement["data"]["status"], "pending");
+    let (status, retirement_hb) = agent_call(&app, &heartbeat, &proxy_secret, Some(managed_cert), readiness).await;
+    assert_eq!(status, StatusCode::OK, "{retirement_hb}");
+    assert_eq!(retirement_hb["data"]["retirement_task"]["id"], managed_retirement["data"]["id"]);
+    assert!(retirement_hb["data"].get("managed_ssh_requests").is_none());
+    let (status, _) = agent_call(&app, &format!("{managed_path}/ssh/report"), &proxy_secret, Some(managed_cert),
+        json!({"id":connection_id,"certificate":cert})).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = authed(&app, "GET", &replacement_conn, Some(&owner_token), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = authed(&app, "POST", &connect, Some(&owner_token), Some(json!({"device_id":replacement}))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let mut tx = begin_tenant_rls_transaction(&pool, tenant).await.unwrap();
+    let active_devices: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM managed_ssh_devices WHERE asset_id = $1 AND revoked_at IS NULL",
+    ).bind(pending_server).fetch_one(&mut *tx).await.unwrap();
+    let tickets: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM managed_ssh_connections WHERE asset_id = $1",
+    ).bind(pending_server).fetch_one(&mut *tx).await.unwrap();
+    assert_eq!((active_devices, tickets), (0, 0));
+    tx.rollback().await.unwrap();
+
+    let hb = json!({
+        "interval_seconds": 30, "cpu_usage_pct": 12.0, "ram_usage_pct": 40.0,
+        "disk_usage_pct": 35.0, "disk_read_bps": 100, "disk_write_bps": 200,
+        "load_avg_1m": 0.25, "services_healthy": true, "retirement_ready": true,
+        "remediation_key_fingerprint": signer.public_key_fingerprint()
+    });
+    let (status, reply) = agent_call(&app, &heartbeat_path, &proxy_secret, Some(&client_cert_pem), hb.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let retirement_path = format!("/api/v1/assets/{server_asset_id}/retirement");
+    let (status, _) = authed(&app, "POST", &retirement_path, Some(&owner_token),
+        Some(json!({"action":"uninstall","confirmed":false,"mfa_code":"000000"}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = authed(&app, "POST", &retirement_path, Some(&owner_token),
+        Some(json!({"action":"uninstall","confirmed":true,"mfa_code":"invalid"}))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let mfa = fresh_code(&pool, tenant, claims.sub, &totp_secret).await;
+    let request = json!({"action":"uninstall","confirmed":true,"mfa_code":mfa});
+    let (status, archive) = authed(&app, "POST", &retirement_path, Some(&owner_token), Some(request.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{archive}");
+    assert_eq!(archive["data"]["status"], "pending");
+    let (status, replay) = authed(&app, "POST", &retirement_path, Some(&owner_token), Some(request)).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(archive["data"], replay["data"]);
+
+    let mut other = begin_tenant_rls_transaction(&pool, Uuid::new_v4()).await.unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_retirements WHERE asset_id = $1")
+        .bind(server_asset_id).fetch_one(&mut *other).await.unwrap();
+    assert_eq!(count, 0);
+    other.rollback().await.unwrap();
+
+    let (status, archived) = authed(&app, "GET", &format!("/api/v1/assets/{server_asset_id}"), Some(&owner_token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(archived["data"]["archived_at"].is_string());
+    let (status, report) = agent_call(&app, &heartbeat_path.replace("/heartbeat", "/confirm"),
+        &proxy_secret, Some(&client_cert_pem), json!({})).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{report}");
+
+    let (status, retirement) = agent_call(&app, &heartbeat_path, &proxy_secret, Some(&client_cert_pem), hb.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{retirement}");
+    let task = &retirement["data"]["retirement_task"];
+    assert_eq!(task["id"], archive["data"]["id"]);
+    assert_eq!(task["agent_id"], agent_id.to_string());
+    assert_eq!(task["tenant_id"], tenant.to_string());
+    let id = task["id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(task["signature"], signer.sign_job(id, tenant, agent_id, "agent.retire", "{}",
+        task["nonce"].as_str().unwrap(), task["expires_at"].as_i64().unwrap()));
+    let report_path = heartbeat_path.replace("/heartbeat", "/retirement/report");
+    let cleanup = json!({"service":true,"credentials":true,"grants":true,"web_artifacts":true});
+    let (status, report) = agent_call(&app, &report_path, &proxy_secret, Some(&client_cert_pem),
+        json!({"id": Uuid::new_v4(), "result":"cleaned", "cleanup": cleanup})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{report}");
+    let (status, report) = agent_call(&app, &report_path, &proxy_secret, Some(&client_cert_pem),
+        json!({"id": id, "result":"cleaned", "cleanup": cleanup})).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let (status, _) = agent_call(&app, &heartbeat_path, &proxy_secret, Some(&client_cert_pem), hb).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (_, result) = authed(&app, "GET", &retirement_path, Some(&owner_token), None).await;
+    assert_eq!(result["data"]["status"], "cleaned");
+    let mut tx = begin_tenant_rls_transaction(&pool, tenant).await.unwrap();
+    let evidence: Value = sqlx::query_scalar(
+        "SELECT details->'cleanup' FROM audit_logs WHERE action = 'agent.retirement_reported' AND target_id = $1",
+    ).bind(server_asset_id).fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(evidence, cleanup);
+    let expired_asset: Uuid = sqlx::query_scalar(
+        "INSERT INTO assets (tenant_id, name, identifier, asset_type, environment, status, archived_at)
+         VALUES ($1, 'Offline host', '10.0.20.11', 'server', 'Production', 'revoked', now()) RETURNING id",
+    ).bind(tenant).fetch_one(&mut *tx).await.unwrap();
+    let expired_agent: Uuid = sqlx::query_scalar(
+        "INSERT INTO server_agents (tenant_id, asset_id, retirement_only)
+         VALUES ($1, $2, true) RETURNING id",
+    ).bind(tenant).bind(expired_asset).fetch_one(&mut *tx).await.unwrap();
+    sqlx::query(
+        "INSERT INTO agent_certificates (tenant_id, agent_id, fingerprint, expires_at)
+         VALUES ($1, $2, decode(repeat('a1', 32), 'hex'), now() + interval '1 day')",
+    ).bind(tenant).bind(expired_agent).execute(&mut *tx).await.unwrap();
+    sqlx::query(
+        "INSERT INTO agent_retirements (tenant_id, asset_id, agent_id, requested_by, status, nonce, signature, expires_at)
+         VALUES ($1, $2, $3, $4, 'pending', 'fixture', 'fixture', now() - interval '1 second')",
+    ).bind(tenant).bind(expired_asset).bind(expired_agent).bind(claims.sub).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let expired: i64 = sqlx::query_scalar("SELECT expire_agent_retirements()").fetch_one(&pool).await.unwrap();
+    assert_eq!(expired, 1);
+    let mut tx = begin_tenant_rls_transaction(&pool, tenant).await.unwrap();
+    let (status, reason, revoked): (String, String, bool) = sqlx::query_as(
+        "SELECT r.status, r.result_code, c.revoked_at IS NOT NULL
+         FROM agent_retirements r JOIN agent_certificates c ON (c.tenant_id, c.agent_id) = (r.tenant_id, r.agent_id)
+         WHERE r.asset_id = $1",
+    ).bind(expired_asset).fetch_one(&mut *tx).await.unwrap();
+    assert_eq!((status.as_str(), reason.as_str(), revoked), ("manual_required", "window_expired", true));
     tx.rollback().await.unwrap();
 
 

@@ -21,6 +21,22 @@ Perbarui biner melalui rilis yang sudah diverifikasi. Ambil public key remediasi
 
 Pasang `KAWALOPS_AGENT_REMEDIATION_PUBKEY=<public key hex>` secara atomik di berkas root-owned `/etc/kawalops-agent/remediation-public.env` dengan mode `0600`. Tambahkan `EnvironmentFile=/etc/kawalops-agent/remediation-public.env` melalui drop-in systemd bila unit lama belum memuatnya. Untuk rotasi, jeda remediasi dengan mengembalikan agent terkait ke `--mode=readonly`, ganti signer Control Plane serta pin lokal, lalu cek kecocokan key melalui heartbeat. Hapus variabel key lama dari konfigurasi lokal setelah pin baru terpasang.
 
+## Arsipkan Server dan lepas agent
+
+Pada Control Plane `maisarinalvin`, terapkan migrasi `20261209000020_retire_agent_and_archive_server.sql` lewat deployment backend, perbarui SPA, dan terbitkan installer serta biner agent bertanda tangan dari revisi yang sama di R2. Setel `AGENT_RELEASE_VERSION` ke prefix yang sudah terisi lengkap. Pertahankan pin Ed25519 yang cocok dengan signer aktif.
+
+Di VPS tujuan, jalankan perintah enroll atau update dari dashboard. Saat terminal menampilkan **Izinkan uninstall agent dari dashboard dengan MFA?**, ketik **ya** untuk memasang helper systemd dan izin Polkit lokal. Setelah heartbeat berikutnya, operator dengan izin **agent.revoke** dan **asset.delete** dapat membuka **Server → Arsipkan**, pilih **Uninstall & Arsipkan**, lalu masukkan kode MFA baru. Lakukan verifikasi pertama pada host staging yang terpisah. Pencabutan berlaku pada akses KawalOps. Koneksi OpenSSH yang sudah dibuka dari perangkat operator tetap dikendalikan oleh server SSH.
+
+Detail server menampilkan hasil pembersihan hingga 15 menit. **Cabut Akses Sekarang** menutup jendela itu segera. Jika host melewati jendela dalam keadaan offline, tidak memberi izin lokal, atau belum mengirim hasil, periksa VPS melalui akses admin biasa. Cek layanan dan jejak lokal tanpa menampilkan isi berkas lingkungan atau identitas mTLS.
+
+```bash
+sudo systemctl status kawalops-agent.service kawalops-agent-retirement.service --no-pager
+sudo journalctl -u kawalops-agent-retirement.service -n 50 --no-pager
+sudo ls -ld /usr/local/bin/kawalops-agent /etc/kawalops-agent /var/lib/kawalops-agent
+```
+
+Jika agent masih aktif, hentikan dengan `sudo systemctl disable --now kawalops-agent.service`. Tinjau unit dan drop-in agent, aturan Polkit, state agent, dan biner di atas sebelum menghapus komponen yang dimiliki instalasi KawalOps. Untuk Nginx, pertahankan hardening yang aktif dengan memindahkan directive ke konfigurasi pelanggan dan mengubah rujukan include yang sesuai. Simpan salinan konfigurasi, jalankan `sudo nginx -t`, lalu reload hanya jika lolos. Pulihkan salinan jika validasi gagal. Simpan riwayat arsip dan audit di Control Plane.
+
 ### Otorisasi virtual host
 
 1. Verifikasi bahwa unit Nginx menggunakan konfigurasi default `/etc/nginx/nginx.conf`. Buat direktori `/etc/nginx/kawalops-managed` milik `root:kawalops-agent` dengan mode `0750`. Buat berkas `akarvana.com.conf` di direktori tersebut dengan pemilik yang sama, mode `0640`, dan isi persis `# KawalOps managed clickjacking defense` dan newline.

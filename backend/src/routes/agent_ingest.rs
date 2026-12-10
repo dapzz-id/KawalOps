@@ -8,6 +8,10 @@ use crate::bootstrap::app_state::AppState;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/agent/v1/:tenant/:agent/ssh/report", post(crate::app::http::controllers::managed_ssh_controller::report))
+        .route(
+            "/agent/v1/:tenant/:agent/retirement/report",
+            post(crate::app::http::controllers::agent_retirement_controller::report),
+        )
         .route("/agent/v1/enroll", post(agent_controller::enroll))
         .route(
             "/agent/v1/:tenant/:agent/rotate",

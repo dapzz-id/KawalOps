@@ -9,12 +9,18 @@ offer_managed_ssh() (
   local socket=/etc/systemd/system/kawalops-ssh-issuer.socket
   local unit=/etc/systemd/system/kawalops-ssh-issuer@.service
   local state=/var/lib/kawalops-ssh-issuer
-  local stage service file local_key served_key host_fp ca_fp
+  local manifest=/etc/ssh/kawalops-managed-ssh-manifest
+  local stage file local_key served_key host_fp ca_fp issuer_uid
   local issuer_user=kawalops-ssh-issuer
   local -a installed=()
+  local manifest_temp=""
   local wrote_account=0 wrote_state=0 keep=0
   umask 077
   if [ -f "${profile}" ] && [ ! -L "${profile}" ] && systemctl is-active --quiet kawalops-ssh-issuer.socket; then
+    if [ ! -f "${manifest}" ]; then
+      echo '[INFO] Penerbit SSH lama masih aktif. Cleanup host mungkin perlu dikerjakan manual.' >&2
+      return 0
+    fi
     echo '[OK] Penerbit SSH KawalOps sudah aktif.'
     return 0
   fi
@@ -25,7 +31,7 @@ offer_managed_ssh() (
     echo '[INFO] SSH terkelola memerlukan OpenSSH yang aktif melalui ssh.service.' >&2
     return 1
   fi
-  for file in "${trust}" "${profile}" "${config}" "${dropin}" "${socket}" "${unit}" "${state}"; do
+  for file in "${trust}" "${profile}" "${config}" "${dropin}" "${socket}" "${unit}" "${state}" "${manifest}"; do
     if [ -e "${file}" ] || [ -L "${file}" ]; then
       echo '[INFO] Komponen SSH terkelola sudah ada. Periksa instalasi sebelumnya secara lokal.' >&2
       return 1
@@ -65,6 +71,7 @@ offer_managed_ssh() (
   stage="$(mktemp -d "${TMP_DIR}/kawalops-ssh.XXXXXX")" || return 1
   # Only remove components this invocation installed. Preserve the existing SSH keys and files.
   rollback_managed_ssh() {
+    [ -z "${manifest_temp}" ] || rm -f -- "${manifest_temp}"
     [ "${keep}" -eq 0 ] || return
     [ "${#installed[@]}" -ne 0 ] || [ "${wrote_account}" -ne 0 ] || return
     if [ -e "${socket}" ] && [ "${#installed[@]}" -ne 0 ]; then
@@ -121,6 +128,16 @@ offer_managed_ssh() (
     systemctl daemon-reload &&
     systemctl enable --now kawalops-ssh-issuer.socket &&
     systemctl reload ssh.service || return 1
+  issuer_uid="$(id -u "${issuer_user}")" || return 1
+  manifest_temp="$(mktemp /etc/ssh/.kawalops-ssh-manifest.XXXXXX)" || return 1
+  {
+    printf 'v1
+%s
+' "${issuer_uid}"
+    sha256sum "${trust}" "${profile}" "${config}" "${dropin}" "${socket}" "${unit}" | awk '{print $1}'
+  } > "${manifest_temp}" || return 1
+  ln -T -- "${manifest_temp}" "${manifest}" || return 1
+  installed+=("${manifest}")
   keep=1
   echo '[OK] Penerbit SSH lokal terpasang. Tunggu heartbeat agent.'
 )

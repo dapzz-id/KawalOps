@@ -100,7 +100,7 @@ pub async fn issue_token(
     let hash = if let Some(passphrase) = options.ssh_passphrase {
         validate_passphrase(&passphrase)?;
         let hostname: String = sqlx::query_scalar(
-            "SELECT identifier FROM assets WHERE id = $1 AND asset_type = 'server' AND status = 'pending_enrollment' FOR UPDATE",
+            "SELECT identifier FROM assets WHERE id = $1 AND asset_type = 'server' AND status = 'pending_enrollment' AND archived_at IS NULL FOR UPDATE",
         ).bind(asset).fetch_optional(&mut *session.tx).await?.ok_or(ApiError::NOT_FOUND)?;
         if !valid_ssh_host(&hostname.trim().to_ascii_lowercase()) {
             return Err(ApiError::invalid("Server identifier must be an SSH hostname or IP address"));
@@ -283,7 +283,7 @@ pub async fn revoke(mut session: AuthJwt, Path(asset): Path<Uuid>) -> ApiResult<
     session.require("agent.revoke")?;
     ensure_writable(&mut session).await?;
     let id: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM assets WHERE id = $1 AND asset_type = 'server' FOR UPDATE",
+        "SELECT id FROM assets WHERE id = $1 AND asset_type = 'server' AND archived_at IS NULL FOR UPDATE",
     )
     .bind(asset)
     .fetch_optional(&mut *session.tx)
@@ -408,7 +408,7 @@ pub async fn enroll(
     let asset: Option<Uuid> = sqlx::query_scalar(
         "SELECT a.id FROM assets a JOIN agent_enrollment_tokens t ON (t.tenant_id, t.asset_id) = (a.tenant_id, a.id)
          WHERE t.token_hash = digest($1::text, 'sha256') AND t.expires_at > now()
-           AND t.consumed_at IS NULL AND t.revoked_at IS NULL AND a.status = 'pending_enrollment' FOR UPDATE OF a",
+           AND t.consumed_at IS NULL AND t.revoked_at IS NULL AND a.status = 'pending_enrollment' AND a.archived_at IS NULL FOR UPDATE OF a",
     ).bind(&input.token).fetch_optional(&mut *tx).await?;
     let asset = asset.ok_or(UNAUTHORIZED)?;
     SubscriptionQuotaGuard::enforce_active_agent_enrollment_quota(&mut tx, input.tenant_id).await?;
@@ -467,7 +467,7 @@ impl AgentAuth {
     }
 }
 
-pub(super) async fn authenticated(
+pub(crate) async fn authenticated_agent(
     state: &AppState,
     headers: &HeaderMap,
     tenant: Uuid,
@@ -501,6 +501,24 @@ pub(super) async fn authenticated(
     let pool = state.db_pool.as_ref().ok_or(UNAVAILABLE)?;
     let mut tx = begin_tenant_rls_transaction(pool, tenant).await?;
     if !mtls::accept_certificate(&mut tx, agent, &fingerprint).await? {
+        return Err(UNAUTHORIZED);
+    }
+    Ok((tx, fingerprint))
+}
+
+async fn retirement_only(tx: &mut Transaction<'_, Postgres>, agent: Uuid) -> Result<bool, ApiError> {
+    Ok(sqlx::query_scalar("SELECT retirement_only FROM server_agents WHERE id = $1")
+        .bind(agent).fetch_one(&mut **tx).await?)
+}
+
+pub(super) async fn authenticated(
+    state: &AppState,
+    headers: &HeaderMap,
+    tenant: Uuid,
+    agent: Uuid,
+) -> Result<(Transaction<'static, Postgres>, [u8; 32]), ApiError> {
+    let (mut tx, fingerprint) = authenticated_agent(state, headers, tenant, agent).await?;
+    if retirement_only(&mut tx, agent).await? {
         return Err(UNAUTHORIZED);
     }
     Ok((tx, fingerprint))
@@ -590,6 +608,8 @@ pub struct Heartbeat {
     #[serde(default)]
     domain_inventory: Option<Vec<super::server_domains_controller::VirtualHost>>,
     #[serde(default)]
+    retirement_ready: bool,
+    #[serde(default)]
     ssh_host: Option<AgentSshHost>,
     #[serde(default)]
     managed_ssh_issuer: Option<super::managed_ssh_controller::IssuerProfile>,
@@ -601,7 +621,12 @@ pub async fn heartbeat(
     headers: HeaderMap,
     Json(input): Json<Heartbeat>,
 ) -> ApiResult<Value> {
-    let (mut tx, _) = authenticated(&state, &headers, tenant, agent).await?;
+    let (mut tx, _) = authenticated_agent(&state, &headers, tenant, agent).await?;
+    if retirement_only(&mut tx, agent).await? {
+        let task = super::agent_retirement_controller::task(&mut tx, agent).await?;
+        tx.commit().await?;
+        return success(json!({"retirement_task": task, "pending_remediations": []}));
+    }
     let reported_mode = input
         .remediation_mode
         .as_deref()
@@ -645,7 +670,8 @@ pub async fn heartbeat(
              remediation_mode = $3,
              remediation_key_fingerprint = $4,
              nginx_targets = $5,
-             remediation_execute_enabled = remediation_execute_enabled AND $6
+             remediation_execute_enabled = remediation_execute_enabled AND $6,
+             retirement_ready = $7
          WHERE id = $1
          RETURNING asset_id, remediation_execute_enabled",
     )
@@ -655,6 +681,7 @@ pub async fn heartbeat(
     .bind(&input.remediation_key_fingerprint)
     .bind(json!(input.nginx_targets))
     .bind(can_receive_execution)
+    .bind(input.retirement_ready && key_matches)
     .fetch_one(&mut *tx)
     .await?;
     super::server_domains_controller::record(&mut tx, agent, input.domain_inventory.as_deref()).await?;

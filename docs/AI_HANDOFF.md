@@ -84,6 +84,16 @@ Tabel berikut mencatat riwayat perubahan repositori yang telah diselesaikan dan 
 | 9 Des 2026 23:13 WIB | OpenAI Codex (GPT-6) | `16-managed-ssh-access` | Proposal SSH per perangkat, passphrase sebelum perintah enrollment, dan pencabutan saat uninstall. | OpenSpec Change 16 dan handoff. | Empat artefak lengkap dan OpenSpec strict 15/15 lulus. |
 | 9 Des 2026 23:22 WIB | OpenAI Codex (GPT-6) | `16-managed-ssh-access` | Wizard key perangkat terenkripsi, challenge, MFA, enrollment terikat dan revoke registrasi. | Backend, migrasi 22, SPA, tes, artefak OpenSpec. | Backend 66, frontend 21, build SPA dan OpenSpec strict lulus. |
 | 10 Des 2026 05:38 WIB | OpenAI Codex (GPT-6) | `16-managed-ssh-access` | Alur sertifikat pendek, installer issuer, aplikasi penghubung, ganti atau cabut perangkat. | Backend, agent, installer, SPA, crate connector, migrasi 23, runbook. | Backend 66, agent 17, connector 3 dan frontend 21 lulus. Staging Linux masih diperlukan. |
+| 10 Des 2026 14:57 WIB | OpenAI Codex (GPT-6) | `14-retire-agent-and-archive-server` + `16-managed-ssh-access` | Integrasi arsip dan pencabutan SSH, manifest installer, cleanup SSH tervalidasi, serta panduan produksi. | Migrasi 20, controller dan rute, agent dan unit systemd, SPA, tes, OpenSpec dan runbook. | PostgreSQL 16: 66 tes, agent: 18, frontend: 22, build SPA, OpenSpec: 16/16. Ubuntu 24.04: penerbitan, login dan cleanup SSH lulus. |
+
+#### Integrasi retirement dan SSH terkelola — 10 Des 2026 14:57 WIB
+
+- **Agent & model** OpenAI Codex (GPT-6).
+- **Change** `14-retire-agent-and-archive-server` dan `16-managed-ssh-access`.
+- **Perubahan** Archive menutup tiket SSH dan mencabut perangkat dalam transaksi, lalu mengizinkan kanal mTLS retirement yang sempit sampai hasil atau kedaluwarsa. Uninstall memeriksa manifest sebelum melepas akses SSH dan melakukan rollback drop-in jika pemeriksaan atau reload gagal. Histori aset dan audit tetap disimpan di Control Plane.
+- **Berkas** Backend dan migrasi 20, agent/installer dan unit retirement systemd, dialog dan status dashboard, tes backend/frontend, artefak OpenSpec, serta `docs/MANAGED_SSH_DEPLOYMENT.md`.
+- **Verifikasi** PostgreSQL 16 segar dengan 66 tes, agent 18 tes dan check target Linux musl x86_64/aarch64, frontend 22 tes dan build produksi, sintaks Bash, serta OpenSpec strict 16/16. Uji Ubuntu 24.04 terisolasi memverifikasi login dengan sertifikat baru, uninstall melalui systemd dan Polkit, penolakan koneksi baru dengan sertifikat yang belum kedaluwarsa, sesi lama tetap aktif, dan akses admin tetap berfungsi.
+- **Blocker** Pengujian satu alur dari tautan browser Windows melalui VPS eksternal hingga konfirmasi mTLS dashboard masih tersisa. Produksi dan R2 belum dipublikasikan. Include Nginx yang masih aktif dan artefak pemasangan lama tanpa manifest perlu ditinjau oleh admin.
 
 #### Penerbit dan penghubung SSH Change 16 — 10 Des 2026 05:38 WIB
 
@@ -805,12 +815,12 @@ Seluruh spesifikasi Fase 1 (`01` s.d. `06`) dan Fase 2 (`07` s.d. `10`) telah se
 
 ### 4.7 Inventaris dan Pengelolaan Domain Server
 
-**[IMPLEMENTASI BERTAHAP]** `15-server-domain-management`. Sudah tersedia inventaris awal dan impor domain. Lanjutkan deteksi topologi, edit virtual host dan bukti HTTPS. Integrasikan Change 14 pada basis rilis setelah uji staging retirement.
+**[IMPLEMENTASI BERTAHAP]** `15-server-domain-management`. Sudah tersedia inventaris awal dan impor domain. Lanjutkan deteksi topologi, edit virtual host dan bukti HTTPS. Basis rilis SSH terkelola sudah membawa Change 14.
 
 
 ### 4.8 SSH Terkelola dan Pencabutan Akses
 
-**[IMPLEMENTASI 5/8]** `16-managed-ssh-access` mencakup enrollment, issuer, dashboard dan aplikasi penghubung. Terapkan runbook staging sebelum rilis. Cleanup dan laporan saat offline memerlukan integrasi Change 14.
+**[IMPLEMENTASI 7/8]** Change 16 terintegrasi dengan Change 14 (7/8). Retirement dan OpenSSH sudah diuji di Ubuntu terisolasi. Verifikasi alur browser dan VPS eksternal, lalu ikuti panduan deployment produksi untuk R2, maisarinalvin, dan akarvana.
 
 ## 5. Struktur Direktori Standar Backend Rust (Gaya Laravel)
 
@@ -869,6 +879,6 @@ Berikut adalah daftar pertanyaan teknis yang memerlukan keputusan dari Project O
 17. **[REVIEW CHANGE 15]** Daftar operasi awal yang diusulkan mencakup hostname dan alias eksplisit, redirect HTTPS pada host yang sama, dan pilihan tetap header keamanan. Verifikasi otomatis di belakang CDN mensyaratkan bukti HTTPS mencapai virtual host yang dipilih. Jika gagal, gunakan DNS TXT/HTTP yang tersedia. Owner meninjau batas ini sebelum implementasi.
 
 
-18. **[REVIEW DESAIN SSH TERKELOLA]** Owner meminta passphrase selalu diminta sebelum mengeluarkan perintah enrolment, dan kredensial SSH pengguna terpisah dari identitas mTLS agent dan pin penanda tangan remediasi. Perlu proposal khusus untuk menyepakati OpenSSH melalui klien lokal dengan private key pengguna yang dienkripsi di perangkat, otorisasi publik terbatas pada host tujuan, konsekuensi revokasi saat host offline, serta inventaris berkas milik KawalOps. Hash Argon2id adalah verifier panel yang tidak bisa dipakai sebagai private key SSH. Akses OS lama serta berkas SSH pelanggan tidak dimiliki installer. Change 14 masih harus diuji untuk membersihkan artefak installer yang tercatat.
+18. **[DESAIN SSH TERKELOLA DISETUJUI]** Perangkat memakai private key terenkripsi lokal dan OpenSSH melalui aplikasi penghubung dengan sertifikat pendek. Device revoke menutup penerbitan segera dan sertifikat yang sudah diterbitkan mengikuti TTL sampai trust di host dilepas.
 
-19. **[STAGING CHANGE 16]** Aplikasi penghubung lokal dan issuer tersedia di cabang pengembangan. Masih diperlukan Linux dengan systemd/OpenSSH dan klien Windows untuk uji URI, login, rollback sshd serta cleanup Change 14 saat host online atau offline.
+19. **[VERIFIKASI RILIS CHANGE 14 DAN 16]** Cleanup systemd/OpenSSH lulus di Ubuntu terisolasi dan transisi retirement diuji lewat PostgreSQL. Verifikasi tautan browser Windows dan laporan mTLS dari VPS eksternal masih diperlukan. Aset dengan include Nginx aktif atau instalasi lama tanpa manifest dapat memerlukan cleanup manual.

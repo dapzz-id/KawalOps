@@ -3,10 +3,9 @@ import { useQuery } from '@tanstack/react-query';
 import { Link, useParams } from 'react-router-dom';
 import { ArrowLeft, Cpu, HardDrive, Package, ShieldOff } from 'lucide-react';
 import { apiRequest } from '../lib/api';
-import { useAuthoritativeRevokeAgent } from '../lib/mutations';
+import { ServerRetirementDialog, ServerRetirementStatus } from '../components/ServerRetirement';
 import { useAuth } from '../context/AuthContext';
 import {
-  ConfirmActionDialog,
   KpiStripSkeleton,
   QueryErrorState,
   SectionErrorBoundary,
@@ -25,7 +24,7 @@ export function ServerDetailPage() {
   const { hasPermission } = useAuth();
   const [revokeOpen, setRevokeOpen] = useState(false);
   const [updateOpen, setUpdateOpen] = useState(false);
-  const revokeAgent = useAuthoritativeRevokeAgent();
+  const canRetire = hasPermission('agent.revoke') && hasPermission('asset.delete');
 
   const telemetryQuery = useQuery({
     queryKey: ['asset', id, 'telemetry'],
@@ -51,7 +50,7 @@ export function ServerDetailPage() {
               <h1 className="text-lg font-bold tracking-tight text-ink">
                 {data?.name ?? 'Metrik server'}
               </h1>
-              {data?.status && <StatusBadge status={data.status} />}
+              {data?.status && <StatusBadge status={data.archived_at ? 'Diarsipkan' : data.status} />}
             </div>
             <p className="font-mono text-xs text-muted">
               {data?.agent
@@ -60,7 +59,7 @@ export function ServerDetailPage() {
                   ).toLocaleString()}`
                 : 'No active mTLS agent enrolled'}
             </p>
-            {data?.agent && !data.agent.revoked_at && (
+            {data?.agent && !data.archived_at && !data.agent.revoked_at && (
               <p className="mt-1 text-xs text-muted">
                 Remediasi {data.agent.remediation_mode === 'remediate_allowlisted' ? 'diaktifkan secara lokal' : 'read-only'}
                 {' · '}{data.agent.remediation_key_fingerprint ? 'Public key dilaporkan oleh agent' : 'Public key belum dilaporkan'}
@@ -70,41 +69,45 @@ export function ServerDetailPage() {
         </div>
 
         <div className="flex flex-wrap gap-2">
-        {data?.agent && !data.agent.revoked_at && hasPermission('agent.enroll') && (
+        {data?.agent && !data.archived_at && !data.agent.revoked_at && hasPermission('agent.enroll') && (
           <button type="button" onClick={() => setUpdateOpen(true)}
             className="rounded-md border border-line bg-surface px-3 py-1.5 text-xs font-semibold text-ink hover:border-signal">
             Update Agent &amp; Siapkan Domain
           </button>
         )}
-        {data?.agent && !data.agent.revoked_at && hasPermission('agent.revoke') && (
+        {data && !data.archived_at && canRetire && (
           <button
             type="button"
             onClick={() => setRevokeOpen(true)}
             className="inline-flex items-center gap-1.5 rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs font-semibold text-rose-400 hover:bg-rose-500/20"
           >
             <ShieldOff className="h-3.5 w-3.5" />
-            Revoke Agent mTLS
+            Arsipkan Server
           </button>
         )}
         </div>
       </div>
 
-      {id && data?.agent && !data.agent.revoked_at && updateOpen && hasPermission('agent.enroll') && (
+      {id && data?.agent && !data.archived_at && !data.agent.revoked_at && updateOpen && hasPermission('agent.enroll') && (
         <AgentOnboardingModal key={id} asset={{ id, name: data.name }} onClose={() => setUpdateOpen(false)} update />
       )}
 
-      {id && data?.agent && !data.agent.revoked_at && hasPermission('agent.enroll') && (
+      {id && data?.agent && !data.archived_at && !data.agent.revoked_at && hasPermission('agent.enroll') && (
         <>
           <ManagedSshPanel key={id} assetId={id} />
           <ServerSshPanel assetId={id} />
         </>
       )}
-      {id && data?.agent && !data.agent.revoked_at && (
+      {id && data?.agent && !data.archived_at && !data.agent.revoked_at && (
         <AgentExecutionControl key={id} assetId={id} agent={data.agent}
           canChange={hasPermission('remediation.execute')} />
       )}
 
-      {id && <ServerDomainInventory key={id} id={id} canImport={hasPermission('asset.write')} />}
+      {id && data?.archived_at && (
+        <ServerRetirementStatus id={id} onEmergency={canRetire ? () => setRevokeOpen(true) : undefined} />
+      )}
+
+      {id && <ServerDomainInventory key={id} id={id} canImport={!data?.archived_at && hasPermission('asset.write')} />}
 
       <SectionErrorBoundary sectionName="Host Metrics Summary">
         {telemetryQuery.isLoading ? (
@@ -213,22 +216,10 @@ export function ServerDetailPage() {
         </div>
       </SectionErrorBoundary>
 
-      <ConfirmActionDialog
-        open={revokeOpen}
-        title="Revoke Server Agent mTLS"
-        description="Wait for backend confirmation before treating this host as disconnected. Existing client certificates are invalidated atomically."
-        confirmLabel="Confirm Revoke"
-        isPending={revokeAgent.isPending}
-        onCancel={() => {
-          if (!revokeAgent.isPending) setRevokeOpen(false);
-        }}
-        onConfirm={() => {
-          if (!id) return;
-          revokeAgent.mutate(id, {
-            onSuccess: () => setRevokeOpen(false),
-          });
-        }}
-      />
+      {id && data && revokeOpen && (
+        <ServerRetirementDialog asset={{ id, name: data.name }} emergencyOnly={Boolean(data.archived_at)}
+          onClose={() => setRevokeOpen(false)} />
+      )}
     </div>
   );
 }

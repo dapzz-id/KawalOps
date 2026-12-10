@@ -135,7 +135,7 @@ pub struct SshRevoke {
 async fn server_status(session: &mut AuthJwt, asset: Uuid) -> Result<String, ApiError> {
     session.require("agent.enroll")?;
     sqlx::query_scalar(
-        "SELECT status FROM assets WHERE id = $1 AND asset_type = 'server'
+        "SELECT status FROM assets WHERE id = $1 AND asset_type = 'server' AND archived_at IS NULL
            AND status IN ('active', 'offline', 'pending_enrollment') FOR SHARE",
     )
     .bind(asset)

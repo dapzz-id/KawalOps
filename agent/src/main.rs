@@ -27,8 +27,17 @@ async fn main() -> std::process::ExitCode {
                 print!("{}", include_str!("../installer/kawalops-ssh-issuer@.service"));
                 Ok(())
             }
+            "retirement-unit" => {
+                print!("{}", transport::retirement::UNIT_CONTENT);
+                Ok(())
+            }
+            "retirement-polkit" => {
+                print!("{}", transport::retirement::POLICY_CONTENT);
+                Ok(())
+            }
             _ => Err("Unknown installer template".into()),
         },
+        [action] if action == "--run-retirement" => transport::retirement::run().await,
         [action, tenant, agent] if action == "--check-local-identity" => {
             transport::check_local_identity(tenant, agent)
         }

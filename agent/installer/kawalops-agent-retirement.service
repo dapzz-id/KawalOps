@@ -1,0 +1,17 @@
+[Unit]
+Description=KawalOps signed local retirement
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/kawalops-agent --run-retirement
+EnvironmentFile=/etc/kawalops-agent/agent.env
+EnvironmentFile=/etc/kawalops-agent/remediation-public.env
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=true
+ReadWritePaths=/usr/local/bin
+UMask=0077
+TimeoutStartSec=120
+MemoryMax=30M

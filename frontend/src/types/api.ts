@@ -90,6 +90,7 @@ export interface AssetRecord {
   environment: AssetEnvironment;
   labels: string[];
   status: 'pending_enrollment' | 'active' | 'offline' | 'revoked' | null;
+  archived_at?: string | null;
   verification_status: 'pending_verification' | 'verified' | null;
   created_at: string;
   updated_at: string;
@@ -111,6 +112,7 @@ export interface AssetTelemetryResponse {
   name: string;
   asset_type: AssetType;
   status: string | null;
+  archived_at?: string | null;
   agent: {
     id: string;
     enrolled_at: string;
