@@ -1,0 +1,1 @@
+ALTER TABLE managed_ssh_connections ADD COLUMN browser_consumed_at timestamptz;

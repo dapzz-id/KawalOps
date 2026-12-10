@@ -5088,3 +5088,225 @@ async fn compliance_pdf_reports_trial_lock_generation_r2_presign_and_rls_audit()
     assert_eq!(st_exp, StatusCode::GONE, "{exp_err}");
     assert_eq!(exp_err["error"]["code"], "report_expired");
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires an isolated migrated PostgreSQL database and writable /run"]
+async fn browser_ssh_relay_claim_is_single_use_and_revokes_an_open_transport() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use futures_util::{SinkExt, StreamExt};
+    use kawalops_backend::{
+        app::{
+            http::middleware::tenant_rls::begin_tenant_rls_transaction,
+            services::auth_service::{AuthService, SessionClaims},
+        },
+        bootstrap::database::connect_lazy_pool,
+    };
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use serde_json::{json, Value};
+    use std::time::Duration;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, UnixListener},
+        time::timeout,
+    };
+    use tokio_tungstenite::{
+        connect_async,
+        tungstenite::{client::IntoClientRequest, Message},
+    };
+
+    let mut config = sample_test_config();
+    config.database.url = std::env::var("KAWALOPS_TEST_DATABASE_URL").unwrap();
+    let pool = connect_lazy_pool(&config.database).unwrap();
+    let [tenant, actor, session, asset, agent, device, connection] =
+        [(); 7].map(|_| Uuid::new_v4());
+    let issuer_pin = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let issuer = json!({"host_key_fingerprint":issuer_pin, "port":22});
+    let signing = [93; 32];
+    let proof_key = Ed25519KeyPair::from_seed_unchecked(&[94; 32]).unwrap();
+    let proof = proof_key.sign(format!("kawalops-browser-ssh-v1|{asset}|{connection}").as_bytes());
+    let token = AuthService::new(&signing)
+        .issue(&SessionClaims {
+            sub: actor,
+            active_tenant_id: tenant,
+            sid: session,
+            role: "owner".into(),
+            mfa: true,
+            purpose: None,
+            exp: chrono::Utc::now().timestamp() + 300,
+            iss: AuthService::ISSUER.into(),
+        })
+        .unwrap();
+
+    let mut tx = begin_tenant_rls_transaction(&pool, tenant).await.unwrap();
+    sqlx::query(
+        "INSERT INTO tenants (tenant_id, name, slug) VALUES ($1, 'Browser QA', $1::uuid::text)",
+    )
+    .bind(tenant)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO users (id,email,password_hash) VALUES ($1,$1::uuid::text || '@kawalops.test','unused')")
+        .bind(actor).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO tenant_memberships VALUES ($1,$2,'owner','active',now())")
+        .bind(tenant)
+        .bind(actor)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO user_sessions (tenant_id,id,user_id,session_version,mfa_verified_at,expires_at)
+        VALUES ($1,$2,$3,0,now(),now()+interval '5 minutes')")
+        .bind(tenant).bind(session).bind(actor).execute(&mut *tx).await.unwrap();
+    sqlx::query(
+        "INSERT INTO assets (tenant_id,id,name,identifier,asset_type,environment,status)
+        VALUES ($1,$2,'Browser QA','browser-qa.example.com','server','QA','active')",
+    )
+    .bind(tenant)
+    .bind(asset)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO server_agents (tenant_id,id,asset_id,managed_ssh_issuer) VALUES ($1,$2,$3,$4)",
+    )
+    .bind(tenant)
+    .bind(agent)
+    .bind(asset)
+    .bind(&issuer)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO managed_ssh_devices (tenant_id,asset_id,id,agent_id,operator_id,public_key)
+        VALUES ($1,$2,$3,$4,$5,$6)",
+    )
+    .bind(tenant)
+    .bind(asset)
+    .bind(device)
+    .bind(agent)
+    .bind(actor)
+    .bind(proof_key.public_key().as_ref())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO managed_ssh_connections (tenant_id,id,asset_id,agent_id,device_id,operator_id,session_id,issuer,host,expires_at,nonce,signature,certificate)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'browser-qa.example.com',now()+interval '1 minute','nonce','issuer signature','fixture certificate')")
+        .bind(tenant).bind(connection).bind(asset).bind(agent).bind(device).bind(actor).bind(session).bind(&issuer)
+        .execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let socket_dir = "/run/kawalops-browser-ssh";
+    std::fs::create_dir_all(socket_dir).unwrap();
+    let addr = format!("{socket_dir}/{asset}.sock");
+    let ssh_fixture = UnixListener::bind(&addr).unwrap();
+    let echo = tokio::spawn(async move {
+        let (mut stream, _) = ssh_fixture.accept().await.unwrap();
+        let mut bytes = [0; 3];
+        stream.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(bytes, *b"SSH");
+        stream.write_all(&bytes).await.unwrap();
+        assert_eq!(stream.read(&mut bytes).await.unwrap(), 0);
+    });
+    let origin = config.app.frontend_url.clone();
+    std::env::set_var("BROWSER_SSH_ENABLED", "true");
+    std::env::set_var(
+        "BROWSER_SSH_ENDPOINTS",
+        json!({(asset.to_string()): {
+            "address":"1.1.1.1:22", "host_key_fingerprint":issuer_pin
+        }})
+        .to_string(),
+    );
+    let state = AppState::new(config, Some(pool.clone()))
+        .unwrap()
+        .with_control_plane(&signing, &[95; 32]);
+    std::env::remove_var("BROWSER_SSH_ENDPOINTS");
+    std::env::remove_var("BROWSER_SSH_ENABLED");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "ws://{}/api/v1/assets/{asset}/ssh/browser",
+        listener.local_addr().unwrap()
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+    let make_request = |origin: &str| {
+        let mut req = url.as_str().into_client_request().unwrap();
+        req.headers_mut().insert("origin", origin.parse().unwrap());
+        req
+    };
+    assert!(matches!(
+        connect_async(make_request("https://wrong.example")).await,
+        Err(tokio_tungstenite::tungstenite::Error::Http(error)) if error.status() == StatusCode::FORBIDDEN
+    ));
+    let claim = |signature: String| {
+        Message::Text(
+            json!({
+                "bearer":token, "connection_id":connection, "signature":signature
+            })
+            .to_string(),
+        )
+    };
+    let (mut bad, _) = connect_async(make_request(&origin)).await.unwrap();
+    bad.send(claim(URL_SAFE_NO_PAD.encode([0; 64])))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(bad.next().await.unwrap().unwrap().to_text().unwrap())
+            .unwrap()["status"],
+        "authorization"
+    );
+    let _ = bad.next().await; // Claim rejected and pre-auth quota released.
+    let valid_proof = URL_SAFE_NO_PAD.encode(proof.as_ref());
+    let (mut socket, _) = connect_async(make_request(&origin)).await.unwrap();
+    socket.send(claim(valid_proof.clone())).await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(socket.next().await.unwrap().unwrap().to_text().unwrap())
+            .unwrap()["status"],
+        "ready"
+    );
+    socket.send(Message::Binary(b"SSH".to_vec())).await.unwrap();
+    assert_eq!(socket.next().await.unwrap().unwrap().into_data(), b"SSH");
+    let mut tx = begin_tenant_rls_transaction(&pool, tenant).await.unwrap();
+    sqlx::query("UPDATE user_sessions SET revoked_at = now() WHERE id = $1")
+        .bind(session)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let closed = timeout(Duration::from_secs(8), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(closed.to_text().unwrap()).unwrap()["status"],
+        "revoked"
+    );
+    let _ = socket.next().await;
+    timeout(Duration::from_secs(6), echo)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Restore the fixture login so the replay is rejected because the ticket was consumed.
+    let mut tx = begin_tenant_rls_transaction(&pool, tenant).await.unwrap();
+    sqlx::query("UPDATE user_sessions SET revoked_at = NULL WHERE id = $1")
+        .bind(session)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let (mut replay, _) = connect_async(make_request(&origin)).await.unwrap();
+    replay.send(claim(valid_proof)).await.unwrap();
+    let replay_status = timeout(Duration::from_secs(8), replay.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(replay_status.to_text().unwrap()).unwrap()["status"],
+        "authorization"
+    );
+    server.abort();
+    std::fs::remove_file(addr).unwrap();
+}

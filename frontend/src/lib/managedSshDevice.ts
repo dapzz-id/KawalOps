@@ -49,7 +49,7 @@ export async function createManagedSshBundle(passphrase: string): Promise<string
 
 export type ManagedSshChallenge = { id: string; message: string };
 
-export async function proveManagedSshBundle(contents: string, passphrase: string, challenge: ManagedSshChallenge) {
+export async function unlockManagedSshBundle(contents: string, passphrase: string) {
   if (contents.length > 4096) throw new Error('Ukuran berkas key SSH tidak valid.');
   const bundle = JSON.parse(contents);
   if (bundle?.version !== version || typeof bundle.deviceId !== 'string'
@@ -69,12 +69,17 @@ export async function proveManagedSshBundle(contents: string, passphrase: string
   } catch {
     throw new Error('Private key SSH gagal dibuka. Periksa passphrase dan berkas key.');
   }
+  return { pkcs8, publicKey, deviceId: bundle.deviceId as string, encodedPublicKey: bundle.publicKey as string };
+}
+
+export async function proveManagedSshBundle(contents: string, passphrase: string, challenge: ManagedSshChallenge) {
+  const { pkcs8, publicKey, deviceId, encodedPublicKey } = await unlockManagedSshBundle(contents, passphrase);
   try {
     const privateKey = await crypto.subtle.importKey('pkcs8', pkcs8, algorithm, false, ['sign']);
-    const message = encoder.encode(challenge.message + bundle.deviceId);
+    const message = encoder.encode(challenge.message + deviceId);
     const signature = await crypto.subtle.sign(algorithm, privateKey, message);
     if (!await crypto.subtle.verify(algorithm, publicKey, signature, message)) throw new Error('Pasangan key SSH tidak cocok.');
-    return { challenge_id: challenge.id, device_id: bundle.deviceId, public_key: bundle.publicKey, signature: encode(signature) };
+    return { challenge_id: challenge.id, device_id: deviceId, public_key: encodedPublicKey, signature: encode(signature) };
   } finally {
     pkcs8.fill(0);
   }

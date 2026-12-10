@@ -1,0 +1,15 @@
+[Unit]
+Description=KawalOps browser SSH transport for asset %i
+
+[Service]
+EnvironmentFile=/etc/kawalops/browser-ssh/%i.env
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --connections-max=3 --exit-idle-time=30s ${KAWALOPS_BROWSER_SSH_ADDRESS}
+DynamicUser=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+MemoryMax=12M
+CPUQuota=25%

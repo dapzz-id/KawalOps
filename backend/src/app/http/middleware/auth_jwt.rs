@@ -45,6 +45,12 @@ impl FromRequestParts<AppState> for AuthJwt {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.strip_prefix("Bearer "))
             .ok_or(ApiError::UNAUTHORIZED)?;
+        Self::from_bearer(state, jwt).await
+    }
+}
+
+impl AuthJwt {
+    pub(crate) async fn from_bearer(state: &AppState, jwt: &str) -> Result<Self, ApiError> {
         let service = state.auth.as_ref().ok_or(ApiError::UNAVAILABLE)?;
         let claims = service.verify(jwt).map_err(|_| ApiError::UNAUTHORIZED)?;
         if claims.purpose == Some(SessionPurpose::EmailLink) {

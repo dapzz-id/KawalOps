@@ -31,6 +31,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/assets/:id/ssh", get(server_ssh_controller::status).put(server_ssh_controller::configure))
         .route("/api/v1/assets/:id/ssh/devices", get(crate::app::http::controllers::managed_ssh_controller::devices).post(crate::app::http::controllers::managed_ssh_controller::register_device))
         .route("/api/v1/assets/:id/ssh/devices/:device/revoke", post(crate::app::http::controllers::managed_ssh_controller::revoke_device))
+        .route("/api/v1/assets/:id/ssh/browser", get(crate::app::http::controllers::browser_ssh_controller::upgrade))
         .route("/api/v1/assets/:id/ssh/connections", post(crate::app::http::controllers::managed_ssh_controller::start_connection))
         .route("/api/v1/assets/:id/ssh/connections/:connection", get(crate::app::http::controllers::managed_ssh_controller::connection))
         .route("/api/v1/assets/:id/ssh/open", post(server_ssh_controller::open))

@@ -132,6 +132,7 @@ export async function apiRequest<T>(
     body?: unknown;
     token?: string | null;
     headers?: Record<string, string>;
+    signal?: AbortSignal;
   } = {},
 ): Promise<T> {
   const usedStoredSession = options.token === undefined;
@@ -152,6 +153,7 @@ export async function apiRequest<T>(
   const response = await fetch(buildApiUrl(path), {
     method,
     headers,
+    signal: options.signal,
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
   });
 

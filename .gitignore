@@ -24,3 +24,4 @@
 # OS / IDE temporary files
 .DS_Store
 Thumbs.db
+/frontend/public/browser-ssh/

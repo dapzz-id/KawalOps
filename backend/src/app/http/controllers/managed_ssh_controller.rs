@@ -306,7 +306,8 @@ pub async fn start_connection(
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,to_timestamp($10),$11,$12)
          ON CONFLICT (tenant_id,asset_id,device_id) DO UPDATE SET id = EXCLUDED.id,
            agent_id = EXCLUDED.agent_id, session_id = EXCLUDED.session_id, issuer = EXCLUDED.issuer, host = EXCLUDED.host,
-           expires_at = EXCLUDED.expires_at, nonce = EXCLUDED.nonce, signature = EXCLUDED.signature, certificate = NULL",
+           expires_at = EXCLUDED.expires_at, nonce = EXCLUDED.nonce, signature = EXCLUDED.signature, certificate = NULL,
+           browser_consumed_at = NULL",
     ).bind(tenant).bind(id).bind(asset).bind(agent).bind(input.device_id).bind(actor).bind(session.claims.sid)
         .bind(issuer).bind(host).bind(expiry as f64).bind(nonce).bind(signature).execute(&mut *session.tx).await?;
     audit(
@@ -427,7 +428,7 @@ pub async fn report(
     success(json!({"accepted":true}))
 }
 
-pub async fn devices(mut session: AuthJwt, Path(asset): Path<Uuid>) -> ApiResult<Value> {
+pub async fn devices(State(state): State<AppState>, mut session: AuthJwt, Path(asset): Path<Uuid>) -> ApiResult<Value> {
     session.require("agent.enroll")?;
     let available: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM assets a JOIN server_agents s ON (a.tenant_id,a.id) = (s.tenant_id,s.asset_id)
@@ -443,7 +444,7 @@ pub async fn devices(mut session: AuthJwt, Path(asset): Path<Uuid>) -> ApiResult
            AND s.revoked_at IS NULL
            AND s.managed_ssh_issuer IS NOT NULL AND s.last_heartbeat_at > now() - interval '3 minutes'",
     ).bind(asset).bind(session.claims.sub).fetch_all(&mut *session.tx).await?;
-    success(json!({"devices":devices,"available":available}))
+    success(json!({"devices":devices,"available":available, "browser_available": state.browser_ssh.has_endpoint(asset)}))
 }
 
 #[derive(Deserialize)]

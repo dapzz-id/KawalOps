@@ -18,6 +18,7 @@ use crate::app::{
     services::{
         api_dast_service::{HttpR2SchemaFetcher, R2SchemaFetcher},
         auth_service::AuthService,
+        browser_ssh_service::BrowserSsh,
         belibayar_client::{BeliBayarClient, BeliBayarHttpClient},
         copilot_service::{GeminiFlashClient, LlmClient},
         external_scanner_service::{NetworkTlsProbe, RustlsNetworkProbe},
@@ -34,6 +35,7 @@ use crate::config::Config;
 /// Shared application state injected into Axum routers, controllers, and background workers.
 #[derive(Clone)]
 pub struct AppState {
+    pub(crate) browser_ssh: Arc<BrowserSsh>,
     pub agent_auth: Option<Arc<crate::app::http::controllers::agent_controller::AgentAuth>>,
     pub config: Arc<Config>,
     pub db_pool: Option<PgPool>,
@@ -64,6 +66,7 @@ impl AppState {
             .map_err(|err| R2PresignError::InvalidEndpoint(err.to_string()))?;
         Ok(Self {
             agent_auth: None,
+            browser_ssh: Arc::new(BrowserSsh::from_env()),
             config: Arc::new(config),
             db_pool,
             r2_presign,

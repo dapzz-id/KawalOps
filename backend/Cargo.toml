@@ -15,8 +15,8 @@ name = "kawalops-backend"
 path = "src/main.rs"
 
 [dependencies]
-axum = { version = "0.7", features = ["macros", "json"] }
-tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"] }
+axum = { version = "0.7", features = ["macros", "json", "ws"] }
+tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync", "io-util"] }
 sqlx = { version = "0.8", default-features = false, features = [
     "macros",
     "runtime-tokio",
@@ -67,3 +67,5 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 zstd = "0.14"
+futures-util = "0.3"
+tokio-tungstenite = "0.24"

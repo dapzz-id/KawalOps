@@ -2,6 +2,7 @@ pub mod agent_mtls_service;
 pub mod api_dast_service;
 pub mod asset_credential_revoker;
 pub mod auth_service;
+pub mod browser_ssh_service;
 pub mod belibayar_client;
 pub mod belibayar_fee_service;
 pub mod compliance_mapper_service;

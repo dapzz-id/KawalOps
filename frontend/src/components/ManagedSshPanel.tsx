@@ -1,8 +1,10 @@
-import { useState } from 'react';
+import { lazy, Suspense, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiRequest } from '../lib/api';
 import { AgentOnboardingModal } from './AgentOnboardingModal';
 import { ConfirmActionDialog } from './UiPrimitives';
+
+const BrowserSshDialog = lazy(() => import('./BrowserSshDialog'));
 
 type Device = { id: string; created_at: string };
 type Connection = { state: 'pending' } | {
@@ -21,6 +23,7 @@ function downloadProfile(profile: object) {
 }
 
 export function ManagedSshPanel({ assetId }: { assetId: string }) {
+  const [browser, setBrowser] = useState(false);
   const [deviceOverride, setDevice] = useState('');
   const [register, setRegister] = useState(false);
   const [revoking, setRevoking] = useState('');
@@ -29,7 +32,7 @@ export function ManagedSshPanel({ assetId }: { assetId: string }) {
   const path = `/api/v1/assets/${assetId}/ssh/connections`;
   const devices = useQuery({
     queryKey: ['asset', assetId, 'ssh-devices'],
-    queryFn: () => apiRequest<{ devices: Device[]; available: boolean }>(`/api/v1/assets/${assetId}/ssh/devices`),
+    queryFn: () => apiRequest<{ devices: Device[]; available: boolean; browser_available?: boolean }>(`/api/v1/assets/${assetId}/ssh/devices`),
     refetchInterval: 45_000,
   });
   const availableDevices = devices.data?.devices ?? [];
@@ -56,6 +59,7 @@ export function ManagedSshPanel({ assetId }: { assetId: string }) {
     refetchInterval: (query) => query.state.status === 'error' || query.state.data?.state === 'ready' ? false : 3000,
   });
   if (!devices.data?.available) return null;
+  const browserAvailable = devices.data.browser_available === true;
   const value = ticket.data;
   const link = value?.state === 'ready'
     ? `kawalops-ssh://connect/${btoa(JSON.stringify(value.ticket)).replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'')}`
@@ -71,7 +75,9 @@ export function ManagedSshPanel({ assetId }: { assetId: string }) {
         </select>
       </label>}
       <div className="mt-2 flex flex-wrap gap-2">
-      {device && <button type="button" className="mt-2 rounded bg-signal px-3 py-1.5 text-sm font-semibold text-slate-950 disabled:opacity-50"
+      {browserAvailable && <button type="button" className="mt-2 rounded bg-signal px-3 py-1.5 text-sm font-semibold text-slate-950"
+        onClick={() => setBrowser(true)}>Buka SSH</button>}
+      {!browserAvailable && device && <button type="button" className="mt-2 rounded bg-signal px-3 py-1.5 text-sm font-semibold text-slate-950 disabled:opacity-50"
         disabled={request.isPending || (value?.state === 'pending' && !ticket.isError)} onClick={() => request.mutate()}>
         Siapkan koneksi SSH
       </button>}
@@ -80,6 +86,11 @@ export function ManagedSshPanel({ assetId }: { assetId: string }) {
       {device && <button type="button" className="rounded border border-line px-2 py-1 text-sm"
         onClick={() => { revoke.reset(); setMfa(''); setRevoking(device); }}>Cabut perangkat</button>}
       </div>
+      {browser && <Suspense fallback={<p role="status">Memuat terminal SSH…</p>}>
+        <BrowserSshDialog assetId={assetId} deviceIds={availableDevices.map(item => item.id)}
+          onRegistered={() => { void queryClient.invalidateQueries({ queryKey: ['asset', assetId, 'ssh-devices'] }); }}
+          onClose={() => setBrowser(false)} />
+      </Suspense>}
       {register && <AgentOnboardingModal asset={{ id: assetId, name: 'Server' }} onClose={() => setRegister(false)} registerManagedDevice />}
       <ConfirmActionDialog open={Boolean(revoking)} title="Cabut perangkat SSH"
         description="Sertifikat yang sudah diterbitkan tetap berlaku sampai masa berlakunya habis."

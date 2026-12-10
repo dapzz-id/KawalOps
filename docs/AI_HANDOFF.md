@@ -86,6 +86,26 @@ Tabel berikut mencatat riwayat perubahan repositori yang telah diselesaikan dan 
 | 10 Des 2026 05:38 WIB | OpenAI Codex (GPT-6) | `16-managed-ssh-access` | Alur sertifikat pendek, installer issuer, aplikasi penghubung, ganti atau cabut perangkat. | Backend, agent, installer, SPA, crate connector, migrasi 23, runbook. | Backend 66, agent 17, connector 3 dan frontend 21 lulus. Staging Linux masih diperlukan. |
 | 10 Des 2026 14:57 WIB | OpenAI Codex (GPT-6) | `14-retire-agent-and-archive-server` + `16-managed-ssh-access` | Integrasi arsip dan pencabutan SSH, manifest installer, cleanup SSH tervalidasi, serta panduan produksi. | Migrasi 20, controller dan rute, agent dan unit systemd, SPA, tes, OpenSpec dan runbook. | PostgreSQL 16: 66 tes, agent: 18, frontend: 22, build SPA, OpenSpec: 16/16. Ubuntu 24.04: penerbitan, login dan cleanup SSH lulus. |
 | 10 Des 2026 17:15 WIB | OpenAI Codex (GPT-6) | `16-managed-ssh-access` | Installer SSH memakai default akun kawalops dan port 22, dengan konfirmasi lokal untuk izin uninstall. | Installer, cleanup Rust, OpenSpec, dan runbook. | Agent Linux 20 tes, sintaks Bash, OpenSpec strict 16/16, serta uji SSH dan uninstall di Ubuntu terisolasi. |
+| 10 Des 2026 17:44 WIB | OpenAI Codex (GPT-6) | `17-browser-ssh-terminal` | Proposal terminal browser dengan SSH end-to-end, perangkat lokal, relay terikat aset dan pencabutan transport. | OpenSpec dan handoff. | Empat artefak lengkap, OpenSpec strict 17/17. |
+| 10 Des 2026 18:05 WIB | OpenAI Codex (GPT-6) | `17-browser-ssh-terminal` | Terminal dialog React dengan key lokal, sertifikat OpenSSH, relay Rust yang memakai soket systemd, dan pencabutan transport. | React/WASM, backend, migrasi 24, Nginx/systemd, tes, OpenSpec, dan runbook. | Backend Linux 68, React 24, build WASM/Vite, OpenSpec 17/17, Chromium ke OpenSSH fixture, dan tes batas egress systemd lulus. |
+
+#### Implementasi terminal SSH browser — 10 Des 2026 18:05 WIB
+
+- **Agent & model** OpenAI Codex (GPT-6).
+- **Change** `17-browser-ssh-terminal`, setelah persetujuan Owner pada sesi ini.
+- **Perubahan** Dialog terminal memuat klien SSH Go WASM dan xterm.js. Browser menyimpan key terenkripsi, membuka key dalam worker, dan memakai sertifikat Ed25519 dan pin host Change 16. Backend Rust mengonsumsi tiket dari sesi tenant sah dan bukti key perangkat, membatasi tujuan ke soket Unix aset, serta memeriksa ulang otorisasi saat transport hidup. Unit proxy per aset memakai batas egress IP. Feature flag default mati.
+- **Berkas** UI, worker dan modul WASM, backend Rust, migrasi `20261210000024`, konfigurasi native Nginx/systemd, tes, dan `docs/BROWSER_SSH_DEPLOYMENT.md`.
+- **Verifikasi** 68 tes backend pada PostgreSQL 16 terisolasi dan 24 tes frontend. Uji Chromium menggunakan worker build dan OpenSSH Ubuntu melalui relay fixture, mencakup passphrase salah, host pin berubah, input, resize, dan penutupan. Integrasi backend terpisah menguji Origin berbeda, bukti key, replay dan penutupan transport setelah revoke sesi. Uji native socket systemd menolak alamat yang di luar izin. Validasi OpenSpec strict 17/17.
+- **Blocker** Sebelum aktivasi produksi, uji terminal melalui jalur deployment lengkap dan lifecycle retirement dengan host staging milik Owner. Profil kapasitas gabungan Control Plane, relay, PostgreSQL, Nginx, dan satu scanner pada VPS 4 GB masih diperlukan. Fitur browser masih nonaktif pada produksi.
+
+#### Proposal terminal SSH browser — 10 Des 2026 17:44 WIB
+
+- **Agent & model** OpenAI Codex (GPT-6).
+- **Change** `17-browser-ssh-terminal`.
+- **Ringkasan** Owner menyetujui penyusunan change terminal browser. Proposal menggunakan perangkat dengan MFA, key terenkripsi lokal, sertifikat pendek, pin host, relay terbatas, dan lifecycle retirement. Host tetap menerima SSH lewat OpenSSH.
+- **Berkas** `openspec/changes/17-browser-ssh-terminal/` dan `docs/AI_HANDOFF.md`.
+- **Verifikasi** Empat artefak OpenSpec lengkap, validasi strict 17/17. Tidak ada build atau perubahan kode produk pada sesi proposal.
+- **Blocker** Implementasi mengikuti review proposal Owner. Uji kelayakan pustaka SSH browser dan rute jaringan ke fixture menjadi tugas pertama sebelum deploy.
 
 #### Default akun dan izin SSH terkelola — 10 Des 2026 17:15 WIB
 
@@ -832,6 +852,10 @@ Seluruh spesifikasi Fase 1 (`01` s.d. `06`) dan Fase 2 (`07` s.d. `10`) telah se
 
 **[IMPLEMENTASI 8/9]** Change 16 terintegrasi dengan Change 14. Installer menawarkan default `kawalops:22` setelah persetujuan izin retirement. Retirement dan OpenSSH sudah diuji di Ubuntu terisolasi. Verifikasi alur browser dan VPS eksternal, lalu ikuti panduan deployment produksi untuk R2, maisarinalvin, dan akarvana.
 
+### 4.9 Terminal SSH di Browser
+
+**[IMPLEMENTASI LOKAL 8/10]** `17-browser-ssh-terminal`. Uji lokal browser, OpenSSH, backend, dan pembatasan egress fixture selesai. Lanjutkan uji staging terpadu, profil kapasitas, dan persetujuan endpoint sebelum aktivasi produksi.
+
 ## 5. Struktur Direktori Standar Backend Rust (Gaya Laravel)
 
 Semua AI Coding Agent **WAJIB** mematuhi penataan struktur folder berikut pada direktori `backend/` guna mencegah fragmentasi struktur arsitektur:
@@ -892,3 +916,7 @@ Berikut adalah daftar pertanyaan teknis yang memerlukan keputusan dari Project O
 18. **[DESAIN SSH TERKELOLA DISETUJUI]** Perangkat memakai private key terenkripsi lokal dan OpenSSH melalui aplikasi penghubung dengan sertifikat pendek. Device revoke menutup penerbitan segera dan sertifikat yang sudah diterbitkan mengikuti TTL sampai trust di host dilepas.
 
 19. **[VERIFIKASI RILIS CHANGE 14 DAN 16]** Cleanup systemd/OpenSSH lulus di Ubuntu terisolasi dan transisi retirement diuji lewat PostgreSQL. Verifikasi tautan browser Windows dan laporan mTLS dari VPS eksternal masih diperlukan. Aset dengan include Nginx aktif, instalasi lama tanpa manifest, atau akun buatan installer yang masih memiliki proses aktif dapat memerlukan cleanup manual.
+
+20. **[ROLLOUT CHANGE 17]** Go x/crypto/ssh lulus uji interoperabilitas di WASM. Alamat tujuan produksi dan aturan sumber jaringan perlu dikonfirmasi admin host sebelum aktivasi.
+
+21. **[CHANGE 15 TERTUNDA]** Domain hasil inventaris seperti `dev.kreavana.com` diimpor sebagai `pending_verification`. Jalur agent yang ada masih mencocokkan identitas server atau IP publik. Bukti HTTPS yang mengikat hostname inventaris ke agen yang melayani virtual host dan verifikasi kelompok masih menunggu implementasi Change 15.
