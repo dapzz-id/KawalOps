@@ -44,24 +44,21 @@ offer_managed_ssh() (
     return 1
   fi
   exec {tty_fd}<>/dev/tty || return 1
-  printf 'Akun OpenSSH non-root untuk perangkat KawalOps [%s]: ' "${default_username}" >&"${tty_fd}"
-  IFS= read -r username <&"${tty_fd}" || return 1
-  username="${username:-${default_username}}"
-  printf 'Port OpenSSH [22]: ' >&"${tty_fd}"
-  IFS= read -r port <&"${tty_fd}" || return 1
-  port="${port:-22}"
-  [[ "${username}" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$ ]] || return 1
+  username="${default_username}"
+  port=22
   passwd_uid="$(id -u "${username}" 2>/dev/null || true)"
-  if [[ ! "${username}" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$ ]] ||
-     { [ -z "${passwd_uid}" ] && [ "${username}" != "${default_username}" ]; } || [ "${passwd_uid}" = 0 ] ||
-     [[ ! "${port}" =~ ^[1-9][0-9]{0,4}$ ]] || [ "${port}" -gt 65535 ]; then
-    echo '[ERROR] Akun non-root dan port SSH lokal diperlukan.' >&2
+  if [ -z "${passwd_uid}" ] && getent group "${username}" >/dev/null; then
+    echo '[INFO] Grup kawalops sudah ada tanpa akun kawalops. Konfigurasi SSH dipertahankan.' >&2
     return 1
   fi
-  printf 'Izinkan KawalOps menerbitkan akses SSH berumur pendek untuk akun "%s"? Ketik ya: ' "${username}" >&"${tty_fd}"
+  if [ "${passwd_uid}" = 0 ]; then
+    echo '[INFO] Akun kawalops harus non-root. Konfigurasi SSH dipertahankan.' >&2
+    return 1
+  fi
+  printf 'Siapkan SSH terkelola KawalOps untuk akun "%s" pada port %s? Ketik ya: ' "${username}" "${port}" >&"${tty_fd}"
   IFS= read -r confirmation <&"${tty_fd}" || return 1
   exec {tty_fd}>&-
-  [ "${confirmation}" = ya ] || return 0
+  [ "${confirmation}" = ya ] || return 1
 
   read -r tenant agent < <("${AGENT_BIN}" --managed-ssh-identity) || return 1
   [[ "${tenant}" == "${TENANT_ID}" && "${agent}" =~ ^[0-9a-f-]{36}$ ]] || return 1

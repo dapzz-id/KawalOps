@@ -23,7 +23,7 @@ function downloadProfile(profile: object) {
 }
 
 export function ManagedSshPanel({ assetId }: { assetId: string }) {
-  const [browser, setBrowser] = useState(false);
+  const [browser, setBrowser] = useState<false | "connect" | "register">(false);
   const [deviceOverride, setDevice] = useState('');
   const [register, setRegister] = useState(false);
   const [revoking, setRevoking] = useState('');
@@ -58,7 +58,7 @@ export function ManagedSshPanel({ assetId }: { assetId: string }) {
     retry: false,
     refetchInterval: (query) => query.state.status === 'error' || query.state.data?.state === 'ready' ? false : 3000,
   });
-  if (!devices.data?.available) return null;
+  if (!devices.data) return null;
   const browserAvailable = devices.data.browser_available === true;
   const value = ticket.data;
   const link = value?.state === 'ready'
@@ -67,6 +67,7 @@ export function ManagedSshPanel({ assetId }: { assetId: string }) {
   return (
     <section className="rounded border border-line bg-surface p-4" aria-label="Akses SSH terkelola">
       <h2 className="text-sm font-semibold">SSH terkelola</h2>
+      {!devices.data.available && <p className="mt-2 text-sm text-muted">Menunggu agent dan penerbit SSH siap. Periksa hasil instalasi pada VPS.</p>}
       {device && <label className="mt-2 block text-sm">Perangkat SSH
         <select className="ml-2 rounded border border-line bg-elevated p-1" value={device}
           disabled={request.isPending || (value?.state === 'pending' && !ticket.isError)}
@@ -75,19 +76,20 @@ export function ManagedSshPanel({ assetId }: { assetId: string }) {
         </select>
       </label>}
       <div className="mt-2 flex flex-wrap gap-2">
-      {browserAvailable && <button type="button" className="mt-2 rounded bg-signal px-3 py-1.5 text-sm font-semibold text-slate-950"
-        onClick={() => setBrowser(true)}>Buka SSH</button>}
-      {!browserAvailable && device && <button type="button" className="mt-2 rounded bg-signal px-3 py-1.5 text-sm font-semibold text-slate-950 disabled:opacity-50"
+      {devices.data.available && browserAvailable && <button type="button" className="mt-2 rounded bg-signal px-3 py-1.5 text-sm font-semibold text-slate-950"
+        onClick={() => setBrowser('connect')}>Buka SSH</button>}
+      {devices.data.available && !browserAvailable && device && <button type="button" className="mt-2 rounded bg-signal px-3 py-1.5 text-sm font-semibold text-slate-950 disabled:opacity-50"
         disabled={request.isPending || (value?.state === 'pending' && !ticket.isError)} onClick={() => request.mutate()}>
         Siapkan koneksi SSH
       </button>}
       <button type="button" className="rounded border border-line px-2 py-1 text-sm"
-        onClick={() => setRegister(true)}>Tambah perangkat</button>
+        disabled={!devices.data.available}
+        onClick={() => browserAvailable ? setBrowser('register') : setRegister(true)}>Tambah perangkat</button>
       {device && <button type="button" className="rounded border border-line px-2 py-1 text-sm"
         onClick={() => { revoke.reset(); setMfa(''); setRevoking(device); }}>Cabut perangkat</button>}
       </div>
       {browser && <Suspense fallback={<p role="status">Memuat terminal SSH…</p>}>
-        <BrowserSshDialog assetId={assetId} deviceIds={availableDevices.map(item => item.id)}
+        <BrowserSshDialog assetId={assetId} registerNew={browser === 'register'} deviceIds={availableDevices.map(item => item.id)}
           onRegistered={() => { void queryClient.invalidateQueries({ queryKey: ['asset', assetId, 'ssh-devices'] }); }}
           onClose={() => setBrowser(false)} />
       </Suspense>}

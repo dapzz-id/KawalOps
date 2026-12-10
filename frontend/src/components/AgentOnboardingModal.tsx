@@ -1,10 +1,10 @@
 import { useState, type FormEvent } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQueryClient } from '@tanstack/react-query';
 import { Check, Copy, Loader2, ShieldAlert, Terminal, X } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { createManagedSshBundle, proveManagedSshBundle, type ManagedSshChallenge } from '../lib/managedSshDevice';
 import { useToast } from '../context/ToastContext';
-import { useAuth } from '../context/AuthContext';
+import { enrollBrowserSshDevice } from '../lib/browserSsh';
 import type { AgentEnrollmentResponse, AssetRecord } from '../types/api';
 
 export function AgentOnboardingModal({
@@ -19,22 +19,10 @@ export function AgentOnboardingModal({
   registerManagedDevice?: boolean;
 }) {
   const { pushToast } = useToast();
-  const { hasPermission } = useAuth();
   const queryClient = useQueryClient();
   const [enrollment, setEnrollment] = useState<AgentEnrollmentResponse | null>(null);
   const [copied, setCopied] = useState(false);
-  const [domainId, setDomainId] = useState('');
   const [issuing, setIssuing] = useState(false);
-  const [managedSsh, setManagedSsh] = useState(registerManagedDevice);
-  const [setupIssuer, setSetupIssuer] = useState(false);
-  const canPrepareDomain = hasPermission('asset.verify');
-  const domainChoices = useQuery({
-    queryKey: ['assets', 'agent-nginx-domains'],
-    queryFn: async () => (await apiRequest<AssetRecord[]>('/api/v1/assets'))
-      .filter((domain) => domain.asset_type === 'domain' && domain.verification_status === 'verified'
-        && !domain.identifier.startsWith('http://')),
-    enabled: Boolean(asset) && canPrepareDomain && !registerManagedDevice,
-  });
 
   if (!asset) return null;
   const assetId = asset.id;
@@ -67,37 +55,25 @@ export function AgentOnboardingModal({
     const data = new FormData(form);
     setIssuing(true);
     try {
-      let credentials: Record<string, unknown> = {};
-      if (!update) {
-        const passphrase = String(data.get('ssh_passphrase') ?? '');
-        credentials = { mfa_code: String(data.get('mfa_code') ?? '') };
-        if (managedSsh) {
-          const file = data.get('managed_ssh_bundle');
-          if (!(file instanceof File) || !file.size || file.size > 4096) {
-            throw new Error('Pilih berkas key SSH terenkripsi yang sudah Anda unduh.');
-          }
-          const challenge = await apiRequest<ManagedSshChallenge>(`/api/v1/assets/${assetId}/agent/ssh-device-challenge`, {
-            method: 'POST',
-          });
-          credentials.managed_ssh = await proveManagedSshBundle(await file.text(), passphrase, challenge);
-        } else {
-          credentials.ssh_passphrase = passphrase;
-        }
-      }
-      const body = { ...(domainId ? { domain_asset_id: domainId } : {}), ...credentials,
-        ...(update && setupIssuer ? { setup_managed_ssh: true } : {}) };
+      const passphrase = String(data.get('ssh_passphrase') ?? '');
+      const mfa = String(data.get('mfa_code') ?? '');
       if (registerManagedDevice) {
-        await apiRequest(`/api/v1/assets/${assetId}/ssh/devices`, { method: 'POST', body: credentials });
+        const file = data.get('managed_ssh_bundle');
+        if (!(file instanceof File) || !file.size || file.size > 4096) {
+          throw new Error('Pilih berkas key SSH terenkripsi yang sudah Anda unduh.');
+        }
+        const challenge = await apiRequest<ManagedSshChallenge>(`/api/v1/assets/${assetId}/agent/ssh-device-challenge`, { method: 'POST' });
+        const proof = await proveManagedSshBundle(await file.text(), passphrase, challenge);
+        await apiRequest(`/api/v1/assets/${assetId}/ssh/devices`, { method: 'POST', body: { mfa_code: mfa, managed_ssh: proof } });
         form.reset();
         await queryClient.invalidateQueries({ queryKey: ['asset', assetId, 'ssh-devices'] });
-        pushToast({ variant: 'success', title: 'Perangkat SSH terdaftar', message: 'Siapkan koneksi dan unduh profil untuk aplikasi penghubung.' });
+        pushToast({ variant: 'success', title: 'Perangkat SSH terdaftar' });
         onClose();
         return;
       }
-      const response = await apiRequest<AgentEnrollmentResponse>(`/api/v1/assets/${assetId}/agent/${update ? 'update-command' : 'enrollment-token'}`, {
-        method: 'POST',
-        body,
-      });
+      const response = update
+        ? await apiRequest<AgentEnrollmentResponse>(`/api/v1/assets/${assetId}/agent/update-command`, { method: 'POST', body: {} })
+        : await enrollBrowserSshDevice(assetId, passphrase, mfa);
       form.reset();
       setEnrollment(response);
       void queryClient.invalidateQueries({ queryKey: ['assets'] });
@@ -144,7 +120,7 @@ export function AgentOnboardingModal({
           <div className="flex min-w-0 items-center gap-2">
             <Terminal className="h-4 w-4 shrink-0 text-signal" />
             <h3 id="agent-onboarding-title" className="truncate text-sm font-semibold text-ink">
-              {registerManagedDevice ? 'Daftarkan perangkat SSH' : update ? 'Update KawalOps Agent' : 'Enroll KawalOps Agent'} — {asset.name}
+              {registerManagedDevice ? 'Daftarkan perangkat SSH' : update ? 'Update KawalOps Agent' : 'Pasang KawalOps Agent'} — {asset.name}
             </h3>
           </div>
           <button
@@ -162,45 +138,14 @@ export function AgentOnboardingModal({
             <p className="font-medium text-ink">{update ? 'Identitas dan mode agent dipertahankan' : 'Agent baru mulai dalam Read Only'}</p>
             <p className="mt-1 leading-relaxed">
               {update ? 'Jalankan perintah di server yang sudah terdaftar.'
-                : 'Installer mengenali fingerprint SSH dari server. Jika siap menerima playbook remediasi, konfirmasikan izin lokal di terminal.'}
+                : 'Satu perintah menyiapkan agent dan SSH terkelola dengan konfirmasi di terminal VPS.'}
             </p>
           </div>}
 
-          {!enrollment && !registerManagedDevice && canPrepareDomain && (
-            <div className="rounded border border-line bg-elevated p-3">
-              <label className="block font-medium text-ink">Siapkan origin Nginx saat menjalankan perintah
-                <select value={domainId} onChange={(event) => setDomainId(event.target.value)}
-                  disabled={issuing || domainChoices.isPending}
-                  className="mt-2 block w-full rounded border border-line bg-surface px-3 py-2">
-                  <option value="">Lewati pengaturan origin</option>
-                  {domainChoices.data?.map((domain) => (
-                    <option key={domain.id} value={domain.id}>{domain.identifier}</option>
-                  ))}
-                </select>
-              </label>
-              <p className="mt-2 text-muted">
-                {domainChoices.isError ? 'Daftar domain gagal dimuat. Anda masih dapat membuat perintah tanpa pengaturan origin.'
-                  : 'Pilih domain HTTPS terverifikasi. Installer meminta konfirmasi di terminal sebelum mengubah Nginx.'}
-              </p>
-            </div>
-          )}
-
           {!enrollment ? (
             <form onSubmit={(event) => void issueCommand(event)} className="space-y-4 rounded border border-line bg-elevated p-4">
-              {update && (
-                <label className="flex items-center gap-2">
-                  <input type="checkbox" checked={setupIssuer} disabled={issuing}
-                    onChange={(event) => setSetupIssuer(event.target.checked)} />
-                  Siapkan penerbit SSH terkelola dengan konfirmasi di VPS
-                </label>
-              )}
               {!update && (
                 <div className="grid gap-3 sm:grid-cols-2">
-                  {!registerManagedDevice && <label className="flex items-center gap-2 sm:col-span-2">
-                    <input type="checkbox" checked={managedSsh} disabled={issuing}
-                      onChange={(event) => setManagedSsh(event.target.checked)} />
-                    Siapkan perangkat SSH terkelola (uji coba)
-                  </label>}
                   <label className="font-medium text-ink">Passphrase SSH baru
                     <input className="mt-1 block w-full rounded border border-line bg-surface px-3 py-2" type="password"
                       name="ssh_passphrase" autoComplete="new-password" minLength={12} maxLength={256} required />
@@ -209,7 +154,7 @@ export function AgentOnboardingModal({
                     <input className="mt-1 block w-full rounded border border-line bg-surface px-3 py-2" name="mfa_code"
                       autoComplete="one-time-code" inputMode="numeric" pattern="[0-9]{6}" required />
                   </label>
-                  {managedSsh ? (
+                  {registerManagedDevice ? (
                     <div className="space-y-2 sm:col-span-2">
                       <button type="button" disabled={issuing}
                         onClick={(event) => { if (event.currentTarget.form) void downloadDeviceKey(event.currentTarget.form); }}
@@ -222,7 +167,7 @@ export function AgentOnboardingModal({
                       </label>
                       <p className="text-muted">Passphrase membuka key di perangkat ini. Pendaftaran ini menyiapkan key untuk aplikasi penghubung.</p>
                     </div>
-                  ) : <p className="text-muted sm:col-span-2">Passphrase ini dipakai untuk membuka profil SSH di KawalOps.</p>}
+                  ) : <p className="text-muted sm:col-span-2">Gunakan passphrase ini untuk membuka SSH dari browser ini setelah agent siap.</p>}
                 </div>
               )}
               <button
@@ -231,18 +176,18 @@ export function AgentOnboardingModal({
                 className="inline-flex items-center gap-2 rounded-md bg-signal px-3.5 py-2 text-xs font-semibold text-slate-950 hover:opacity-90 disabled:opacity-50"
               >
                 {issuing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                {registerManagedDevice ? 'Daftarkan perangkat' : update ? 'Buat Perintah Update' : 'Generate Enrollment Command'}
+                {registerManagedDevice ? 'Daftarkan perangkat' : update ? 'Buat Perintah Update' : 'Buat Perintah Instalasi'}
               </button>
             </form>
           ) : (
             <div className="space-y-3">
-              {managedSsh && !update && (
+              {!update && (
                 <p className="text-muted">Key perangkat terdaftar. Jalankan perintah di VPS dan konfirmasi akun OpenSSH non-root untuk mengaktifkan penerbit lokal.</p>
               )}
               <div className="grid grid-cols-1 gap-2 rounded border border-line bg-elevated p-3 text-[11px] sm:grid-cols-2">
                 <div className="min-w-0">
                   <span className="block text-[10px] uppercase tracking-wider text-muted">
-                    Control Plane Origin
+                    API KawalOps
                   </span>
                   <span
                     className="mt-0.5 block truncate font-mono text-ink"
@@ -253,7 +198,7 @@ export function AgentOnboardingModal({
                 </div>
                 <div className="sm:text-right">
                   <span className="block text-[10px] uppercase tracking-wider text-muted">
-                    Mode &amp; Expiry
+                    Mode dan masa berlaku
                   </span>
                   <span className="mt-0.5 block font-mono text-emerald-400">
                     {update ? 'Mode lokal dipertahankan' : enrollment.install.mode} • v{enrollment.install.version} • expires in{' '}
@@ -265,7 +210,7 @@ export function AgentOnboardingModal({
               <div className="overflow-hidden rounded border border-line bg-canvas">
                 <div className="flex items-center justify-between gap-2 border-b border-line bg-elevated px-3 py-2">
                   <span className="truncate text-[11px] font-medium text-muted">
-                    One-line Linux installer (includes R2 Presigned URLs for x86_64 &amp; aarch64)
+                    Perintah instalasi Linux
                   </span>
                   <button
                     type="button"
@@ -275,12 +220,12 @@ export function AgentOnboardingModal({
                     {copied ? (
                       <>
                         <Check className="h-3 w-3 text-emerald-400" />
-                        Copied
+                        Tersalin
                       </>
                     ) : (
                       <>
                         <Copy className="h-3 w-3" />
-                        Copy Command
+                        Salin perintah
                       </>
                     )}
                   </button>
@@ -299,7 +244,7 @@ export function AgentOnboardingModal({
                 <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                 <span>
                   {update ? 'Jalankan perintah di terminal server yang terdaftar sebelum tautan rilis kedaluwarsa.'
-                    : 'This enrollment token is single-use and cannot be retrieved again once you close this modal.'}
+                    : 'Jalankan perintah ini sekali di server tujuan sebelum tautan kedaluwarsa.'}
                 </span>
               </div>
             </div>

@@ -90,6 +90,25 @@ Tabel berikut mencatat riwayat perubahan repositori yang telah diselesaikan dan 
 | 10 Des 2026 18:05 WIB | OpenAI Codex (GPT-6) | `17-browser-ssh-terminal` | Terminal dialog React dengan key lokal, sertifikat OpenSSH, relay Rust yang memakai soket systemd, dan pencabutan transport. | React/WASM, backend, migrasi 24, Nginx/systemd, tes, OpenSpec, dan runbook. | Backend Linux 68, React 24, build WASM/Vite, OpenSpec 17/17, Chromium ke OpenSSH fixture, dan tes batas egress systemd lulus. |
 | 10 Des 2026 18:46 WIB | OpenAI Codex (GPT-6) | `17-browser-ssh-terminal` | Menuntaskan staging terpadu, pengukuran 4 GiB, dan panduan update domain produksi. | OpenSpec dan runbook. | Chromium/TLS/Nginx/WS/Rust/PG16/systemd/OpenSSH lulus hingga arsip. Puncak slice sekitar 1,03 GiB, tanpa OOM. |
 | 10 Des 2026 19:04 WIB | OpenAI Codex (GPT-6) | `15-server-domain-management` | Pembuktian HTTPS kelompok via heartbeat mTLS, pembaruan bukti, RLS dan gerbang Web & API. | Agent, migrasi 25, backend, SPA, tes, runbook. | PostgreSQL 16 sebanyak 69 tes secara serial dan satu uji regresi antrean, Linux agent 20, SPA 25, OpenSpec 17/17, rute HTTPS Nginx dan Apache di staging. |
+| 10 Des 2026 20:06 WIB | OpenAI Codex (GPT-6) | `18-single-step-browser-ssh-enrollment` | Proposal penyatuan enrollment agent, perangkat browser, dan penerbit SSH. | Proposal, design, spec, tasks dan handoff. | OpenSpec strict. Implementasi menunggu persetujuan pemilik. |
+| 11 Des 2026 00:09 WIB | OpenAI Codex (GPT-6) | `18-single-step-browser-ssh-enrollment` | Implementasi satu kali enrollment SSH browser, penerbit saat install, relay agent mTLS dan pemindahan origin ke temuan. | Backend, migrasi 26, agent, installer, Nginx, frontend, uji, runbook. | Backend 70, agent 21, frontend 26, OpenSpec 18/18, Chromium dan OpenSSH nyata di staging. |
+
+#### Implementasi enrollment SSH browser satu langkah — 11 Des 2026 00:09 WIB
+
+- **Agent dan model** OpenAI Codex (GPT-6).
+- **OpenSpec Change ID** `18-single-step-browser-ssh-enrollment`.
+- **Ringkasan** Key terenkripsi dibuat saat Add Server dan dipakai kembali oleh browser yang sama. Installer menyiapkan penerbit dengan konfirmasi lokal dan memakai kembali profil yang valid. Dashboard menampilkan satu panel SSH. Persiapan Nginx tersedia pada temuan domain. Relay baru terikat pada agent mTLS dan listener OpenSSH loopback.
+- **Berkas** React dan penyimpanan perangkat, controller Rust dan broker relay, migrasi 26, agent dan installer, route proxy Nginx, tes dan `docs/SSH_ENROLLMENT_DEPLOYMENT.md`.
+- **Uji** Rust PostgreSQL 16 sebanyak 70 tes, agent Linux 21, frontend 26, build Rust rilis, musl x86_64 dan Vite/WASM, Nginx TLS, serta OpenSpec strict. Pada staging, Chromium mencapai shell OpenSSH, menjalankan `whoami`, mengubah ukuran PTY, dan putus saat retirement MFA. Fixture agent memakai API enrollment, sertifikat mTLS, heartbeat, laporan sertifikat dan upgrade relay yang berlaku. Pembaca IndexedDB Chromium diuji juga dengan reload. Penerbit dari binary rilis diuji terpisah pada OpenSSH lokal. Slice 4 GiB dengan simulasi 900 MiB anggaran scanner mencatat penggunaan sekitar 1,08 GB, dengan puncak teramati sekitar 1,10 GB dan tanpa OOM.
+- **Rollout** Uji tanda tangan Ed25519 dan rollback feature flag lulus di staging. Rilis GitHub, objek Cloudflare R2 dan deployment VPS produksi masih menunggu publikasi.
+
+#### Proposal enrollment SSH browser satu langkah — 10 Des 2026 20:06 WIB
+
+- **Agent dan model** OpenAI Codex (GPT-6).
+- **OpenSpec Change ID** `18-single-step-browser-ssh-enrollment`.
+- **Ringkasan** Gunakan pendaftaran key browser saat Add Server dan usulkan stream outbound mTLS dengan tujuan OpenSSH loopback yang ditetapkan lokal. Pindahkan pilihan origin remediasi ke konteks domain. Pertahankan profil agent dan penerbit yang sudah ada pada update.
+- **Berkas** Empat artefak OpenSpec Change 18 dan handoff.
+- **Uji** OpenSpec strict. Kode aplikasi dan deployment menunggu review proposal.
 
 #### Verifikasi kelompok domain terdeteksi — 10 Des 2026 19:04 WIB
 
@@ -875,6 +894,10 @@ Seluruh spesifikasi Fase 1 (`01` s.d. `06`) dan Fase 2 (`07` s.d. `10`) telah se
 
 **[UJI STAGING 10/10]** `17-browser-ssh-terminal`. Uji Chromium melalui TLS Nginx dan backend rilis hingga OpenSSH dan arsip lulus. Slice 4 GiB mencatat puncak sekitar 1,03 GiB dengan reservasi 900 MiB untuk simulasi anggaran scanner. Rollout produksi masih memerlukan persetujuan endpoint dan pemeriksaan beban aktual.
 
+### 4.10 Enrollment SSH Browser Satu Langkah
+
+**[IMPLEMENTASI DAN UJI STAGING SELESAI]** Change 18 siap untuk publikasi. Rilis produksi memerlukan penerbitan installer/agent pada prefix R2 baru, migrasi 26, penambahan route agen mTLS di Nginx API dan pilot feature flag. Lihat `docs/SSH_ENROLLMENT_DEPLOYMENT.md`.
+
 ## 5. Struktur Direktori Standar Backend Rust (Gaya Laravel)
 
 Semua AI Coding Agent **WAJIB** mematuhi penataan struktur folder berikut pada direktori `backend/` guna mencegah fragmentasi struktur arsitektur:
@@ -906,6 +929,7 @@ backend/
 
 Berikut adalah daftar pertanyaan teknis yang memerlukan keputusan dari Project Owner sebelum modul terkait diimplementasikan:
 
+- **[TERJAWAB] Persetujuan Change 18.** Pemilik menyetujui implementasi enrollment satu langkah, transport outbound mTLS dan perpindahan persiapan origin ke temuan domain.
 - **Katalog eksekusi Change 15.** Operasi tambah/edit Nginx dan Apache memerlukan ID playbook terkompilasi yang disepakati untuk penulisan dua daemon. Kontrak keamanan AGENTS saat ini menetapkan lima ID allowlist dan belum menetapkan ID untuk perubahan virtual host Apache. Tentukan juga profil lokal terkelola yang boleh memasang slot virtual host baru.
 - **Validasi produksi Change 15.** Perlu memastikan virtual host HTTPS yang melayani `dev.kreavana.com` dan, jika memakai CDN, bahwa jalur bukti diteruskan tanpa cache atau rewrite. Pengujian otomatis memakai origin staging yang terisolasi.
 

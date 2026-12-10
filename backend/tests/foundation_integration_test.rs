@@ -4415,6 +4415,7 @@ async fn remediation_allowlisted_mfa_rbac_quota_mtls_dispatch_and_rollback_audit
     assert_eq!(count, 0);
     other.rollback().await.unwrap();
 
+    assert_eq!(enrolled["data"]["managed_ssh_device_id"], device.to_string());
     assert!(enrolled["data"]["install"]["one_line_command"].as_str().unwrap().contains("--prepare-managed-ssh"));
     let csr = CertificateParams::default().serialize_request(&KeyPair::generate().unwrap()).unwrap().pem().unwrap();
     let (status, managed_enroll) = agent_call(&app, "/agent/v1/enroll", &proxy_secret, None,
@@ -5093,16 +5094,25 @@ async fn compliance_pdf_reports_trial_lock_generation_r2_presign_and_rls_audit()
 #[tokio::test]
 #[ignore = "requires an isolated migrated PostgreSQL database and writable /run"]
 async fn browser_ssh_relay_claim_is_single_use_and_revokes_an_open_transport() {
+    check_browser_ssh_relay(false, false).await;
+    check_browser_ssh_relay(true, false).await;
+    check_browser_ssh_relay(true, true).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn check_browser_ssh_relay(outbound: bool, archive: bool) {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     use futures_util::{SinkExt, StreamExt};
     use kawalops_backend::{
         app::{
-            http::middleware::tenant_rls::begin_tenant_rls_transaction,
-            services::auth_service::{AuthService, SessionClaims},
+            http::{controllers::agent_controller::AgentAuth, middleware::tenant_rls::begin_tenant_rls_transaction},
+            services::{agent_mtls_service::CertificateAuthority, auth_service::{AuthService, SessionClaims}},
         },
         bootstrap::database::connect_lazy_pool,
     };
     use ring::signature::{Ed25519KeyPair, KeyPair};
+    use sha2::{Digest, Sha256};
+    use std::sync::Arc;
     use serde_json::{json, Value};
     use std::time::Duration;
     use tokio::{
@@ -5193,39 +5203,48 @@ async fn browser_ssh_relay_claim_is_single_use_and_revokes_an_open_transport() {
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'browser-qa.example.com',now()+interval '1 minute','nonce','issuer signature','fixture certificate')")
         .bind(tenant).bind(connection).bind(asset).bind(agent).bind(device).bind(actor).bind(session).bind(&issuer)
         .execute(&mut *tx).await.unwrap();
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut ca_params = rcgen::CertificateParams::new(vec![]).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca = ca_params.self_signed(&ca_key).unwrap();
+    let proxy_secret = "e".repeat(64);
+    if outbound {
+        sqlx::query("UPDATE server_agents SET browser_ssh_agent_relay=true,browser_ssh_host_pin=$2 WHERE id=$1")
+            .bind(agent).bind(issuer_pin).execute(&mut *tx).await.unwrap();
+        sqlx::query("UPDATE managed_ssh_connections SET agent_relay=true WHERE id=$1")
+            .bind(connection).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO agent_certificates (tenant_id,agent_id,fingerprint,expires_at) VALUES ($1,$2,$3,now()+interval '5 minutes')")
+            .bind(tenant).bind(agent).bind(Sha256::digest(ca.der()).as_slice()).execute(&mut *tx).await.unwrap();
+    }
     tx.commit().await.unwrap();
 
     let socket_dir = "/run/kawalops-browser-ssh";
     std::fs::create_dir_all(socket_dir).unwrap();
     let addr = format!("{socket_dir}/{asset}.sock");
-    let ssh_fixture = UnixListener::bind(&addr).unwrap();
-    let echo = tokio::spawn(async move {
-        let (mut stream, _) = ssh_fixture.accept().await.unwrap();
-        let mut bytes = [0; 3];
-        stream.read_exact(&mut bytes).await.unwrap();
-        assert_eq!(bytes, *b"SSH");
-        stream.write_all(&bytes).await.unwrap();
-        assert_eq!(stream.read(&mut bytes).await.unwrap(), 0);
-    });
+    let static_fixture = (!outbound).then(|| UnixListener::bind(&addr).unwrap());
     let origin = config.app.frontend_url.clone();
     std::env::set_var("BROWSER_SSH_ENABLED", "true");
-    std::env::set_var(
+    std::env::set_var("BROWSER_SSH_AGENT_RELAY_ENABLED", if outbound {"true"} else {"false"});
+    if !outbound { std::env::set_var(
         "BROWSER_SSH_ENDPOINTS",
         json!({(asset.to_string()): {
             "address":"1.1.1.1:22", "host_key_fingerprint":issuer_pin
         }})
         .to_string(),
-    );
-    let state = AppState::new(config, Some(pool.clone()))
+    ); }
+    let mut state = AppState::new(config, Some(pool.clone()))
         .unwrap()
         .with_control_plane(&signing, &[95; 32]);
+    state.agent_auth = Some(Arc::new(AgentAuth::new(
+        CertificateAuthority::from_pem(&ca.pem(), &ca_key.serialize_pem()).unwrap(),
+        proxy_secret.clone(),
+    ).unwrap()));
     std::env::remove_var("BROWSER_SSH_ENDPOINTS");
     std::env::remove_var("BROWSER_SSH_ENABLED");
+    std::env::remove_var("BROWSER_SSH_AGENT_RELAY_ENABLED");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!(
-        "ws://{}/api/v1/assets/{asset}/ssh/browser",
-        listener.local_addr().unwrap()
-    );
+    let local = listener.local_addr().unwrap();
+    let url = format!("ws://{local}/api/v1/assets/{asset}/ssh/browser");
     let server = tokio::spawn(async move {
         axum::serve(listener, build_router(state)).await.unwrap();
     });
@@ -5257,6 +5276,37 @@ async fn browser_ssh_relay_claim_is_single_use_and_revokes_an_open_transport() {
     );
     let _ = bad.next().await; // Claim rejected and pre-auth quota released.
     let valid_proof = URL_SAFE_NO_PAD.encode(proof.as_ref());
+    let echo = if let Some(ssh_fixture) = static_fixture {
+        tokio::spawn(async move {
+            let (mut stream, _) = ssh_fixture.accept().await.unwrap();
+            let mut bytes = [0; 3];
+            stream.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(bytes, *b"SSH");
+            stream.write_all(&bytes).await.unwrap();
+            assert_eq!(stream.read(&mut bytes).await.unwrap(), 0);
+        })
+    } else {
+        let cert = url::form_urlencoded::byte_serialize(ca.pem().as_bytes())
+            .collect::<String>().replace('+', "%20");
+        let client = reqwest::Client::new();
+        let send = |tenant, agent, connection| client.get(format!("http://{local}/agent/v1/{tenant}/{agent}/ssh/browser/{connection}"))
+            .header("connection","upgrade").header("upgrade","kawalops-ssh")
+            .header("x-kawalops-agent-proxy",&proxy_secret).header("x-kawalops-client-certificate",&cert);
+        assert_eq!(send(Uuid::new_v4(), agent, connection).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(send(tenant, Uuid::new_v4(), connection).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(send(tenant, agent, Uuid::new_v4()).send().await.unwrap().status(), StatusCode::FORBIDDEN);
+        let request = send(tenant, agent, connection);
+        tokio::spawn(async move {
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+            let mut stream = response.upgrade().await.unwrap();
+            let mut bytes = [0; 3];
+            stream.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(bytes, *b"SSH");
+            stream.write_all(&bytes).await.unwrap();
+            assert_eq!(stream.read(&mut bytes).await.unwrap(), 0);
+        })
+    };
     let (mut socket, _) = connect_async(make_request(&origin)).await.unwrap();
     socket.send(claim(valid_proof.clone())).await.unwrap();
     assert_eq!(
@@ -5267,11 +5317,16 @@ async fn browser_ssh_relay_claim_is_single_use_and_revokes_an_open_transport() {
     socket.send(Message::Binary(b"SSH".to_vec())).await.unwrap();
     assert_eq!(socket.next().await.unwrap().unwrap().into_data(), b"SSH");
     let mut tx = begin_tenant_rls_transaction(&pool, tenant).await.unwrap();
-    sqlx::query("UPDATE user_sessions SET revoked_at = now() WHERE id = $1")
-        .bind(session)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
+    if archive {
+        sqlx::query("UPDATE assets SET archived_at=now() WHERE id=$1")
+            .bind(asset).execute(&mut *tx).await.unwrap();
+    } else if outbound {
+        sqlx::query("UPDATE agent_certificates SET superseded_at=now() WHERE agent_id=$1")
+            .bind(agent).execute(&mut *tx).await.unwrap();
+    } else {
+        sqlx::query("UPDATE user_sessions SET revoked_at=now() WHERE id=$1")
+            .bind(session).execute(&mut *tx).await.unwrap();
+    }
     tx.commit().await.unwrap();
     let closed = timeout(Duration::from_secs(8), socket.next())
         .await
@@ -5288,13 +5343,14 @@ async fn browser_ssh_relay_claim_is_single_use_and_revokes_an_open_transport() {
         .unwrap()
         .unwrap();
 
-    // Restore the fixture login so the replay is rejected because the ticket was consumed.
+    // Restore fixture authorization so replay is rejected because the ticket was consumed.
     let mut tx = begin_tenant_rls_transaction(&pool, tenant).await.unwrap();
     sqlx::query("UPDATE user_sessions SET revoked_at = NULL WHERE id = $1")
-        .bind(session)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
+        .bind(session).execute(&mut *tx).await.unwrap();
+    if archive {
+        sqlx::query("UPDATE assets SET archived_at=NULL WHERE id=$1")
+            .bind(asset).execute(&mut *tx).await.unwrap();
+    }
     tx.commit().await.unwrap();
     let (mut replay, _) = connect_async(make_request(&origin)).await.unwrap();
     replay.send(claim(valid_proof)).await.unwrap();
@@ -5308,7 +5364,7 @@ async fn browser_ssh_relay_claim_is_single_use_and_revokes_an_open_transport() {
         "authorization"
     );
     server.abort();
-    std::fs::remove_file(addr).unwrap();
+    if !outbound { std::fs::remove_file(addr).unwrap(); }
 }
 
 #[tokio::test]

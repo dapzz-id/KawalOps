@@ -62,10 +62,11 @@ flate2 = "1"
 ring = "0.17"
 ssh-key = { version = "0.6.7", default-features = false, features = ["ed25519", "std"] }
 
-[dev-dependencies]
-http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
 zstd = "0.14"
 futures-util = "0.3"
 tokio-tungstenite = "0.24"

@@ -15,7 +15,6 @@ import {
 import type { AssetTelemetryResponse } from '../types/api';
 import { ServerDomainInventory } from '../components/ServerDomainInventory';
 import { ManagedSshPanel } from '../components/ManagedSshPanel';
-import { ServerSshPanel } from '../components/ServerSshPanel';
 import { AgentOnboardingModal } from '../components/AgentOnboardingModal';
 import { AgentExecutionControl } from '../components/AgentExecutionControl';
 
@@ -72,7 +71,7 @@ export function ServerDetailPage() {
         {data?.agent && !data.archived_at && !data.agent.revoked_at && hasPermission('agent.enroll') && (
           <button type="button" onClick={() => setUpdateOpen(true)}
             className="rounded-md border border-line bg-surface px-3 py-1.5 text-xs font-semibold text-ink hover:border-signal">
-            Update Agent &amp; Siapkan Domain
+            Update Agent
           </button>
         )}
         {data && !data.archived_at && canRetire && (
@@ -93,10 +92,7 @@ export function ServerDetailPage() {
       )}
 
       {id && data?.agent && !data.archived_at && !data.agent.revoked_at && hasPermission('agent.enroll') && (
-        <>
-          <ManagedSshPanel key={id} assetId={id} />
-          <ServerSshPanel assetId={id} />
-        </>
+        <ManagedSshPanel key={id} assetId={id} />
       )}
       {id && data?.agent && !data.archived_at && !data.agent.revoked_at && (
         <AgentExecutionControl key={id} assetId={id} agent={data.agent}

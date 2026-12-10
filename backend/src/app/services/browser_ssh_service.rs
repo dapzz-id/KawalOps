@@ -20,6 +20,8 @@ pub(crate) struct BrowserSsh {
     endpoints: HashMap<Uuid, Endpoint>,
     sockets: Semaphore,
     #[cfg(target_os = "linux")]
+    pub(crate) outbound: outbound::AgentRelay,
+    #[cfg(target_os = "linux")]
     active: Mutex<ActiveSessions>,
 }
 
@@ -79,8 +81,17 @@ impl BrowserSsh {
             endpoints,
             sockets: Semaphore::new(8),
             #[cfg(target_os = "linux")]
+            outbound: outbound::AgentRelay::new(enabled && std::env::var("BROWSER_SSH_AGENT_RELAY_ENABLED").as_deref() == Ok("true")),
+            #[cfg(target_os = "linux")]
             active: Mutex::default(),
         }
+    }
+
+    pub(crate) fn agent_relay_enabled(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        { self.outbound.enabled }
+        #[cfg(not(target_os = "linux"))]
+        { false }
     }
 
     pub(crate) fn has_endpoint(&self, asset: Uuid) -> bool {
@@ -138,14 +149,16 @@ pub(crate) async fn accept(socket: WebSocket, state: AppState, asset: Uuid) {
     let Ok(_socket_slot) = policy.sockets.try_acquire() else {
         return;
     };
-    let Some(endpoint) = policy.endpoints.get(&asset).cloned() else {
-        return;
-    };
+    let endpoint = policy.endpoints.get(&asset).cloned();
+    if endpoint.is_none() && !policy.agent_relay_enabled() { return; }
     #[cfg(target_os = "linux")]
     linux::run(socket, state, asset, endpoint).await;
     #[cfg(not(target_os = "linux"))]
     drop((socket, state, asset, endpoint));
 }
+
+#[cfg(target_os = "linux")]
+pub(crate) mod outbound;
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -156,7 +169,7 @@ mod linux {
     use serde_json::json;
     use std::time::Duration;
     use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
+        io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
         net::UnixStream,
         time::{self, Instant},
     };
@@ -182,7 +195,7 @@ mod linux {
         signature: String,
     }
 
-    const ELIGIBLE: &str = "SELECT d.public_key, d.id
+    const ELIGIBLE: &str = "SELECT d.public_key, d.id, s.id
         FROM managed_ssh_connections c
         JOIN assets a ON (a.tenant_id,a.id) = (c.tenant_id,c.asset_id)
         JOIN server_agents s ON (s.tenant_id,s.id) = (c.tenant_id,c.agent_id)
@@ -191,11 +204,13 @@ mod linux {
         JOIN users usr ON usr.id = u.user_id
         JOIN tenant_memberships m ON (m.tenant_id,m.user_id) = (u.tenant_id,u.user_id)
         WHERE c.asset_id = $1 AND c.id = $2 AND c.operator_id = $3 AND c.session_id = $4
-          AND c.issuer->>'host_key_fingerprint' = $5 AND c.issuer->>'port' = $6
+          AND ((c.agent_relay AND $5::text IS NULL AND s.browser_ssh_agent_relay
+                  AND s.browser_ssh_host_pin=c.issuer->>'host_key_fingerprint')
+               OR (NOT c.agent_relay AND c.issuer->>'host_key_fingerprint'=$5 AND c.issuer->>'port'=$6))
           AND m.role = $7 AND m.status = 'active'
           AND u.expires_at > now() AND u.revoked_at IS NULL AND u.mfa_verified_at IS NOT NULL
           AND u.session_version = usr.session_version
-          AND a.status = 'active' AND a.identifier = c.host AND s.revoked_at IS NULL
+          AND a.status = 'active' AND a.archived_at IS NULL AND a.identifier = c.host AND s.revoked_at IS NULL AND NOT s.retirement_only
           AND d.revoked_at IS NULL AND s.managed_ssh_issuer = c.issuer
           AND s.last_heartbeat_at > now() - interval '3 minutes' AND c.certificate IS NOT NULL
           AND (CASE WHEN $8 THEN c.browser_consumed_at IS NULL AND c.expires_at > now()
@@ -205,7 +220,8 @@ mod linux {
         asset: Uuid,
         connection: Uuid,
         claims: SessionClaims,
-        endpoint: Endpoint,
+        endpoint: Option<Endpoint>,
+        agent_certificate: Option<(Uuid, [u8; 32])>,
     }
 
     impl Binding {
@@ -213,7 +229,7 @@ mod linux {
             &self,
             tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
             claim: bool,
-        ) -> Result<Option<(Vec<u8>, Uuid)>, sqlx::Error> {
+        ) -> Result<Option<(Vec<u8>, Uuid, Uuid)>, sqlx::Error> {
             // Keep asset/agent/device rows stable while consuming and auditing the ticket.
             let lock_query;
             let query = if claim {
@@ -227,8 +243,8 @@ mod linux {
                 .bind(self.connection)
                 .bind(self.claims.sub)
                 .bind(self.claims.sid)
-                .bind(&self.endpoint.host_key_fingerprint)
-                .bind(self.endpoint.address.port().to_string())
+                .bind(self.endpoint.as_ref().map(|endpoint| endpoint.host_key_fingerprint.as_str()))
+                .bind(self.endpoint.as_ref().map(|endpoint| endpoint.address.port().to_string()))
                 .bind(&self.claims.role)
                 .bind(claim)
                 .fetch_optional(&mut **tx)
@@ -246,9 +262,11 @@ mod linux {
             else {
                 return false;
             };
-            self.eligible(&mut tx, false)
-                .await
-                .is_ok_and(|key| key.is_some())
+            if !self.eligible(&mut tx, false).await.is_ok_and(|key| key.is_some()) { return false; }
+            if let Some((agent, fingerprint)) = self.agent_certificate {
+                return outbound::certificate_current(&mut tx, agent, &fingerprint).await.unwrap_or(false);
+            }
+            true
         }
 
         async fn audit_closed(&self, state: &AppState, device: Uuid, result: &str) {
@@ -278,7 +296,7 @@ mod linux {
         mut socket: WebSocket,
         state: AppState,
         asset: Uuid,
-        endpoint: Endpoint,
+        endpoint: Option<Endpoint>,
     ) {
         let Ok(Some(Ok(Message::Text(text)))) = time::timeout(CLAIM_TIMEOUT, socket.recv()).await
         else {
@@ -294,11 +312,12 @@ mod linux {
         if session.require("agent.enroll").is_err() || claim.signature.len() != 86 {
             return;
         }
-        let binding = Binding {
+        let mut binding = Binding {
             asset,
             connection: claim.connection_id,
             claims: session.claims,
-            endpoint,
+            endpoint: None,
+            agent_certificate: None,
         };
         let Some(_session_slot) = state
             .browser_ssh
@@ -307,7 +326,15 @@ mod linux {
             let _ = status(&mut socket, "capacity").await;
             return;
         };
-        let Ok(Some((public, device))) = binding.eligible(&mut session.tx, true).await else {
+        let mut eligible = Ok(None);
+        if state.browser_ssh.agent_relay_enabled() {
+            eligible = binding.eligible(&mut session.tx, true).await;
+        }
+        if matches!(eligible, Ok(None)) && endpoint.is_some() {
+            binding.endpoint = endpoint;
+            eligible = binding.eligible(&mut session.tx, true).await;
+        }
+        let Ok(Some((public, device, agent))) = eligible else {
             let _ = status(&mut socket, "authorization").await;
             return;
         };
@@ -352,14 +379,27 @@ mod linux {
             return;
         }
 
-        let local_endpoint = format!("/run/kawalops-browser-ssh/{asset}.sock");
-        let result = match time::timeout(IO_TIMEOUT, UnixStream::connect(local_endpoint)).await {
-            Ok(Ok(stream)) if status(&mut socket, "ready").await => {
-                relay(&mut socket, stream, &state, &binding).await
+        let result = if binding.endpoint.is_some() {
+            let local_endpoint = format!("/run/kawalops-browser-ssh/{asset}.sock");
+            match time::timeout(IO_TIMEOUT, UnixStream::connect(local_endpoint)).await {
+                Ok(Ok(stream)) if status(&mut socket, "ready").await =>
+                    relay(&mut socket, stream, &state, &binding).await,
+                _ => "unreachable",
             }
-            _ => {
-                let _ = status(&mut socket, "unreachable").await;
-                "unreachable"
+        } else {
+            let key = (binding.claims.active_tenant_id, agent, binding.connection);
+            match state.browser_ssh.outbound.wait(key).await {
+                Some((stream, fingerprint)) => {
+                    binding.agent_certificate = Some((agent, fingerprint));
+                    if !time::timeout(IO_TIMEOUT, binding.still_valid(&state)).await.unwrap_or(false) {
+                        "revoked"
+                    } else if status(&mut socket, "ready").await {
+                        relay(&mut socket, stream, &state, &binding).await
+                    } else {
+                        "disconnected"
+                    }
+                }
+                None => "unreachable",
             }
         };
         let _ = status(&mut socket, result).await;
@@ -401,7 +441,7 @@ mod linux {
 
     async fn relay(
         socket: &mut WebSocket,
-        mut upstream: UnixStream,
+        mut upstream: impl AsyncRead + AsyncWrite + Unpin,
         state: &AppState,
         binding: &Binding,
     ) -> &'static str {

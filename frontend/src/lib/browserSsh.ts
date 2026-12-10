@@ -1,4 +1,5 @@
 import { apiRequest, buildApiUrl } from './api';
+import type { AgentEnrollmentResponse } from '../types/api';
 import { createManagedSshBundle, proveManagedSshBundle, type ManagedSshChallenge } from './managedSshDevice';
 
 type LocalDevice = { id: string; bundle: string };
@@ -30,21 +31,49 @@ async function deviceTransaction<T>(
   }
 }
 
-export function readBrowserSshDevice(asset: string): Promise<LocalDevice | undefined> {
-  return deviceTransaction(store => store.get(asset), 'readonly');
+export async function readBrowserSshDevice(asset: string, authorizedIds: string[]): Promise<LocalDevice | undefined> {
+  const current = await deviceTransaction<LocalDevice | undefined>(store => store.get(asset), 'readonly');
+  if (current && authorizedIds.includes(current.id)) return current;
+  for (const id of authorizedIds) {
+    const candidateKey = `candidate:${asset}:${id}`;
+    const candidate = await deviceTransaction<LocalDevice | undefined>(store => store.get(candidateKey), 'readonly');
+    if (candidate?.id !== id) continue;
+    await deviceTransaction(store => {
+      store.put(candidate, asset);
+      return store.delete(candidateKey);
+    }, 'readwrite');
+    return candidate;
+  }
+  return undefined;
 }
 
-export async function registerBrowserSshDevice(asset: string, passphrase: string, mfa: string): Promise<LocalDevice> {
+async function stageBrowserSshDevice(asset: string, passphrase: string) {
   const bundle = await createManagedSshBundle(passphrase);
   const challenge = await apiRequest<ManagedSshChallenge>(`/api/v1/assets/${asset}/agent/ssh-device-challenge`, { method: 'POST' });
   const proof = await proveManagedSshBundle(bundle, passphrase, challenge);
   const record = { id: proof.device_id, bundle };
-  await deviceTransaction(store => store.put(record, asset), 'readwrite');
+  // Keep the existing working key until the backend authorizes the new one.
+  await deviceTransaction(store => store.put(record, `candidate:${asset}:${record.id}`), 'readwrite');
+  return { proof, record };
+}
+
+export async function enrollBrowserSshDevice(asset: string, passphrase: string, mfa: string) {
+  const { proof, record } = await stageBrowserSshDevice(asset, passphrase);
+  const response = await apiRequest<AgentEnrollmentResponse>(
+    `/api/v1/assets/${asset}/agent/enrollment-token`,
+    { method: 'POST', body: { mfa_code: mfa, managed_ssh: proof } },
+  );
+  if (response.managed_ssh_device_id !== record.id) throw new Error('Perangkat tidak cocok dengan pendaftaran.');
+  return response;
+}
+
+export async function registerBrowserSshDevice(asset: string, passphrase: string, mfa: string): Promise<LocalDevice> {
+  const { proof, record } = await stageBrowserSshDevice(asset, passphrase);
   const response = await apiRequest<{ device_id: string }>(`/api/v1/assets/${asset}/ssh/devices`, {
     method: 'POST', body: { mfa_code: mfa, managed_ssh: proof },
   });
   if (response.device_id !== record.id) throw new Error('Perangkat tidak cocok dengan pendaftaran.');
-  return record;
+  return readBrowserSshDevice(asset, [record.id]).then(device => device ?? record);
 }
 
 type Connection =
@@ -58,7 +87,7 @@ type Connection =
 export async function prepareBrowserSsh(asset: string, device: string, signal: AbortSignal) {
   const path = `/api/v1/assets/${asset}/ssh/connections`;
   const request = await apiRequest<{ id: string; expires_at: number }>(path, {
-    method: 'POST', body: { device_id: device }, signal,
+    method: 'POST', body: { device_id: device, browser: true }, signal,
   });
   const deadline = Math.min(request.expires_at * 1000, Date.now() + 120_000);
   while (Date.now() < deadline && !signal.aborted) {

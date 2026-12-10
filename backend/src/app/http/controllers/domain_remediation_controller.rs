@@ -32,6 +32,7 @@ async fn domain_for_finding(
          FROM findings f JOIN assets d ON (d.tenant_id, d.id) = (f.tenant_id, f.asset_id)
          WHERE f.id = $1 AND d.asset_type = 'domain'
            AND d.verification_status = 'verified' AND d.status IS DISTINCT FROM 'revoked'
+           AND (d.domain_agent_proof_id IS NULL OR app_current_server_domain_proof(d.id,d.domain_agent_proof_id))
            FOR SHARE OF d, f",
         )
         .bind(finding)
@@ -106,8 +107,18 @@ pub async fn targets(
                   AND s.last_heartbeat_at > now() - s.heartbeat_interval_seconds * interval '3 seconds')
                OR b.id IS NOT NULL)
          ORDER BY a.name, s.id",
-    ).bind(domain).bind(&host).bind(expected_fingerprint).bind(identifier)
+    ).bind(domain).bind(&host).bind(expected_fingerprint).bind(&identifier)
         .fetch_all(&mut *session.tx).await?;
+    let port = OwnershipVerificationService::parse_target_endpoint(&identifier)?.2;
+    let setup_servers: Vec<Value> = sqlx::query_scalar(
+        "SELECT jsonb_build_object('id',a.id,'name',a.name)
+         FROM server_agents s JOIN assets a ON (a.tenant_id,a.id)=(s.tenant_id,s.asset_id)
+         WHERE a.status='active' AND a.archived_at IS NULL AND s.revoked_at IS NULL AND NOT s.retirement_only
+           AND s.domain_inventory_at > now()-interval '10 minutes'
+           AND s.domain_inventory @> jsonb_build_array(jsonb_build_object('hostname',$1,'server','nginx','tls',true,'port',$2::integer))
+           AND NOT (s.nginx_targets ? $1)
+         ORDER BY a.name,a.id LIMIT 32",
+    ).bind(&host).bind(i32::from(port)).fetch_all(&mut *session.tx).await?;
     let jobs: Vec<Value> = sqlx::query_scalar(
         "SELECT jsonb_build_object('id', j.id, 'status', j.status, 'created_at', j.created_at,
                        'public_verification', CASE
@@ -134,7 +145,7 @@ pub async fn targets(
     let entitlement = crate::app::services::subscription_quota_guard::SubscriptionQuotaGuard::resolve_entitlement(&mut session.tx, session.claims.active_tenant_id).await?;
     let eligible = entitlement.allows_execution();
     success(
-        json!({ "hostname": host, "targets": candidates, "jobs": jobs, "plan_eligible": eligible, "finding_actionable": actionable }),
+        json!({ "hostname": host, "domain_id": domain, "setup_servers": setup_servers, "targets": candidates, "jobs": jobs, "plan_eligible": eligible, "finding_actionable": actionable }),
     )
 }
 

@@ -194,7 +194,6 @@ prepare_origin() {
   fi
   if ! "${AGENT_BIN}" --prepare-nginx-origin "${NGINX_ORIGIN}" "${NGINX_PORT}"; then
     echo "[INFO] Agent sudah siap. Persiapan origin Nginx belum selesai." >&2
-    return 1
   fi
 }
 
@@ -553,11 +552,10 @@ if wait_for_remediation_pin; then
   # Hapus token enrollment sekali pakai dari berkas env setelah sertifikat mTLS terpasang.
   sed -i '/^KAWALOPS_AGENT_ENROLLMENT_TOKEN=/d' "${ENV_FILE}"
   echo "[OK] Agent readonly, enrollment mTLS, dan fingerprint remediasi dikonfirmasi backend."
-  origin_result=0
-  prepare_origin || origin_result=$?
+  prepare_origin
   if [ "${PREPARE_SSH}" -eq 1 ]; then offer_local_execution; fi
   configure_optional_access
-  exit "${origin_result}"
+  exit 0
 else
   echo "[ERROR] Enrollment dan fingerprint remediasi belum dikonfirmasi. Periksa: journalctl -u kawalops-agent -n 50" >&2
   exit 1

@@ -59,7 +59,8 @@ async fn installer_domain(session: &mut AuthJwt, domain: Option<Uuid>) -> Result
     session.require("asset.verify")?;
     let identifier: String = sqlx::query_scalar(
         "SELECT identifier FROM assets WHERE id = $1 AND asset_type = 'domain'
-           AND verification_status = 'verified' FOR SHARE",
+           AND verification_status = 'verified' AND status IS DISTINCT FROM 'revoked'
+           AND (domain_agent_proof_id IS NULL OR app_current_server_domain_proof(id,domain_agent_proof_id)) FOR SHARE",
     )
     .bind(domain)
     .fetch_optional(&mut *session.tx)
@@ -138,7 +139,10 @@ pub async fn issue_token(
              WHERE asset_id = $1 AND expires_at < now() AND ssh_agent_id IS NULL AND ssh_passphrase_hash IS NOT NULL",
         ).bind(asset).execute(&mut *session.tx).await?;
     }
-    let payload = installer_command(&state, tenant, InstallerAction::Enroll { token: &token, prepare_ssh: hash.is_some(), managed_ssh: device.is_some() }, domain)?;
+    let mut payload = installer_command(&state, tenant, InstallerAction::Enroll { token: &token, prepare_ssh: hash.is_some(), managed_ssh: device.is_some() }, domain)?;
+    if let Some(device) = device {
+        payload["managed_ssh_device_id"] = json!(device);
+    }
     session.tx.commit().await?;
     success(payload)
 }
@@ -166,7 +170,7 @@ pub async fn issue_update(
     .fetch_optional(&mut *session.tx)
     .await?
     .ok_or(ApiError::NOT_FOUND)?;
-    let payload = installer_command(&state, session.claims.active_tenant_id, InstallerAction::Update { agent, managed_ssh: options.setup_managed_ssh }, domain)?;
+    let payload = installer_command(&state, session.claims.active_tenant_id, InstallerAction::Update { agent, managed_ssh: options.setup_managed_ssh || options.domain_asset_id.is_none() }, domain)?;
     session.tx.commit().await?;
     success(payload)
 }
@@ -619,6 +623,8 @@ pub struct Heartbeat {
     ssh_host: Option<AgentSshHost>,
     #[serde(default)]
     managed_ssh_issuer: Option<super::managed_ssh_controller::IssuerProfile>,
+    #[serde(default)]
+    browser_ssh_agent_relay: bool,
 }
 
 pub async fn heartbeat(
@@ -788,7 +794,7 @@ pub async fn heartbeat(
     }
 
     let managed_ssh_requests = super::managed_ssh_controller::heartbeat(
-        &mut tx, agent, input.managed_ssh_issuer, key_matches,
+        &mut tx, agent, input.managed_ssh_issuer, key_matches, input.browser_ssh_agent_relay,
     ).await?;
     let (domain_proofs, published_proofs) = super::server_domain_proof_controller::heartbeat(
         &mut tx, tenant, agent,

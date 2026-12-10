@@ -8,6 +8,7 @@ import { AuthProvider, useAuth } from '../context/AuthContext';
 import { ToastProvider } from '../context/ToastContext';
 import { AuthPage } from '../pages/AuthPage';
 import { AgentOnboardingModal } from '../components/AgentOnboardingModal';
+import * as browserSsh from '../lib/browserSsh';
 import { ServerSshPanel } from '../components/ServerSshPanel';
 import { ServerRetirementDialog } from '../components/ServerRetirement';
 import { AgentExecutionControl } from '../components/AgentExecutionControl';
@@ -15,6 +16,7 @@ import { FindingsPage } from '../pages/FindingsPage';
 import { BillingPage } from '../pages/BillingPage';
 import { AppLayout } from '../components/AppLayout';
 import { FindingDetailDrawer } from '../components/FindingDetailDrawer';
+import { DomainRemediationPanel } from '../components/DomainRemediationPanel';
 import { DeterminateUploadBar } from '../components/DeterminateUploadBar';
 import { MultiStageQueueStepper } from '../components/MultiStageQueueStepper';
 import { ComplianceReportsPage } from '../pages/ComplianceReportsPage';
@@ -1282,6 +1284,8 @@ describe('KawalOps Web SPA UX & Security Guardrails', () => {
       return Promise.resolve(jsonResponse(envelope({})));
     });
 
+    const enroll = vi.spyOn(browserSsh, 'enrollBrowserSshDevice').mockImplementation((asset) =>
+      (globalThis.fetch(`/api/v1/assets/${asset}/agent/enrollment-token`, { method: 'POST' })).then(async r => (await r.json()).data));
     const writeText = vi.fn().mockResolvedValue(undefined);
     vi.stubGlobal('navigator', { clipboard: { writeText } });
 
@@ -1306,14 +1310,16 @@ describe('KawalOps Web SPA UX & Security Guardrails', () => {
 
     fireEvent.change(screen.getByLabelText('Passphrase SSH baru'), { target: { value: 'new SSH panel passphrase' } });
     fireEvent.change(screen.getByLabelText('Kode MFA baru'), { target: { value: '123456' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Generate Enrollment Command' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Buat Perintah Instalasi' }));
 
     expect(await screen.findByText('https://api.kwo.neuracakrawira.asia')).toBeInTheDocument();
+    expect(enroll).toHaveBeenCalledWith('asset-srv-1', 'new SSH panel passphrase', '123456');
+    expect(screen.queryByText('Pilih berkas key yang sudah diunduh')).not.toBeInTheDocument();
     expect(screen.queryByText(new RegExp('b'.repeat(20)))).not.toBeInTheDocument();
     const dialog = screen.getByRole('dialog');
     expect(dialog.firstElementChild?.className).toContain('max-h-[90vh]');
 
-    const copyBtn = screen.getByRole('button', { name: /Copy Command/i });
+    const copyBtn = screen.getByRole('button', { name: /Salin perintah/i });
     fireEvent.click(copyBtn);
     await waitFor(() => {
       expect(writeText).toHaveBeenCalledWith(longCommand);
@@ -1348,7 +1354,7 @@ describe('KawalOps Web SPA UX & Security Guardrails', () => {
     });
   });
 
-  it('generates an update command for the selected verified HTTPS origin', async () => {
+  it('generates an update command without requesting a domain, issuer setup, or a new passphrase', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
       const url = extractUrl(input);
       if (url.endsWith('/api/v1/auth/me')) {
@@ -1366,21 +1372,45 @@ describe('KawalOps Web SPA UX & Security Guardrails', () => {
         return Promise.resolve(jsonResponse(envelope({
           token: null, expires_in_seconds: 900, install: {
             origin: 'https://api.example.test', version: '0.1.1', mode: 'preserve',
-            one_line_command: "installer --update --nginx-origin 'akarvana.com'",
+            one_line_command: 'installer --update --prepare-managed-ssh',
           },
         })));
       }
       return Promise.resolve(jsonResponse(envelope({})));
     });
     renderWithProviders(<AgentOnboardingModal asset={{ id: 'server-test', name: 'akarvana' }} onClose={() => {}} update />);
-    expect(await screen.findByRole('option', { name: 'akarvana.com' })).toBeInTheDocument();
-    expect(screen.queryByRole('option', { name: 'pending.example.test' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('option', { name: 'http://plain.example.test' })).not.toBeInTheDocument();
-    fireEvent.change(screen.getByRole('combobox'), { target: { value: 'domain-verified' } });
+    expect(screen.queryByRole('combobox')).not.toBeInTheDocument();
+    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Passphrase SSH baru')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Buat Perintah Update' }));
-    expect(await screen.findByText("installer --update --nginx-origin 'akarvana.com'")).toBeInTheDocument();
+    expect(await screen.findByText('installer --update --prepare-managed-ssh')).toBeInTheDocument();
     const issued = fetchMock.mock.calls.find(([input]) => extractUrl(input).endsWith('/agent/update-command'));
-    expect(issued?.[1]?.body).toBe(JSON.stringify({ domain_asset_id: 'domain-verified' }));
+    expect(issued?.[1]?.body).toBe(JSON.stringify({}));
+  });
+
+  it('prepares only the domain selected by the finding and listed server', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const url = extractUrl(input);
+      if (url.endsWith('/auth/me')) {
+        const me = createMe();
+        return Promise.resolve(jsonResponse(envelope({ ...me, permissions: [...me.permissions, 'asset.verify', 'remediation.execute'] })));
+      }
+      if (url.endsWith('/domain-remediation')) return Promise.resolve(jsonResponse(envelope({
+        hostname: 'dev.example.test', domain_id: 'dev-only', targets: [], jobs: [],
+        setup_servers: [{ id: 'server-one', name: 'Linux QA' }], plan_eligible: true, finding_actionable: true,
+      })));
+      if (init?.method === 'POST') return Promise.resolve(jsonResponse(envelope({
+        install: { one_line_command: "installer --update --nginx-origin 'dev.example.test'" },
+      })));
+      return Promise.resolve(jsonResponse(envelope({})));
+    });
+    renderWithProviders(<DomainRemediationPanel findingId="dev-finding" />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Siapkan origin di Linux QA' }));
+    await waitFor(() => {
+      const request = fetchMock.mock.calls.find(([input]) => extractUrl(input).endsWith('/server-one/agent/update-command'));
+      expect(request?.[1]?.body).toBe(JSON.stringify({ domain_asset_id: 'dev-only' }));
+    });
+    expect(screen.getByRole('textbox')).toHaveValue("installer --update --nginx-origin 'dev.example.test'");
   });
 
   it('keeps SSH connection details gated and exposes the direct client and strict fallback after verification', async () => {

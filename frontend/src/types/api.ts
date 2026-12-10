@@ -132,6 +132,7 @@ export interface AssetTelemetryResponse {
 }
 
 export interface AgentEnrollmentResponse {
+  managed_ssh_device_id?: string;
   tenant_id: string;
   token: string | null;
   expires_in_seconds: number;

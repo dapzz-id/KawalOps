@@ -151,6 +151,22 @@ fn managed_ssh_certificate(request: &kawalops_agent::managed_ssh::CertificateReq
     Ok(result.trim().to_owned())
 }
 
+async fn relay_browser_ssh(client: Client, url: Url, port: u16) -> Result<()> {
+    use tokio::{io::copy_bidirectional, net::TcpStream, time::timeout};
+    let response = client.get(url).version(reqwest::Version::HTTP_11)
+        .header(reqwest::header::CONNECTION, "upgrade")
+        .header(reqwest::header::UPGRADE, "kawalops-ssh")
+        .send().await.map_err(|_| "permintaan relay gagal")?;
+    if response.status() != StatusCode::SWITCHING_PROTOCOLS
+        || response.headers().get(reqwest::header::UPGRADE).and_then(|v| v.to_str().ok()) != Some("kawalops-ssh") {
+        return Err("izin relay tidak tersedia".into());
+    }
+    let mut upstream = timeout(Duration::from_secs(3), response.upgrade()).await??;
+    let mut local = timeout(Duration::from_secs(3), TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))).await??;
+    let _ = timeout(Duration::from_secs(15 * 60), copy_bidirectional(&mut upstream, &mut local)).await;
+    Ok(())
+}
+
 fn installed_ssh_host() -> Option<serde_json::Value> {
     let path = Path::new("/etc/kawalops-agent/ssh-host.json");
     let bytes = kawalops_agent::safe_fs_reader::SafeFsReader::read_ssh_host_profile(path).ok()?;
@@ -338,6 +354,7 @@ pub async fn run() -> Result<()> {
     let mut last_audit_at: Option<std::time::Instant> = None;
     let mut published_domain_proofs = Vec::new();
     let mut known_inventory_digest: Option<String> = None;
+    let mut browser_ssh_relay: Option<tokio::task::JoinHandle<()>> = None;
     let mut last_inventory_at: Option<std::time::Instant> = None;
 
     loop {
@@ -358,6 +375,7 @@ pub async fn run() -> Result<()> {
                 if let Some(obj) = hb_payload.as_object_mut() {
                     if let Some(profile) = installed_managed_ssh_issuer() {
                         obj.insert("managed_ssh_issuer".into(), profile);
+                        obj.insert("browser_ssh_agent_relay".into(), json!(true));
                     }
                     obj.insert("remediation_mode".to_string(), json!(mode.as_str()));
                     obj.insert("domain_proof_ready".into(), json!(domain_proof::ready()));
@@ -381,6 +399,7 @@ pub async fn run() -> Result<()> {
                 {
                     Ok(reply) => {
                         if let Some(value) = reply.get("retirement_task") {
+                            if let Some(relay) = browser_ssh_relay.take() { relay.abort(); }
                             if let (Ok(task), Some(key)) = (serde_json::from_value(value.clone()), remediation_pubkey_hex.as_deref()) {
                                 match retirement::dispatch(task, &credential, key) {
                                     retirement::Dispatch::Started => tokio::time::sleep(Duration::from_secs(125)).await,
@@ -411,10 +430,28 @@ pub async fn run() -> Result<()> {
                                 }
                                 if let Ok(certificate) = managed_ssh_certificate(&request) {
                                     let report_url = origin.join(&format!("{endpoint}/ssh/report"))?;
-                                    if post::<serde_json::Value>(&transport, report_url, &json!({
+                                    match post::<Value>(&transport, report_url, &json!({
                                         "id": request.id, "certificate": certificate,
-                                    })).await.is_err() {
-                                        eprintln!("kawalops-agent: OpenSSH issuance report was not accepted");
+                                    })).await {
+                                        Ok(report) if report["agent_relay"] == true => {
+                                            if browser_ssh_relay.as_ref().is_none_or(|relay| relay.is_finished()) {
+                                                let port = installed_managed_ssh_issuer()
+                                                    .and_then(|profile| profile["port"].as_u64())
+                                                    .and_then(|port| u16::try_from(port).ok())
+                                                    .filter(|port| *port != 0);
+                                                if let Some(port) = port {
+                                                    let url = origin.join(&format!("{endpoint}/ssh/browser/{}", request.id))?;
+                                                    let client = transport.clone();
+                                                    browser_ssh_relay = Some(tokio::spawn(async move {
+                                                        if let Err(err) = relay_browser_ssh(client, url, port).await {
+                                                            eprintln!("kawalops-agent: transport SSH browser selesai tanpa koneksi: {err}");
+                                                        }
+                                                    }));
+                                                }
+                                            }
+                                        }
+                                        Ok(_) => {}
+                                        Err(_) => eprintln!("kawalops-agent: OpenSSH issuance report was not accepted"),
                                     }
                                 }
                             }
@@ -526,6 +563,7 @@ pub async fn run() -> Result<()> {
             };
             let next_client = client(Some(&value))?;
             save(&path, &value)?;
+            if let Some(relay) = browser_ssh_relay.take() { relay.abort(); }
             transport = next_client;
             credential = value;
             let confirm: Result<serde_json::Value> = post(
@@ -634,6 +672,39 @@ pub async fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn browser_relay_only_opens_the_local_listener_after_http_upgrade() {
+        use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpListener, time::timeout};
+
+        let issuer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = issuer.local_addr().unwrap().port();
+        let endpoint = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_url = Url::parse(&format!("http://{}/fixture", endpoint.local_addr().unwrap())).unwrap();
+        let ssh = tokio::spawn(async move {
+            let (mut stream, _) = issuer.accept().await.unwrap();
+            let mut bytes = [0; 3];
+            stream.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(bytes, *b"SSH");
+            stream.write_all(&bytes).await.unwrap();
+        });
+        let api = tokio::spawn(async move {
+            let (mut stream, _) = endpoint.accept().await.unwrap();
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") && headers.len() < 4096 {
+                headers.push(stream.read_u8().await.unwrap());
+            }
+            assert!(String::from_utf8_lossy(&headers).to_ascii_lowercase().contains("upgrade: kawalops-ssh"));
+            stream.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: kawalops-ssh\r\n\r\n").await.unwrap();
+            stream.write_all(b"SSH").await.unwrap();
+            let mut bytes = [0; 3];
+            stream.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(bytes, *b"SSH");
+        });
+        timeout(Duration::from_secs(5), relay_browser_ssh(Client::new(), api_url, port)).await.unwrap().unwrap();
+        api.await.unwrap();
+        ssh.await.unwrap();
+    }
 
     #[test]
     fn atomically_replaces_one_private_credential_bundle() {

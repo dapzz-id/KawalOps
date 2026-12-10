@@ -25,8 +25,8 @@ type WorkerEvent = { type: 'unlocked' | 'ready' } |
 
 type Device = NonNullable<Awaited<ReturnType<typeof readBrowserSshDevice>>>;
 
-export default function BrowserSshDialog({ assetId, deviceIds, onRegistered, onClose }: {
-  assetId: string; deviceIds: string[]; onRegistered: () => void; onClose: () => void;
+export default function BrowserSshDialog({ assetId, deviceIds, onRegistered, onClose, registerNew = false }: {
+  assetId: string; deviceIds: string[]; onRegistered: () => void; onClose: () => void; registerNew?: boolean;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const host = useRef<HTMLDivElement>(null);
@@ -77,7 +77,7 @@ export default function BrowserSshDialog({ assetId, deviceIds, onRegistered, onC
       setStage('form');
       setMessage(errors.revoked);
     });
-    void readBrowserSshDevice(assetId).then((record) => {
+    void (registerNew ? Promise.resolve(undefined) : readBrowserSshDevice(assetId, initialIds.current)).then((record) => {
       if (mounted.current && record && initialIds.current.includes(record.id)) setDevice(record);
     }).catch(error => mounted.current && setMessage(error.message)).finally(() => {
       if (mounted.current) setStage('form');
@@ -93,7 +93,7 @@ export default function BrowserSshDialog({ assetId, deviceIds, onRegistered, onC
       emulator.dispose();
       terminal.current = undefined;
     };
-  }, [assetId]);
+  }, [assetId, registerNew]);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -125,6 +125,7 @@ export default function BrowserSshDialog({ assetId, deviceIds, onRegistered, onC
     worker.current = client;
     terminal.current?.reset();
     setStage('connecting');
+    setMessage('Membuka key perangkat…');
     function fail(message: string) {
       if (!abort.signal.aborted && mounted.current) {
         stop();
@@ -138,9 +139,11 @@ export default function BrowserSshDialog({ assetId, deviceIds, onRegistered, onC
       switch (data.type) {
         case 'unlocked':
           try {
+            setMessage('Menunggu sertifikat dari agent…');
             const credentials = await prepareBrowserSsh(assetId, device.id, abort.signal);
             const bearer = getStoredToken();
             if (!bearer) throw new Error('Sesi dashboard berakhir.');
+            setMessage('Menyambungkan ke OpenSSH…');
             client.postMessage({ type: 'connect', ...credentials, bearer, assetId,
               rows: terminal.current?.rows ?? 24, cols: terminal.current?.cols ?? 80 });
           } catch (error) {
@@ -154,6 +157,7 @@ export default function BrowserSshDialog({ assetId, deviceIds, onRegistered, onC
           break;
         case 'ready':
           setStage('connected');
+          setMessage('');
           terminal.current?.focus();
           break;
         case 'error':
@@ -178,7 +182,6 @@ export default function BrowserSshDialog({ assetId, deviceIds, onRegistered, onC
       <div className="space-y-3 p-5">
         {message && <p role="status" className="text-sm text-muted">{message}</p>}
         {stage === 'loading' && <p role="status" className="text-sm">Memeriksa perangkat browser…</p>}
-        {stage === 'connecting' && <p role="status" className="text-sm">Menyiapkan koneksi SSH…</p>}
         <div ref={host} className={stage === 'connected' || stage === 'connecting' ? 'h-[min(60vh,36rem)] overflow-hidden rounded bg-[#101418] p-2' : 'hidden'} />
         {stage === 'form' && (
           <form onSubmit={submit} className="max-w-md space-y-3">

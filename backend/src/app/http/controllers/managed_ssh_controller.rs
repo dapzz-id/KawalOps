@@ -210,6 +210,7 @@ pub(super) async fn heartbeat(
     agent: Uuid,
     issuer: Option<IssuerProfile>,
     signing_key_matches: bool,
+    browser_relay: bool,
 ) -> Result<Vec<Value>, ApiError> {
     let issuer = if signing_key_matches {
         issuer.map(IssuerProfile::checked).transpose()?
@@ -221,8 +222,12 @@ pub(super) async fn heartbeat(
         .map(serde_json::to_value)
         .transpose()
         .map_err(|_| ApiError::UNAVAILABLE)?;
-    sqlx::query("UPDATE server_agents SET managed_ssh_issuer = $2 WHERE id = $1 AND managed_ssh_issuer IS DISTINCT FROM $2")
-        .bind(agent).bind(value.as_ref()).execute(&mut **tx).await?;
+    sqlx::query(
+        "UPDATE server_agents SET managed_ssh_issuer=$2, browser_ssh_agent_relay=$3,
+            browser_ssh_host_pin=CASE WHEN $3 THEN COALESCE(browser_ssh_host_pin,$2->>'host_key_fingerprint')
+                 ELSE browser_ssh_host_pin END
+         WHERE id=$1 AND (managed_ssh_issuer IS DISTINCT FROM $2 OR browser_ssh_agent_relay IS DISTINCT FROM $3)",
+    ).bind(agent).bind(value.as_ref()).bind(browser_relay && issuer.is_some()).execute(&mut **tx).await?;
     if issuer.is_none() {
         return Ok(Vec::new());
     }
@@ -243,6 +248,8 @@ pub(super) async fn heartbeat(
 #[serde(deny_unknown_fields)]
 pub struct ConnectionStart {
     device_id: Uuid,
+    #[serde(default)]
+    browser: bool,
 }
 
 pub async fn start_connection(
@@ -266,8 +273,9 @@ pub async fn start_connection(
         .remediation_signer
         .as_ref()
         .ok_or(ApiError::UNAVAILABLE)?;
-    let (agent, issuer, public, host): (Uuid, Value, String, String) = sqlx::query_as(
-        "SELECT s.id, s.managed_ssh_issuer, encode(d.public_key, 'hex'), a.identifier
+    let (agent, issuer, public, host, outbound): (Uuid, Value, String, String, bool) = sqlx::query_as(
+        "SELECT s.id, s.managed_ssh_issuer, encode(d.public_key, 'hex'), a.identifier,
+               COALESCE(s.browser_ssh_agent_relay AND s.browser_ssh_host_pin=s.managed_ssh_issuer->>'host_key_fingerprint', false)
          FROM assets a JOIN server_agents s ON (s.tenant_id,s.asset_id) = (a.tenant_id,a.id)
          JOIN managed_ssh_devices d ON (d.tenant_id,d.asset_id) = (a.tenant_id,a.id)
          WHERE a.id = $1 AND a.status = 'active' AND s.revoked_at IS NULL AND s.managed_ssh_issuer IS NOT NULL
@@ -279,6 +287,10 @@ pub async fn start_connection(
     ).bind(asset).bind(input.device_id).bind(actor).bind(signer.public_key_fingerprint())
         .fetch_optional(&mut *session.tx).await?
         .ok_or_else(|| ApiError::conflict("Managed SSH issuer or device is unavailable"))?;
+    let agent_relay = input.browser && outbound && state.browser_ssh.agent_relay_enabled();
+    if input.browser && !agent_relay && !state.browser_ssh.has_endpoint(asset) {
+        return Err(ApiError::conflict("Terminal SSH belum siap atau fingerprint host berubah"));
+    }
     if !super::server_ssh_controller::valid_ssh_host(&host.trim().to_ascii_lowercase()) {
         return Err(ApiError::invalid("Server identifier is not an SSH host"));
     }
@@ -302,14 +314,14 @@ pub async fn start_connection(
         expiry,
     );
     sqlx::query(
-        "INSERT INTO managed_ssh_connections (tenant_id,id,asset_id,agent_id,device_id,operator_id,session_id,issuer,host,expires_at,nonce,signature)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,to_timestamp($10),$11,$12)
+        "INSERT INTO managed_ssh_connections (tenant_id,id,asset_id,agent_id,device_id,operator_id,session_id,issuer,host,expires_at,nonce,signature,agent_relay)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,to_timestamp($10),$11,$12,$13)
          ON CONFLICT (tenant_id,asset_id,device_id) DO UPDATE SET id = EXCLUDED.id,
            agent_id = EXCLUDED.agent_id, session_id = EXCLUDED.session_id, issuer = EXCLUDED.issuer, host = EXCLUDED.host,
            expires_at = EXCLUDED.expires_at, nonce = EXCLUDED.nonce, signature = EXCLUDED.signature, certificate = NULL,
-           browser_consumed_at = NULL",
+           browser_consumed_at = NULL, agent_relay=EXCLUDED.agent_relay",
     ).bind(tenant).bind(id).bind(asset).bind(agent).bind(input.device_id).bind(actor).bind(session.claims.sid)
-        .bind(issuer).bind(host).bind(expiry as f64).bind(nonce).bind(signature).execute(&mut *session.tx).await?;
+        .bind(issuer).bind(host).bind(expiry as f64).bind(nonce).bind(signature).bind(agent_relay).execute(&mut *session.tx).await?;
     audit(
         &mut session.tx,
         tenant,
@@ -379,8 +391,8 @@ pub async fn report(
     }
     let (mut tx, _) =
         super::agent_controller::authenticated(&state, &headers, tenant, agent).await?;
-    let (asset, issuer, expected_key, expires): (Uuid, Value, Vec<u8>, i64) = sqlx::query_as(
-        "SELECT c.asset_id, c.issuer, d.public_key, floor(extract(epoch FROM c.expires_at))::bigint
+    let (asset, issuer, expected_key, expires, agent_relay): (Uuid, Value, Vec<u8>, i64, bool) = sqlx::query_as(
+        "SELECT c.asset_id, c.issuer, d.public_key, floor(extract(epoch FROM c.expires_at))::bigint, c.agent_relay
          FROM managed_ssh_connections c
          JOIN server_agents s ON (s.tenant_id,s.id) = (c.tenant_id,c.agent_id)
          JOIN managed_ssh_devices d ON (d.tenant_id,d.asset_id,d.id) = (c.tenant_id,c.asset_id,c.device_id)
@@ -425,7 +437,7 @@ pub async fn report(
     sqlx::query("INSERT INTO audit_logs (tenant_id,action,target_id,details) VALUES ($1,'managed_ssh.certificate_issued',$2,$3)")
         .bind(tenant).bind(asset).bind(json!({"connection_id":input.id})).execute(&mut *tx).await?;
     tx.commit().await?;
-    success(json!({"accepted":true}))
+    success(json!({"accepted":true,"agent_relay":agent_relay && state.browser_ssh.agent_relay_enabled()}))
 }
 
 pub async fn devices(State(state): State<AppState>, mut session: AuthJwt, Path(asset): Path<Uuid>) -> ApiResult<Value> {
@@ -444,7 +456,16 @@ pub async fn devices(State(state): State<AppState>, mut session: AuthJwt, Path(a
            AND s.revoked_at IS NULL
            AND s.managed_ssh_issuer IS NOT NULL AND s.last_heartbeat_at > now() - interval '3 minutes'",
     ).bind(asset).bind(session.claims.sub).fetch_all(&mut *session.tx).await?;
-    success(json!({"devices":devices,"available":available, "browser_available": state.browser_ssh.has_endpoint(asset)}))
+    let outbound: bool = if available && state.browser_ssh.agent_relay_enabled() {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM server_agents WHERE asset_id=$1 AND revoked_at IS NULL
+                AND NOT retirement_only AND browser_ssh_agent_relay
+                AND browser_ssh_host_pin=managed_ssh_issuer->>'host_key_fingerprint')",
+        ).bind(asset).fetch_one(&mut *session.tx).await?
+    } else {
+        false
+    };
+    success(json!({"devices":devices,"available":available, "browser_available": outbound || state.browser_ssh.has_endpoint(asset)}))
 }
 
 #[derive(Deserialize)]

@@ -4,6 +4,7 @@ import { Loader2, ShieldCheck } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { ApiClientError, apiRequest } from '../lib/api';
 import { StatusBadge } from './UiPrimitives';
+import type { AgentEnrollmentResponse } from '../types/api';
 
 interface Origin {
   agent_id: string;
@@ -18,6 +19,8 @@ interface Origin {
 
 interface DomainRemediation {
   hostname: string;
+  domain_id?: string;
+  setup_servers?: { id: string; name: string }[];
   plan_eligible: boolean;
   finding_actionable: boolean;
   targets: Origin[];
@@ -43,9 +46,27 @@ export function DomainRemediationPanel({ findingId }: { findingId: string }) {
   const [action, setAction] = useState<Action | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [setupCommand, setSetupCommand] = useState('');
   const result = query.data;
   const canApprove = hasPermission('remediation.execute');
   const canBind = canApprove && hasPermission('asset.verify');
+
+  async function prepareOrigin(server: string) {
+    if (!result?.domain_id || busy) return;
+    setBusy(true);
+    setSetupCommand('');
+    setError('');
+    try {
+      const response = await apiRequest<AgentEnrollmentResponse>(`/api/v1/assets/${server}/agent/update-command`, {
+        method: 'POST', body: { domain_asset_id: result.domain_id },
+      });
+      setSetupCommand(response.install.one_line_command);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Perintah persiapan gagal dibuat.');
+    } finally {
+      setBusy(false);
+    }
+  }
 
   function choose(next: Action | null) {
     setError('');
@@ -113,6 +134,18 @@ export function DomainRemediationPanel({ findingId }: { findingId: string }) {
           <p className="text-muted">Virtual host <span className="font-mono text-ink">{result.hostname}</span></p>
           {!result.plan_eligible && <p className="text-muted">Perbaikan memerlukan paket Standar atau lebih tinggi.</p>}
           {result.targets.length === 0 && <p className="text-muted">Admin server perlu mengizinkan virtual host ini secara lokal.</p>}
+          {canBind && hasPermission('agent.enroll') && result.setup_servers?.map(server => (
+            <button type="button" key={server.id} className={buttonClass} disabled={busy}
+              onClick={() => void prepareOrigin(server.id)}>
+              Siapkan origin di {server.name}
+            </button>
+          ))}
+          {!action && error && <p role="alert" className="text-rose-400">{error}</p>}
+          {setupCommand && <div className="space-y-2">
+            <label className="block">Jalankan perintah di VPS pilihan dan konfirmasi virtual host di terminal.
+              <textarea readOnly className={fieldClass} value={setupCommand} />
+            </label>
+          </div>}
           <ul className="space-y-2">
             {result.targets.map((origin) => {
               const linked = Boolean(origin.binding_id && origin.config_fingerprint && origin.config_fingerprint === origin.bound_fingerprint);

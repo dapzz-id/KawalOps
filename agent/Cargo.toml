@@ -15,7 +15,7 @@ uuid = { version = "1", features = ["serde"] }
 libc = "0.2"
 zeroize = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-tokio = { version = "1", features = ["macros", "rt", "time"] }
+tokio = { version = "1", features = ["macros", "rt", "time", "net", "io-util"] }
 rcgen = "0.13"
 x509-parser = "0.16"
 flate2 = "1"
