@@ -148,3 +148,71 @@ offer_managed_ssh() (
   keep=1
   echo '[OK] Penerbit SSH lokal terpasang. Tunggu heartbeat agent.'
 )
+
+# Apply on both enrollment and update, only for the login account owned by KawalOps.
+prepare_managed_ssh_prompt() (
+  local manifest=/etc/ssh/kawalops-managed-ssh-manifest
+  local prompt=/etc/ssh/kawalops-shell-prompt.sh
+  local dropin=/etc/ssh/sshd_config.d/01-kawalops-ssh-prompt.conf
+  local account uid comment home shell stage index file
+  local target_context="user=kawalops,host=localhost,addr=127.0.0.1"
+  local root_context="user=root,host=localhost,addr=127.0.0.1"
+  local -a identity=() paths=("${prompt}" "${dropin}") templates=(managed-ssh-prompt-script managed-ssh-prompt-conf)
+  local -a created=()
+  local env_line="setenv ENV=${prompt}"
+
+  [ -f "${manifest}" ] && [ ! -L "${manifest}" ] &&
+    [ "$(stat -c '%u:%a' "${manifest}")" = 0:600 ] || return 0
+  mapfile -t identity < "${manifest}" || return 1
+  [[ "${#identity[@]}" -eq 9 && "${identity[0]}" == v2 && "${identity[8]}" =~ ^[1-9][0-9]*$ ]] || return 0
+  IFS=: read -r account _ uid _ comment home shell < <(getent passwd kawalops) || return 1
+  [[ "${account}" == kawalops && "${uid}" == "${identity[8]}" &&
+     "${comment}" == 'KawalOps managed SSH account' && "${home}" == / && "${shell}" == /bin/sh ]] || return 0
+  [ ! -L /etc/ssh/sshd_config.d ] && [ "$(stat -c '%u:%a' /etc/ssh/sshd_config.d)" = 0:755 ] || return 1
+
+  stage="$(mktemp -d "${TMP_DIR}/kawalops-ssh-prompt.XXXXXX")" || return 1
+  for index in "${!paths[@]}"; do
+    file="${paths[index]}"
+    "${AGENT_BIN}" --installer-template "${templates[index]}" > "${stage}/${index}" || return 1
+    if [ -e "${file}" ] || [ -L "${file}" ]; then
+      [ -f "${file}" ] && [ ! -L "${file}" ] &&
+        [ "$(stat -c '%u:%a' "${file}")" = 0:644 ] &&
+        cmp -s "${file}" "${stage}/${index}" || return 1
+    fi
+  done
+  /usr/sbin/sshd -t &&
+    /usr/sbin/sshd -T -C "${target_context}" > "${stage}/selected-before" &&
+    /usr/sbin/sshd -T -C "${root_context}" > "${stage}/root-before" || return 1
+  if [ -f "${prompt}" ] && [ -f "${dropin}" ]; then
+    grep -Fxq "${env_line}" "${stage}/selected-before"
+    return $?
+  fi
+  if [ ! -f "${dropin}" ] && grep -Eq '^setenv (.*[[:space:]])?ENV=' "${stage}/selected-before"; then
+    return 1
+  fi
+
+  rollback_managed_ssh_prompt() {
+    if [ "${#created[@]}" -gt 0 ]; then
+      rm -f -- "${created[@]}"
+      /usr/sbin/sshd -t && systemctl reload ssh.service
+    fi
+  }
+  trap rollback_managed_ssh_prompt EXIT
+  for index in "${!paths[@]}"; do
+    file="${paths[index]}"
+    if [ ! -f "${file}" ]; then
+      (set -C; umask 022; cat "${stage}/${index}" > "${file}") || return 1
+      created+=("${file}")
+    fi
+  done
+  /usr/sbin/sshd -t &&
+    /usr/sbin/sshd -T -C "${target_context}" > "${stage}/selected-after" &&
+    /usr/sbin/sshd -T -C "${root_context}" > "${stage}/root-after" &&
+    grep -Fxq "${env_line}" "${stage}/selected-after" &&
+    diff -q <(grep -Fxv "${env_line}" "${stage}/selected-before") \
+      <(grep -Fxv "${env_line}" "${stage}/selected-after") >/dev/null &&
+    cmp -s "${stage}/root-before" "${stage}/root-after" &&
+    systemctl reload ssh.service || return 1
+  trap - EXIT
+  echo '[OK] Prompt shell SSH KawalOps siap.'
+)

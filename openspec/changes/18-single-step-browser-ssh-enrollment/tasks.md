@@ -19,3 +19,4 @@
 
 - [x] 4.1 Jalankan cargo check/test, tes React, build worker WASM dan OpenSpec strict. Uji dari Add Server hingga prompt OpenSSH di browser, jalur lama saat update, dan batas memori pada staging Linux 4 GB.
 - [x] 4.2 Validasi prosedur rilis produksi, publikasi R2 dan rollback, lalu catat hasil uji sesungguhnya serta sisa rollout di docs/AI_HANDOFF.md.
+- [x] 4.3 Uji prompt awal, perubahan direktori, update idempoten dan konflik konfigurasi melalui OpenSSH pada host Linux.

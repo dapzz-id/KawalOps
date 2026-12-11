@@ -368,6 +368,7 @@ setup_managed_ssh() {
   [ "${PREPARE_MANAGED_SSH}" -eq 1 ] || return 0
   if "${AGENT_BIN}" --installer-template managed-ssh-install > "${TMP_DIR}/managed-ssh-install.sh" &&
      source "${TMP_DIR}/managed-ssh-install.sh" && offer_managed_ssh; then
+    prepare_managed_ssh_prompt || echo '[INFO] SSH terkelola siap. Prompt bawaan belum dapat dipasang.' >&2
     return 0
   fi
   echo '[INFO] Agent aktif. Izin SSH terkelola belum terpasang.' >&2

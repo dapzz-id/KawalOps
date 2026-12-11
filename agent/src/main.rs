@@ -19,6 +19,14 @@ async fn main() -> std::process::ExitCode {
                 print!("{}", include_str!("../installer/kawalops-managed-ssh-install.sh"));
                 Ok(())
             }
+            "managed-ssh-prompt-script" => {
+                print!("{}", transport::retirement::SSH_PROMPT_SCRIPT);
+                Ok(())
+            }
+            "managed-ssh-prompt-conf" => {
+                print!("{}", transport::retirement::SSH_PROMPT_CONFIG);
+                Ok(())
+            }
             "managed-ssh-socket" => {
                 print!("{}", include_str!("../installer/kawalops-ssh-issuer.socket"));
                 Ok(())

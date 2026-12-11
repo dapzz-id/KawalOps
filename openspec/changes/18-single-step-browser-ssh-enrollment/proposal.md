@@ -9,6 +9,7 @@ Menambahkan satu server saat ini dapat memerlukan impor key perangkat, pengatura
 - Siapkan perangkat SSH browser menggunakan satu passphrase baru dan MFA saat Add Server. Setelah enrollment berhasil, operator bisa memakai passphrase tersebut dari browser yang sama.
 - Sertakan pemasangan penerbit OpenSSH terkelola dalam perintah enrollment. Gunakan akun `kawalops` dan port 22 untuk konfigurasi baru yang cocok. Simpan dan laporkan fingerprint host melalui enrollment agent.
 - Usulkan transport outbound mTLS melalui agent untuk server yang terdaftar, dengan tujuan SSH yang ditetapkan lokal. Hilangkan konfigurasi relay dan IP publik per server dari alur pengguna baru.
+- Tampilkan prompt shell `user@hostname:direktori$` secara otomatis untuk akun yang dibuat installer. Direktori mengikuti perintah `cd`.
 - Pertahankan identitas agent, passphrase dan perangkat SSH yang sudah terdaftar pada update. Penerbit yang sudah bekerja dipakai kembali.
 - Tampilkan satu panel SSH terkelola di detail server. Hapus checkbox persiapan penerbit serta pemilihan origin Nginx dari dialog Add Server dan Update Agent. Siapkan remediasi Nginx dari konteks domain yang dipilih dan konfirmasi admin host.
 

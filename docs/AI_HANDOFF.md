@@ -32,6 +32,7 @@ Tabel berikut mencatat riwayat perubahan repositori yang telah diselesaikan dan 
 
 | Tanggal & Versi | AI Agent / Sumber | Modul / Area | Ringkasan Perubahan | File Terdampak | Status Verifikasi |
 | :--- | :--- | :--- | :--- | :--- | :--- |
+| 11 Des 2026 07:18 WIB | OpenAI Codex (GPT-6) | `18-single-step-browser-ssh-enrollment` | Prompt shell bawaan dengan direktori dinamis untuk akun OpenSSH yang dibuat installer. | `agent/installer/`, `agent/src/main.rs`, `agent/src/transport/retirement.rs`, Change 18, panduan deployment | 21 tes agent, build release musl x86_64, OpenSpec strict, dan OpenSSH PTY pada Ubuntu WSL lulus. |
 | 7 Des 2026 (v1.9) | Perencanaan Awal (Baseline) | Arsitektur Backend & Tata Kelola | Penetapan nama merek resmi **KawalOps**, penguncian PRD v1.9 (migrasi Backend Modular Monolith ke **Rust berstruktur direktori Laravel**), serta perumusan protokol operasional lintas agen (`AGENTS.md`, OpenSpec, dan `docs/AI_HANDOFF.md`). | `docs/PRD-KawalOps.md`, `docs/AI_HANDOFF.md` | Menunggu inisialisasi Fase 0 di lingkungan repositori lokal. |
 | 7 Des 2026 (Fase 0) | Antigravity (Gemini 4 Carbon) | Tata Kelola AI & Inisialisasi OpenSpec | Penyusunan aturan lintas AI (`AGENTS.md` & `.antigravity/rules/00-core-constraints.md`), inisialisasi Git & `openspec init` (v2.3.0), pengisian `openspec/project.md` & `openspec/config.yaml`, serta pembuatan 6 proposal lengkap (`proposal.md`, `specs/`, `design.md`, `tasks.md`) untuk Fase 1 MVP (`01` s.d. `06`). | `AGENTS.md`, `.antigravity/rules/00-core-constraints.md`, `.agents/skills/*`, `openspec/config.yaml`, `openspec/project.md`, `openspec/changes/01..06/*`, `docs/AI_HANDOFF.md` | Tervalidasi bersih (`openspec validate --all --strict`: 6 passed, 0 failed; PRD v1.9 utuh tidak berubah). Disetujui Project Owner. |
 | 7 Des 2026 (Fase 1 - Change 01) | Antigravity (Gemini 4 Carbon) | Infra Bootstrap VPS 4 GB & Kerangka Backend Rust Laravel (`SQLx`) | Eksekusi awal `01-bootstrap-infra-and-rust-skeleton` (Task `1.1` s.d. `4.2`): kerangka Backend Rust bergaya Laravel berbasis **SQLx**, `R2PresignService` (AWS SigV4 5–15 menit & isolasi `tenant_id/`), serta 3 migrasi SQL dasar (RLS `NOBYPASSRLS`, antrean `jobs` `SKIP LOCKED`, partisi `server_metrics`). | `.gitignore`, `.env.example`, `infra/*`, `backend/*`, `openspec/project.md`, `openspec/changes/01-bootstrap-infra-and-rust-skeleton/tasks.md`, `docs/AI_HANDOFF.md` | Digantikan bagian infrastrukturnya oleh Owner Override Native Bare-Metal Linux pada sesi berikutnya di hari yang sama. |
@@ -818,6 +819,13 @@ Setiap AI Coding Agent yang menyelesaikan sesi kerja **WAJIB** menambahkan blok 
 - **Kendala / Catatan Penting (Blockers):** `[Bug tertunda, ambiguitas logika, atau dependensi persetujuan owner]`
 ```
 
+### 11 Des 2026 07:18 WIB · OpenAI Codex (GPT-6) · Change 18
+
+- **Perubahan** Installer memasang startup script dan drop-in OpenSSH terlingkup ke akun `kawalops` yang dibuat installer. Retirement memeriksa dan membersihkan kedua berkas terkelola. Akun admin yang sudah ada mengikuti pengaturan shell yang berlaku.
+- **Berkas** `agent/installer/`, template di `agent/src/main.rs`, cleanup di `agent/src/transport/retirement.rs`, artefak Change 18 dan `docs/SSH_ENROLLMENT_DEPLOYMENT.md`.
+- **Hasil uji** Sintaks Bash, 21 tes agent, build release musl x86_64, dan 18 validasi OpenSpec lulus. OpenSSH interaktif di Ubuntu WSL menampilkan prompt awal dan perubahan setelah `cd`. Update berulang mempertahankan berkas, perintah SSH noninteraktif berjalan, dan konflik `ENV` serta konfigurasi root dipertahankan.
+- **Rollout** Pengujian dilakukan di staging lokal. Produksi membutuhkan publikasi ulang bundle bertanda tangan dan Update Agent.
+
 ## 4. Apa yang Harus Dilakukan Selanjutnya (Actionable Next Steps / Queue)
 
 AI Agent berikutnya wajib mengikuti urutan prioritas eksekusi di bawah ini secara disiplin. Jangan melompat ke fase coding sebelum fondasi repositori divalidasi.
@@ -897,6 +905,8 @@ Seluruh spesifikasi Fase 1 (`01` s.d. `06`) dan Fase 2 (`07` s.d. `10`) telah se
 ### 4.10 Enrollment SSH Browser Satu Langkah
 
 **[IMPLEMENTASI DAN UJI STAGING SELESAI]** Change 18 siap untuk publikasi. Rilis produksi memerlukan penerbitan installer/agent pada prefix R2 baru, migrasi 26, penambahan route agen mTLS di Nginx API dan pilot feature flag. Lihat `docs/SSH_ENROLLMENT_DEPLOYMENT.md`.
+
+**[UJI PROMPT SSH SELESAI]** Publikasikan build agent dan installer Change 18 dengan prefix R2 baru. Pada `akarvana`, jalankan **Update Agent** dan buka sesi SSH baru. Gunakan konfigurasi domain produksi yang sudah ada.
 
 ## 5. Struktur Direktori Standar Backend Rust (Gaya Laravel)
 

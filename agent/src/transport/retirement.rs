@@ -317,10 +317,39 @@ const MANAGED_SSH_MANIFEST: &str = "/etc/ssh/kawalops-managed-ssh-manifest";
 const MANAGED_SSH_STATE: &str = "/var/lib/kawalops-ssh-issuer";
 const MANAGED_SSH_ACCOUNT: &std::ffi::CStr = c"kawalops-ssh-issuer";
 
+const SSH_PROMPT_SCRIPT_PATH: &str = "/etc/ssh/kawalops-shell-prompt.sh";
+const SSH_PROMPT_CONFIG_PATH: &str = "/etc/ssh/sshd_config.d/01-kawalops-ssh-prompt.conf";
+pub(crate) const SSH_PROMPT_SCRIPT: &str = include_str!("../../installer/kawalops-shell-prompt.sh");
+pub(crate) const SSH_PROMPT_CONFIG: &str = include_str!("../../installer/kawalops-ssh-prompt.conf");
+
+fn reload_sshd() -> bool {
+    Command::new("/usr/sbin/sshd")
+        .arg("-t")
+        .status()
+        .is_ok_and(|status| status.success())
+        && systemctl(&["reload", "ssh.service"])
+}
+
+fn clean_ssh_prompt() -> bool {
+    if !missing(SSH_PROMPT_CONFIG_PATH)
+        && (!root_file_matches(SSH_PROMPT_CONFIG_PATH, SSH_PROMPT_CONFIG.as_bytes())
+            || !kawalops_agent::managed_ssh::remove_dropin_with_rollback(
+                Path::new(SSH_PROMPT_CONFIG_PATH),
+                Path::new("/etc/ssh/.kawalops-ssh-prompt-retirement.bak"),
+                reload_sshd,
+            ))
+    {
+        return false;
+    }
+    remove_expected(SSH_PROMPT_SCRIPT_PATH, SSH_PROMPT_SCRIPT)
+}
+
 fn clean_managed_ssh() -> bool {
     if MANAGED_SSH_ARTIFACTS.iter().all(missing)
         && missing(MANAGED_SSH_STATE)
         && missing(MANAGED_SSH_MANIFEST)
+        && missing(SSH_PROMPT_CONFIG_PATH)
+        && missing(SSH_PROMPT_SCRIPT_PATH)
     {
         return true;
     }
@@ -380,13 +409,8 @@ fn clean_managed_ssh() -> bool {
     }
     let dropin = Path::new(MANAGED_SSH_ARTIFACTS[3]);
     let backup = Path::new("/etc/ssh/.kawalops-managed-ssh-retirement.bak");
-    if !kawalops_agent::managed_ssh::remove_dropin_with_rollback(dropin, backup, || {
-        Command::new("/usr/sbin/sshd")
-            .arg("-t")
-            .status()
-            .is_ok_and(|status| status.success())
-            && systemctl(&["reload", "ssh.service"])
-    }) {
+    let prompt_removed = login_uid.is_none() || clean_ssh_prompt();
+    if !kawalops_agent::managed_ssh::remove_dropin_with_rollback(dropin, backup, reload_sshd) {
         return false;
     }
     let mut complete = true;
@@ -407,7 +431,7 @@ fn clean_managed_ssh() -> bool {
     if complete {
         complete &= remove_file(Path::new(MANAGED_SSH_MANIFEST), 0);
     }
-    complete
+    complete && prompt_removed
 }
 
 fn remove_managed_login_account(uid: u32) -> bool {

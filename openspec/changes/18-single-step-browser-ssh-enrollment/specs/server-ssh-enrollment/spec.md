@@ -28,6 +28,11 @@ Installer MUST menyiapkan SSH terkelola dengan persetujuan admin lokal dalam per
 - **WHEN** akun, listener, atau aturan SSH lokal bertentangan dengan pengaturan installer
 - **THEN** installer MUST mempertahankan akses admin, memulihkan perubahan parsial, dan melaporkan monitoring aktif serta alasan SSH belum siap bila enrollment agent berhasil
 
+#### Scenario: Prompt akun yang dibuat installer
+- **WHEN** operator membuka sesi interaktif baru pada akun `kawalops` yang dibuat installer di host kompatibel setelah enrollment atau update
+- **THEN** shell MUST langsung menampilkan `user@hostname:direktori$` dan memperbarui bagian direktori setelah `cd`
+- **AND** installer MUST mempertahankan konfigurasi akun operator dan membiarkan SSH yang sudah aktif berfungsi jika pengaturan prompt berbenturan
+
 ### Requirement: Sesi browser dibatasi pada host terdaftar
 Transport MUST terikat pada tenant, agent mTLS, aset, operator, perangkat, sesi, dan tiket sekali pakai. Agent MUST memakai tujuan OpenSSH loopback yang diotorisasi admin lokal. Browser MUST memeriksa fingerprint dan memakai sertifikat pendek bagi akun non-root.
 
